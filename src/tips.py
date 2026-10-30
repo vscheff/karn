@@ -67,4 +67,5 @@ TIP_LIST = [
 "Want me to remind you for an upcoming event? Use the `$remind` command. For example, the command: `$remind tomorrow at noon | turn on the football game` will cause me to ping you the following day at noon to remind you about the football game.",
 "Curious what reminders you currently have set? Use the command `$remind list` to list all currently set reminders.",
 "Need to know what IP address a given URL belongs to? You can perform a domain name lookup with the `$dig` command: `$dig verticalbar.org`.",
+"Rolling for loot? Use the `$roll` command to generate a random number between 1 and 100.",
 ]

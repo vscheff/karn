@@ -214,7 +214,7 @@ class DailyLoop(Cog):
         msg = await channel.send("__**The Peanuts strip of the day is:**__")
         
         try:
-            await self.bot.get_command("comic")(channel, comic="garfield")
+            await self.bot.get_command("comic")(channel, comic="peanuts")
         except Exception as e:
             await msg.delete()
             print(f"Daily comic failed for chanel {channel.name}.\n\nException:\n{e}")

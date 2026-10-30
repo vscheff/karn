@@ -38,7 +38,6 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 - `WEATHER_TOKEN` - API Token from openweathermap.org
 - `WORDNIK_TOKEN` - API Token from wordnik.com
 - `CHATGPT_TOKEN` - API Token from openai.com
-- `CHATGPT_ORG` - Organization ID from openai.com
 - `SQL_USER` - Username for MariaDB account
 - `SQL_PASSWORD` - Password for MariaDB account
 - `LEONARDO_TOKEN` - API Token from leonardo.ai
@@ -119,7 +118,7 @@ All hat commands (excluding `$list` and `$set_default`) use the hat set as defau
 - `fact` - Sends a random fun fact. By using the `-n` command flag you can request only "Not Safe For Work" fun facts.
 - `flip` - Sends either "heads" or "tails" by random selection. You can flip multiple coins by including an integer argument: `$flip 3`.
 - `number` - Sends a random number within a given range. If only one integer argument is specified, a value of 1 will be implicitly used as the lower bound of the range for positive numbers and a value of 0 will be implicity used as the upper bound of the range for non-positive numbers.
-- `roll` - Sends the result of rolling a specified set of dice. Arguments need to be in the format `xDn` where `x` is the number of dice and `n` is the number of sides on the dice: `$roll 4d20`. If only one dice is being rolled, the 1 can be ommited: `$roll d20`. You can roll multiple types of dice by using the `-m` command flag and specifying the dice as a comma-seperated list: `$roll -m 4d20, 3d6, 2d100`. Note, dice can have any number of sides, they do not have to be "standard" dice: `$roll 2d13`.
+- `roll` - Sends the result of rolling a specified set of dice. Arguments need to be in the format `xDn` where `x` is the number of dice and `n` is the number of sides on the dice: `$roll 4d20`. If only one dice is being rolled, the 1 can be ommited: `$roll d20`. If no arguments are provided, the command will implicitly roll 1d100. You can roll multiple types of dice by using the `-m` command flag and specifying the dice as a comma-seperated list: `$roll -m 4d20, 3d6, 2d100`. Note, dice can have any number of sides, they do not have to be "standard" dice: `$roll 2d13`.
 - `shuffle` - Shuffles the order of a comma-seperated list.
 
 ### Rating

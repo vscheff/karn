@@ -7,7 +7,7 @@ import src.help_messages as hlp
 from src.utils import get_flags, package_message
 
 
-MAX_ROLL = 2 ** 18
+MAX_ROLL = 2 ** 32
 
 
 class Random(Cog):
@@ -118,8 +118,8 @@ class Random(Cog):
     # param dice - string representing dice to be rolled in xDn format
     @hybrid_command(help=hlp.ROLL_FULL,
                     brief="Rolls dice in the classic \"xDn\" format")
-    async def roll(self, ctx, *, dice: str):
-        flags, query = get_flags(dice, True)
+    async def roll(self, ctx, *, dice: str=None):
+        flags, query = ([], "1d100") if dice is None else get_flags(dice, True)
 
         if 'm' in flags:
             query = [i.strip() for i in query.split(',')]
@@ -144,7 +144,7 @@ class Random(Cog):
                 return
             
             if quantity >= MAX_ROLL or size >= MAX_ROLL:
-                await ctx.send(f"Please only use integers smaller than {MAX_ROLL}.")
+                await ctx.send(f"Please only use integers smaller than {MAX_ROLL:,}.")
                 return
             
             dice.append({"quantity": quantity, "size": size})
@@ -172,10 +172,3 @@ class Random(Cog):
 
         await package_message('\n'.join(roll_list), ctx)
 
-    @roll.error
-    async def roll_error(self, ctx, error):
-        if isinstance(error, errors.MissingRequiredArgument):
-            await ctx.send("You must include a dice to roll.\n"
-                           "Example: `$roll 4d20`\n\n"
-                           "Please use `$help roll` for more information.")
-            error.handled = True

@@ -389,6 +389,7 @@ Where **x** is the quantity of dice being rolled, and **n** is the number of sid
 Example: `$roll 3d20`
 When rolling only one die, you may ommit the leading "1".
 Example: `$roll d6`
+If no arguments are provided, the command will implicitly roll 1d100.
 
 This command has the following flags:
 * **-m**: Allows you to roll multiple dice simultaneously given by a comma-separated list.

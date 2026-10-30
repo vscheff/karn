@@ -10,13 +10,14 @@ from os import getenv
 from random import choice, randint
 from re import DOTALL, IGNORECASE, search, sub
 from requests import post
-from tiktoken import encoding_for_model
+from tiktoken import encoding_for_model, get_encoding
 from zoneinfo import ZoneInfo
 
 
 # Local dependencies
 from src.Cogs.Query import get_weather
-from src.global_vars import FILE_ROOT_DIR, GEN_MSG
+from src.context import *
+from src.global_vars import FILE_ROOT_DIR
 import src.help_messages as hlp
 from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SUPPORTED_SPEEDS, SUPPORTED_VOICES,             \
                       get_cursor, get_flags, get_id_from_mention, get_json_from_socket, get_readme,         \
@@ -33,12 +34,17 @@ DEFAULT_LEONARDO_MODEL = "b2614463-296c-462a-9586-aafdb8f00e36"
 LEONARDO_URL = "https://cloud.leonardo.ai/api/rest/v1/generations"
 
 # Constants (set by OpenAI and the encoding they use)
-MODEL = "gpt-5-mini"
-ENCODING = encoding_for_model(MODEL)
-TOKENS_PER_MESSAGE = 3  # Tokens required for each context message regardless of message length
-TOKENS_PER_REPLY = 3    # Tokens required for the response from OpenAI regardless of response length
-INPUT_COST = 0.25 / 1_000_000
-OUTPUT_COST = 2.00 / 1_000_000
+MODEL = "gpt-6-luna"
+
+try:
+    ENCODING = encoding_for_model(MODEL)
+except KeyError:
+    ENCODING = get_encoding("o200k_base")
+
+TOKENS_PER_MESSAGE = 3  # Approximate structural overhead per message
+TOKENS_PER_REPLY = 3    # Approximate overhead for assistant-response priming
+INPUT_COST = 0.20 / 1_000_000
+OUTPUT_COST = 0.75 / 1_000_000
 
 # Project specific constants
 MAX_INPUT_TOKENS = 40_000       # Maximum number of tokens for context and response from OpenAI
@@ -60,18 +66,13 @@ ERROR_MESSAGE = "An error occured while trying to generate your message. Please 
 DEFAULT_REASONING = "low"
 DEFAULT_VERBOSITY = "low"
 MAXIMUM_FILE_LINES = 128
+FILE_COMPLETION_TEMP = 1.1
 TARGET_COST = 0.01
 
 # The default context message used to "prime" the language model in preparation for it to act as our AI assistant
 GENESIS_MESSAGE = {"role": "developer", "content": GEN_MSG}
-
-TOOL_RESPONSE = {"role": "developer",
-                 "content": "Any function call with an output of \"done\" has been already been handled. You do not need to fulfill the "
-                             "requests from these function calls. You may provide information about the function call if you would like. "
-                             "However, you do not need to fulfill the request in your response. For example, if the user requests a Magic: "
-                             "the Gathering card, the card will be sent automitically when the `card` function is called. You should not include "
-                             "a link to the card in your own response."
-                }
+FILE_GENESIS = {"role": "developer", "content": FILE_MSG}
+TOOL_RESPONSE = {"role": "developer", "content": TOOL_MSG}
 
 class AI(Cog):
 
@@ -82,7 +83,7 @@ class AI(Cog):
         self.bot = bot
         self.conn = conn
         self.reply_chance = 1
-        self.client = AsyncOpenAI(api_key=OPENAI_API_KEY, organization=OPENAI_ORGANIZATION)
+        self.client = AsyncOpenAI(api_key=OPENAI_API_KEY)
         self.tools_token_cost = get_tool_token_cost(tools, ENCODING)
         self.trackers = {}
 
@@ -327,7 +328,7 @@ class AI(Cog):
         flags, not_flags = get_flags(ctx.message.content if inp_prompt is None else inp_prompt, make_dic=True, no_args=['c'])
         chat_completion = 'c' in flags
 
-        if 'f' in flags:
+        if (file_context := 'f' in flags):
             try:
                 context, encoded_len = self.build_context_from_file(ctx.guild.id, flags['f'])
             except FileNotFoundError:
@@ -359,6 +360,10 @@ class AI(Cog):
                                          "verbosity": DEFAULT_VERBOSITY,
                              "max_completion_tokens": max_output_tokens
                              } 
+            
+            if file_context:
+                openai_kwargs["reasoning_effort"] = "none"
+                openai_kwargs["temperature"] = FILE_COMPLETION_TEMP
         else:
             openai_kwargs = {            "model": MODEL,
                                          "input": context,
@@ -689,10 +694,6 @@ class AI(Cog):
 
     # Called to read through server messages and feed them into the $prompt command if necessary
     async def send_reply(self, msg):
-        # Don't respond to any messages that are too short
-        if len(msg.clean_content) < MIN_MESSAGE_LEN:
-            return
-
         # Check if the message contains the bot's name (Karn) but not as a voted item (Karn++ or Karn--)
         # https://regex101.com/r/qA25Ux/1
         if search(r"[Kk]arn(?:\Z|[^+\-])", msg.clean_content):
@@ -724,8 +725,22 @@ class AI(Cog):
 
             return await self.make_llm_request(await self.bot.get_context(msg))
 
+        # Don't respond to any messages that are too short
+        if len(msg.clean_content) < MIN_MESSAGE_LEN:
+            return
+
         # Don't respond to messages that are only one word
         if len(msg.clean_content.split()) <= 1:
+            return
+
+        # Don't respond to messages that only contain tags
+        # https://regex101.com/r/acF54R/3
+        if all(search(r"^<@&*\d+>$|@everyone|@here", word) for word in msg.content.split()):
+            return
+
+        # Don't respond to messages that contain only a voted item (i.e. "python++")
+        # https://regex101.com/r/9eJZfe/2
+        if search(r"\A(?:\([\w\s']+\)|[\w']+)(?:--|\+\+)", msg.content):
             return
 
         cursor = get_cursor(self.conn)
@@ -743,23 +758,6 @@ class AI(Cog):
             return
 
         cursor.close()
-
-        # Don't respond to messages that only contain tags
-        # https://regex101.com/r/acF54R/3
-        if all(search(r"^<@&*\d+>$|@everyone|@here", word) for word in msg.content.split()):
-            return
-
-        # Don't respond to messages that contain only a voted item (i.e. "python++")
-        # https://regex101.com/r/9eJZfe/2
-        if search(r"\A(?:\([\w\s']+\)|[\w']+)(?:--|\+\+)", msg.content):
-            return
-
-        # Don't respond to messages that contain a URL
-        # https://regex101.com/r/vFpIxB/1
-        if search(r"(?i)\b((?:https?://|www\d{0,3}[.]|[a-z0-9.\-]+[.][a-z]{2,4}/)(?:[^\s()<>]+|\(([^\s()<>]+|"
-                  r"(\([^\s()<>]+\)))*\))+(?:\(([^\s()<>]+|(\([^\s()<>]+\)))*\)|[^\s`!()\[\]{};:'\".,<>?«»“”‘’]))",
-                  msg.content):
-            return
 
         # Random chance to respond to any given message
         if randint(1, REPLY_UPPER_LIMIT) <= self.reply_chance:
