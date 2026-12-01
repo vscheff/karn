@@ -1,13 +1,18 @@
 from asyncio import CancelledError
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from json import dumps, loads
 from time import monotonic
 from typing import Callable, Optional
 
+from src.LLM.session import ADAPTIVE_REASONING_LEVELS, LUNA_REASONING_LEVELS, VERBOSITY_LEVELS
+
 
 MAX_TOOL_ARGUMENT_CHARS = 16_000
 MAX_TOOL_RESULT_CHARS = 64_000
 MAX_IMAGE_RESULTS = 10
+CONFIGURATION_REASONS = ("complex programming", "math or logic", "technical investigation", "analysis or synthesis",
+                         "competing constraints", "accuracy or reliability", "deliverable detail")
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,7 @@ class ToolExecution:
     executed: bool = False
     duration: float = 0
     error_type: Optional[str] = None
+    configuration: Optional[dict] = None
 
     async def send(self, *args, **kwargs):
         self.result.delivery_uncertain = True
@@ -65,14 +71,19 @@ class Tool:
     properties: dict
     handler: Callable
     external_effect: bool = False
+    uses_session: bool = False
+    available_properties: Optional[Callable] = None
 
-    def definition(self, chat_completion=False):
+    def definition(self, session):
+        properties = self.available_properties(session, self.properties) if self.available_properties else self.properties
+        if properties is None:
+            return None
+
         function = {"name": self.name, "description": self.description, "strict": True,
                     "parameters": {"type": "object", "additionalProperties": False,
-                                   "properties": {key: value.copy() for key, value in self.properties.items()},
-                                   "required": list(self.properties)}}
+                                   "properties": deepcopy(properties), "required": list(properties)}}
 
-        if chat_completion:
+        if session.chat_completion:
             return {"type": "function", "function": function}
 
         return {"type": "function", **function}
@@ -89,32 +100,43 @@ class Tool:
         if not isinstance(arguments, dict) or arguments.keys() != self.properties.keys():
             raise ValueError("Supply exactly the arguments defined for this tool.")
 
-        # The registered schemas currently use required strings and bounded integers.
+        # Strict schemas use required properties with null for a setting the caller can leave unchanged.
         for name, schema in self.properties.items():
             value = arguments[name]
-            if schema["type"] == "string":
-                if not isinstance(value, str) or not value.strip() or len(value) > schema["maxLength"]:
-                    raise ValueError(f"{name} must be nonblank text of at most {schema['maxLength']} characters.")
+            value_type = schema["type"]
+            if value_type == ["string", "null"]:
+                if value is None:
+                    continue
+                value_type = "string"
+
+            if value_type == "string":
+                max_length = schema.get("maxLength", MAX_TOOL_ARGUMENT_CHARS)
+                if not isinstance(value, str) or not value.strip() or len(value) > max_length:
+                    raise ValueError(f"{name} must be nonblank text of at most {max_length} characters.")
                 arguments[name] = value.strip()
-            elif schema["type"] == "integer":
+            elif value_type == "integer":
                 if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
                     raise ValueError(f"{name} must be an integer from {schema['minimum']} to {schema['maximum']}.")
             else:
                 raise ValueError("This tool has an unsupported parameter type.")
 
+            if "enum" in schema and arguments[name] not in schema["enum"]:
+                raise ValueError(f"{name} must be one of the allowed values.")
+
         return arguments
 
 
 class ToolDispatcher:
-    def __init__(self, tools):
-        self.tools = {tool.name: tool for tool in tools}
+    def __init__(self, session):
+        self.session = session
+        self.tools = {tool.name: tool for tool in session.tools}
         self.previous_effects = {}
         self.uncertain_tools = set()
 
-    async def execute(self, ctx, call, history):
+    async def execute(self, ctx, call, *, can_continue):
         tool = self.tools.get(call.name)
         execution = ToolExecution(tool.name if tool else "unknown", ctx.send)
-        history.append(execution)
+        self.session.tool_history.append(execution)
         result = execution.result
         started = monotonic()
 
@@ -140,7 +162,10 @@ class ToolDispatcher:
 
             execution.executed = True
             try:
-                await tool.handler(ctx, execution, **arguments)
+                if tool.uses_session:
+                    await tool.handler(self.session, execution, can_continue=can_continue, **arguments)
+                else:
+                    await tool.handler(ctx, execution, **arguments)
                 result.success = result.error is None
             except CancelledError:
                 self.mark_failure(tool, result, "TOOL_CANCELLED")
@@ -231,6 +256,56 @@ async def readme(ctx, execution):
     execution.result.data = get_readme()
 
 
+def configuration_properties(session, properties):
+    limits = session.limits
+    if (not session.supports_adaptive_configuration or session.config_changes >= limits.max_config_changes
+            or session.request_count >= limits.max_requests or len(session.tool_history) >= limits.max_tool_calls):
+        return None
+
+    current = LUNA_REASONING_LEVELS.index(session.reasoning_effort)
+    maximum = LUNA_REASONING_LEVELS.index(limits.max_reasoning_effort)
+    available = [level for level in ADAPTIVE_REASONING_LEVELS if current < LUNA_REASONING_LEVELS.index(level) <= maximum]
+    return {**properties, "reasoning_effort": {**properties["reasoning_effort"], "enum": [*available, None]}}
+
+
+async def configure_response(session, execution, reasoning_effort, verbosity, reason, *, can_continue):
+    result = execution.result
+    previous = {"reasoning_effort": session.reasoning_effort, "verbosity": session.verbosity}
+    execution.configuration = {"reason": reason, "previous": previous, "current": previous, "changed": False}
+
+    if not session.supports_adaptive_configuration:
+        return result.fail("CONFIGURATION_UNAVAILABLE", "This model and API mode do not support adaptive configuration.")
+    if reasoning_effort is None and verbosity is None:
+        return result.fail("MISSING_CONFIGURATION", "Supply a reasoning effort, verbosity, or both.")
+
+    limits = session.limits
+    updated = {"reasoning_effort": reasoning_effort or session.reasoning_effort, "verbosity": verbosity or session.verbosity}
+    if updated == previous:
+        result.data = {"previous": previous, "current": previous, "changed": False}
+        return
+
+    if updated["reasoning_effort"] != session.reasoning_effort:
+        requested = LUNA_REASONING_LEVELS.index(reasoning_effort)
+        if requested < LUNA_REASONING_LEVELS.index(session.reasoning_effort):
+            return result.fail("REASONING_DECREASE_NOT_ALLOWED", "Reasoning effort can only increase within an invocation.")
+        if requested > LUNA_REASONING_LEVELS.index(limits.max_reasoning_effort):
+            return result.fail("REASONING_LIMIT_EXCEEDED", f"The maximum adaptive reasoning effort is {limits.max_reasoning_effort}.")
+
+    if session.last_config_request == session.request_count:
+        return result.fail("CONFIGURATION_ALREADY_CHANGED", "This model response already changed the session configuration.")
+    if session.config_changes >= limits.max_config_changes:
+        return result.fail("CONFIGURATION_LIMIT_EXCEEDED", "This invocation has no configuration changes remaining.")
+    if not can_continue or not session.remaining_seconds:
+        return result.fail("CONFIGURATION_BUDGET_EXHAUSTED", "The remaining execution budget cannot fit a continuation.")
+
+    session.reasoning_effort = updated["reasoning_effort"]
+    session.verbosity = updated["verbosity"]
+    session.config_changes += 1
+    session.last_config_request = session.request_count
+    result.data = {"previous": previous, "current": updated, "changed": True}
+    execution.configuration.update(result.data)
+
+
 TOOLS = (
     Tool("generate", "Generates an image and sends it to the channel",
          {"prompt": {"type": "string", "description": "Prompt used to generate the image", "maxLength": 2000}},
@@ -249,4 +324,12 @@ TOOLS = (
          remind, external_effect=True),
     Tool("readme", "Retrieves Karn's documentation. Use when asked what Karn can do or how to use its commands, flags, and aliases.",
          {}, readme),
+    Tool("configure_response", "Adjusts reasoning effort or verbosity for the next turn of the current invocation.",
+         {"reasoning_effort": {"type": ["string", "null"], "enum": [*ADAPTIVE_REASONING_LEVELS, None],
+                               "description": "Higher reasoning effort, or null to keep the current effort"},
+          "verbosity": {"type": ["string", "null"], "enum": [*VERBOSITY_LEVELS, None],
+                         "description": "Desired verbosity, or null to keep the current verbosity"},
+          "reason": {"type": "string", "enum": list(CONFIGURATION_REASONS),
+                     "description": "Brief category for why this change would materially help"}},
+         configure_response, uses_session=True, available_properties=configuration_properties),
 )

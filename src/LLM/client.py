@@ -23,14 +23,17 @@ class OpenAIClient:
 
     async def request(self, session, input_items, max_output_tokens, previous_response_id):
         instructions = get_request_instructions(session)
+        tools = [definition for tool in session.tools if (definition := tool.definition(session)) is not None]
         if session.chat_completion:
-            return await self.request_chat_completion(session, input_items, max_output_tokens, instructions)
+            return await self.request_chat_completion(session, input_items, max_output_tokens, instructions, tools)
 
         kwargs = {"model": session.model, "input": input_items, "instructions": instructions,
-                  "reasoning": {"effort": session.reasoning_effort}, "text": {"verbosity": session.verbosity},
                   "max_output_tokens": max_output_tokens, "timeout": session.remaining_seconds}
-        if session.tools:
-            kwargs["tools"] = [tool.definition() for tool in session.tools]
+        if session.supports_model_settings:
+            kwargs["reasoning"] = {"effort": session.reasoning_effort}
+            kwargs["text"] = {"verbosity": session.verbosity}
+        if tools:
+            kwargs["tools"] = tools
         if previous_response_id is not None:
             kwargs["previous_response_id"] = previous_response_id
 
@@ -47,17 +50,18 @@ class OpenAIClient:
                       for item in response.output if item.type == "function_call")
         return ModelTurn(text=response.output_text, calls=calls, response_id=response.id)
 
-    async def request_chat_completion(self, session, messages, max_output_tokens, instructions):
+    async def request_chat_completion(self, session, messages, max_output_tokens, instructions, tools):
         first_conversation = next((i for i, msg in enumerate(messages) if msg["role"] != "developer"), len(messages))
         scope = {"role": "developer", "content": instructions}
         kwargs = {"model": session.model, "messages": [*messages[:first_conversation], scope, *messages[first_conversation:]],
-                  "reasoning_effort": session.reasoning_effort,
-                  "verbosity": session.verbosity, "max_completion_tokens": max_output_tokens,
-                  "timeout": session.remaining_seconds}
+                  "max_completion_tokens": max_output_tokens, "timeout": session.remaining_seconds}
+        if session.supports_model_settings:
+            kwargs["reasoning_effort"] = session.reasoning_effort
+            kwargs["verbosity"] = session.verbosity
         if session.temperature is not None:
             kwargs["temperature"] = session.temperature
-        if session.tools:
-            kwargs["tools"] = [tool.definition(chat_completion=True) for tool in session.tools]
+        if tools:
+            kwargs["tools"] = tools
 
         response = await self.client.chat.completions.create(**kwargs)
         self.record_usage(session, response.usage)

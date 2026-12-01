@@ -7,9 +7,10 @@ from zoneinfo import ZoneInfo
 from tiktoken import encoding_for_model, get_encoding
 
 from src.global_vars import FILE_ROOT_DIR
+from src.LLM.session import LUNA_MODEL
 
 
-MODEL = "gpt-6-luna"
+MODEL = LUNA_MODEL
 
 try:
     ENCODING = encoding_for_model(MODEL)
@@ -123,6 +124,23 @@ not be confirmed. Do not retry completed or unconfirmed actions. A `replayed` re
 Use these fields to describe partial success or uncertainty accurately. Never invent actions or results.
 """
 
+CONFIGURATION_MSG = \
+"""
+Use `configure_response` when it is available and a change would materially improve the triggering request. Reasoning
+escalation can help with complex programming or architecture, difficult math or logic, technical investigations, substantial
+analysis or synthesis, or competing constraints. Keep the current effort for casual chat, simple facts, straightforward
+lookups, routine tools, simple calculations, and basic explanations. Request length, subject matter, and the number of
+tool calls are insufficient reasons on their own.
+
+When additional reasoning should guide a difficult analysis or consequential action, request it before starting that work.
+The new settings take effect on the next model turn. Consider escalation later if retrieved information reveals a harder task.
+
+Choose verbosity independently. The current setting still allows a detailed answer when needed. Change verbosity when it
+materially improves the requested deliverable or complements an otherwise worthwhile configuration change. Minor differences
+in length do not warrant another turn. Use null to keep a setting and select a brief reason from the schema. Respect the
+available settings and limits. Keep configuration decisions out of the reply unless the user asks about them.
+"""
+
 GENESIS_MESSAGE = {"role": "developer", "content": GEN_MSG}
 FILE_GENESIS = {"role": "developer", "content": FILE_MSG}
 
@@ -130,7 +148,12 @@ FILE_GENESIS = {"role": "developer", "content": FILE_MSG}
 def get_request_instructions(session):
     instructions = (f"The triggering Discord message ID is {session.message_id}. "
                     f"The requesting Discord user ID is {session.user_id}.\n" + REQUEST_SCOPE_MSG)
-    return instructions + TOOL_MSG if session.tools else instructions
+    if session.tools:
+        instructions += TOOL_MSG
+    if (session.supports_adaptive_configuration and session.limits.max_config_changes
+            and any(tool.name == "configure_response" for tool in session.tools)):
+        instructions += CONFIGURATION_MSG
+    return instructions
 
 
 def build_context_from_file(guild_id, filename):
@@ -248,6 +271,8 @@ def get_tool_token_cost(tools):
 
         for name, prop in tool.properties.items():
             num_tokens += TOKENS_PER_TOOL_PROPERTY + len(ENCODING.encode(f"{name}:{prop['type']}:{prop['description'].rstrip('.')}"))
+            if "enum" in prop:
+                num_tokens += len(ENCODING.encode(dumps(prop["enum"])))
 
     return num_tokens
 

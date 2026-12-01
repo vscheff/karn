@@ -71,7 +71,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["input"], self.context)
         self.assertEqual(request["reasoning"], {"effort": "low"})
         self.assertEqual(request["text"], {"verbosity": "low"})
-        self.assertEqual({tool["name"] for tool in request["tools"]}, {"generate", "card", "image", "weather", "remind", "readme"})
+        self.assertEqual({tool["name"] for tool in request["tools"]},
+                         {"generate", "card", "image", "weather", "remind", "readme", "configure_response"})
+        self.assertEqual(session.config_changes, 0)
         self.assertEqual(len(logs.output), 1)
         self.assertIn(session.invocation_id, logs.output[0])
         self.assertIn("requests=1 tool_calls=0 tool_executions=0 input_tokens=20 output_tokens=10", logs.output[0])

@@ -47,6 +47,8 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 - `AGENT_MAX_SECONDS` - Time limit for context construction, model requests, and tool execution (default 120 seconds)
 - `AGENT_REASONING_EFFORT` - Default reasoning effort for conversation (default `low`)
 - `AGENT_VERBOSITY` - Default verbosity for conversation (default `low`)
+- `AGENT_MAX_REASONING_EFFORT` - Ceiling for adaptive reasoning increases (`low`, `medium`, or `high`, default `high`). An explicit starting effort still applies.
+- `AGENT_MAX_CONFIG_CHANGES` - Maximum successful adaptive configuration changes per prompt (default 2, set to 0 to disable)
 
 ## Usage
 ### Standard Commands
@@ -56,6 +58,8 @@ Much of Karn's functionality is accessed through his standard commands. All stan
 Karn uses GPT-6 Luna through the OpenAI Responses API by default. `$prompt -c` uses Chat Completions for a text response. The basic way to access this functionality is through the use of the `$prompt` command. However, any message that contains "Karn" will prompt a response from Karn that will be generated from the LLM. Additionally, there is a random chance that messages sent in the server will receive a response generated from the LLM. The likelihood of this occuring will increase as more messages are received that don't trigger a response. Through the use of the `$ignore` command you can prevent Karn from responding to unprompted messages from a specific user or within a specific channel. Karn will never send an unprompted response to a message that is only one word, only contains tags, only contains voted items, or contains a URL. Additionally, if Karn determines his unprompted response is not helpful, he will not send it to the server.
 
 When generating a response from the LLM, Karn will include preceeding messages as context for the request. This helps the LLM understand the context of the conversation, allowing for more relevant replies. The exact number of messages included is variable, and depends on the token length of the messages.
+
+On the Responses path, Karn can increase reasoning effort or adjust verbosity when it would materially improve the request. Changes apply to later turns of that invocation and count against the usual execution budgets.
 
 In liue of building context from channel messages, you can instead use a file from your server's directory to build context by using the `-f` flag and specifying a file. Doing so will prompt Karn to reply with a line similar to the lines present in the file. For example, to send a response in the style of lines from file named "dracula": `$prompt -f dracula`. Note, this tends to work better with files that have many lines compared to files with a small number of lines. Further, if the lines contained in the file are excessively derogatory or offensive in nature, the LLM will often refuse to generate a response in the style of that file.
 

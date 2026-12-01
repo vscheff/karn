@@ -6,6 +6,10 @@ from typing import Optional
 from uuid import uuid4
 
 
+LUNA_MODEL = "gpt-6-luna"
+ADAPTIVE_REASONING_LEVELS = ("low", "medium", "high")
+LUNA_REASONING_LEVELS = ("none", *ADAPTIVE_REASONING_LEVELS, "xhigh", "max")
+VERBOSITY_LEVELS = ("low", "medium", "high")
 DEFAULT_REASONING = "low"
 DEFAULT_VERBOSITY = "low"
 
@@ -15,19 +19,27 @@ class AgentLimits:
     max_requests: int = 8
     max_tool_calls: int = 20
     max_seconds: float = 120
+    max_reasoning_effort: str = "high"
+    max_config_changes: int = 2
 
     def __post_init__(self):
         if self.max_requests < 1 or self.max_tool_calls < 1:
             raise ValueError("Agent request and tool limits must be positive integers")
         if not isfinite(self.max_seconds) or self.max_seconds <= 0:
             raise ValueError("Agent duration limit must be a positive, finite number")
+        if self.max_reasoning_effort not in ADAPTIVE_REASONING_LEVELS:
+            raise ValueError("AGENT_MAX_REASONING_EFFORT must be low, medium, or high")
+        if self.max_config_changes < 0:
+            raise ValueError("AGENT_MAX_CONFIG_CHANGES must be nonnegative")
 
     @classmethod
     def from_env(cls):
         defaults = cls()
-        return cls(int(getenv("AGENT_MAX_REQUESTS") or defaults.max_requests),
-                   int(getenv("AGENT_MAX_TOOL_CALLS") or defaults.max_tool_calls),
-                   float(getenv("AGENT_MAX_SECONDS") or defaults.max_seconds))
+        return cls(max_requests=int(getenv("AGENT_MAX_REQUESTS") or defaults.max_requests),
+                   max_tool_calls=int(getenv("AGENT_MAX_TOOL_CALLS") or defaults.max_tool_calls),
+                   max_seconds=float(getenv("AGENT_MAX_SECONDS") or defaults.max_seconds),
+                   max_reasoning_effort=getenv("AGENT_MAX_REASONING_EFFORT") or defaults.max_reasoning_effort,
+                   max_config_changes=int(getenv("AGENT_MAX_CONFIG_CHANGES") or defaults.max_config_changes))
 
 
 @dataclass
@@ -56,10 +68,27 @@ class AgentSession:
     duration: float = field(init=False, default=0)
     request_count: int = field(init=False, default=0)
     tool_history: list = field(init=False, default_factory=list)
+    config_changes: int = field(init=False, default=0)
+    last_config_request: Optional[int] = field(init=False, default=None)
     usage: TokenUsage = field(init=False, default_factory=TokenUsage)
     reply: str = field(init=False, default="")
     status: str = field(init=False, default="pending")
     detail: Optional[str] = field(init=False, default=None)
+
+    def __post_init__(self):
+        if self.supports_model_settings:
+            if self.reasoning_effort not in LUNA_REASONING_LEVELS:
+                raise ValueError("Reasoning effort is unsupported by GPT-6 Luna")
+            if self.verbosity not in VERBOSITY_LEVELS:
+                raise ValueError("Verbosity is unsupported by GPT-6 Luna")
+
+    @property
+    def supports_model_settings(self):
+        return self.model == LUNA_MODEL
+
+    @property
+    def supports_adaptive_configuration(self):
+        return self.supports_model_settings and not self.chat_completion
 
     @property
     def remaining_seconds(self):

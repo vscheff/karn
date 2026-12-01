@@ -54,7 +54,7 @@ class Agent:
             return
 
         max_output_tokens = get_output_token_limit(input_tokens)
-        dispatcher = ToolDispatcher(session.tools)
+        dispatcher = ToolDispatcher(session)
         seen_call_ids = set()
         previous_response_id = None
 
@@ -88,12 +88,15 @@ class Agent:
             seen_call_ids.update(call_ids)
 
             results = []
+            # Continuation needs space for every tool result in this response and one more model request.
+            can_continue = (session.request_count < session.limits.max_requests
+                            and len(session.tool_history) + len(turn.calls) <= session.limits.max_tool_calls)
             for call in turn.calls:
                 self.check_duration(session)
                 if len(session.tool_history) >= session.limits.max_tool_calls:
                     raise BudgetExceeded("tool_calls")
 
-                result = await dispatcher.execute(ctx, call, session.tool_history)
+                result = await dispatcher.execute(ctx, call, can_continue=can_continue)
                 results.append((call.call_id, result))
 
             input_items, previous_response_id = self.client.continuation(session, input_items, turn, results)
@@ -105,17 +108,24 @@ class Agent:
 
     @staticmethod
     def log_session(session):
-        tools = [{"name": tool.name, "seconds": round(tool.duration, 3), "executed": tool.executed,
-                  "outcome": tool.result.error["code"] if tool.result.error else "success",
-                  "error_type": tool.error_type, "delivered": tool.result.delivered,
-                  "side_effect": tool.result.side_effect, "delivery_uncertain": tool.result.delivery_uncertain,
-                  "replayed": tool.result.replayed} for tool in session.tool_history]
+        tools = []
+        for tool in session.tool_history:
+            details = {"name": tool.name, "seconds": round(tool.duration, 3), "executed": tool.executed,
+                       "outcome": tool.result.error["code"] if tool.result.error else "success",
+                       "error_type": tool.error_type, "delivered": tool.result.delivered,
+                       "side_effect": tool.result.side_effect, "delivery_uncertain": tool.result.delivery_uncertain,
+                       "replayed": tool.result.replayed}
+            if tool.configuration is not None:
+                details["configuration"] = tool.configuration
+            tools.append(details)
+
         level = INFO if session.status in ("completed", "context_missing", "cancelled") else WARNING
         logger.log(level, "Agent %s user=%s guild=%s channel=%s message=%s model=%s api=%s status=%s detail=%s "
                           "seconds=%.3f requests=%d tool_calls=%d tool_executions=%d input_tokens=%d output_tokens=%d "
-                          "cached_tokens=%d reasoning_tokens=%d tools=%s",
+                          "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s",
                    session.invocation_id, session.user_id, session.guild_id, session.channel_id, session.message_id,
                    session.model, "chat_completions" if session.chat_completion else "responses", session.status,
                    session.detail, session.duration, session.request_count, len(tools),
                    sum(tool.executed for tool in session.tool_history), session.usage.input, session.usage.output,
-                   session.usage.cached, session.usage.reasoning, tools)
+                   session.usage.cached, session.usage.reasoning, session.config_changes, session.reasoning_effort,
+                   session.verbosity, tools)
