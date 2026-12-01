@@ -24,7 +24,7 @@ TOKENS_PER_TOOL_PROPERTIES = 15
 TOKENS_PER_TOOL_PROPERTY = 3
 INPUT_COST = 0.20 / 1_000_000
 OUTPUT_COST = 0.75 / 1_000_000
-TARGET_COST = 0.01
+TARGET_COST = 0.02
 MAX_INPUT_TOKENS = 40_000
 MAX_DAYS_OLD = 256
 MAXIMUM_FILE_LINES = 128
@@ -194,7 +194,7 @@ async def build_context(trigger, bot_user, sys_msg, session, inp_prompt=None):
     num_tokens = 0 if chat_completion else TOKENS_PER_REPLY + get_token_len(sys_msg) + get_tool_token_cost(session.tools)
     num_tokens += get_token_len(context) + get_token_len({"role": "developer", "content": get_request_instructions(session)})
     after = trigger.created_at - timedelta(days=MAX_DAYS_OLD)
-    target_input_cost = TARGET_COST / 2
+    target_input_cost = TARGET_COST / 4
 
     async for message in trigger.channel.history(before=trigger, after=after, oldest_first=False):
         if message.id >= trigger.id:
