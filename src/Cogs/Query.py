@@ -4,8 +4,8 @@ from copy import deepcopy
 from discord import Embed, File
 from discord.ext.commands import Cog, errors, hybrid_command
 from ddgs import DDGS
-from os import getenv, remove
-from os.path import exists
+from io import BytesIO
+from os import getenv
 from PIL import Image
 from random import choice, randint
 from requests import get
@@ -16,16 +16,13 @@ from xkcd import getComic, getLatestComic, getLatestComicNum, getRandomComic
 from src.global_vars import USER_AGENT
 import src.help_messages as hlp
 from src.us_state_abbrev import abbrev_to_us_state as states
-from src.utils import TEMP_DIR
 from src.utils import get_flags, is_slash_command, is_supported_filetype, get_supported_filetype, package_message, run_blocking
 
 
 DEFAULT_RESULT_COUNT = 1
+LOOKUP_TIMEOUT = 10
 
 # $card constants
-FACE_0 = f"{TEMP_DIR}/face_0.png"
-FACE_1 = f"{TEMP_DIR}/face_1.png"
-OUTPUT_PNG = f"{TEMP_DIR}/output.png"
 SCRYFALL_URL = "https://api.scryfall.com/cards"
 
 # $define constants
@@ -45,33 +42,36 @@ class Query(Cog):
                     brief="Returns data of an MtG card")
     async def card(self, ctx, *, card: str):
         flags, query = get_flags(card)
-        card_name = ' '.join(query)
-        headers = {"User-Agent": USER_AGENT}
+        _, error = await self.send_cards(ctx.send, ' '.join(query), randomize='r' in flags)
+        if error:
+            return await ctx.send(error)
 
-        if 'r' in flags:
-            card_req = get(f"{SCRYFALL_URL}/random", params={'q': "game:paper -stamp:acorn"}, headers=headers)
-            card_json = card_req.json()
+    async def send_cards(self, send, card_name, randomize=False):
+        headers = {"User-Agent": USER_AGENT}
+        if randomize:
+            url, params = f"{SCRYFALL_URL}/random", {'q': "game:paper -stamp:acorn"}
         else:
-            card_json = get(f"{SCRYFALL_URL}/named", params={"fuzzy": card_name}, headers=headers).json()
+            url, params = f"{SCRYFALL_URL}/named", {"fuzzy": card_name}
+
+        card_req = await run_blocking(get, url, params=params, headers=headers, timeout=LOOKUP_TIMEOUT)
+        card_json = card_req.json()
 
         if "status" not in card_json:
-            await send_card(ctx, card_json)
-        elif "type" in card_json:
-            card_req = get(f"{SCRYFALL_URL}/search", params={'q': f"{card_name} game:paper"}, headers=headers)
-            card_json = card_req.json()
+            await send_card(send, card_json)
+            return 1, None
 
-            if "status" in card_json:
-                return await ctx.send(card_json["details"])
+        if "type" not in card_json:
+            return 0, card_json["details"]
 
-            for card_data in card_json["data"]:
-                await send_card(ctx, card_data)
-        else:
-            return await ctx.send(card_json["details"])
+        card_req = await run_blocking(get, f"{SCRYFALL_URL}/search", params={'q': f"{card_name} game:paper"},
+                                      headers=headers, timeout=LOOKUP_TIMEOUT)
+        card_json = card_req.json()
+        if "status" in card_json:
+            return 0, card_json["details"]
 
-        if exists(OUTPUT_PNG):
-            remove(FACE_0)
-            remove(FACE_1)
-            remove(OUTPUT_PNG)
+        for card_data in card_json["data"]:
+            await send_card(send, card_data)
+        return len(card_json["data"]), None
 
     @card.error
     async def card_error(self, ctx, error):
@@ -161,25 +161,23 @@ class Query(Cog):
     async def image(self, ctx, *, query: str):
         flags, query = get_flags(query)
         sub_arg = int(query.pop(0)) if 'c' in flags and query and query[0].isnumeric() else None
-        randomize = 'r' in flags
+        await self.send_images(ctx.send, ' '.join(query), sub_arg or DEFAULT_RESULT_COUNT, randomize='r' in flags)
 
-        search_query = ' '.join(query)
+    async def send_images(self, send, search_query, count, randomize=False):
+        results = await run_blocking(DDGS().images, query=search_query, safesearch="off")
+        image_urls = [i["image"] for i in results or []]
+        sent = 0
 
-        if not (results := DDGS().images(query=search_query, safesearch="off")):
-            return await ctx.send(f"No results found for \"{search_query}\".")
-
-        image_urls = [i["image"] for i in results]
-        img_sent = False
-
-        for _ in range(sub_arg if sub_arg else DEFAULT_RESULT_COUNT):
+        for _ in range(count):
             if img := get_supported_filetype(image_urls, randomize):
-                await ctx.send(img)
-                img_sent = True
+                await send(img)
+                sent += 1
             else:
                 break
 
-        if not img_sent:
-            return await ctx.send(f"No results found for \"{search_query}\".")
+        if not sent:
+            await send(f"No results found for \"{search_query}\".")
+        return sent
 
     @image.error
     async def image_error(self, ctx, error):
@@ -314,7 +312,7 @@ class Query(Cog):
     @hybrid_command(help=hlp.WEATHER_FULL,
                     brief="Returns the weather of a city")
     async def weather(self, ctx, *, location: str):
-        await ctx.send(get_weather(location))
+        await ctx.send(await run_blocking(get_weather, location))
 
     @weather.error
     async def weather_error(self, ctx, error):
@@ -352,7 +350,10 @@ class Query(Cog):
 
 
 def get_weather(location, return_json=False):
-    city = [i.strip() for i in location.split(',') if i]
+    city = [i.strip() for i in location.split(',') if i.strip()]
+    if not city:
+        return "City not found"
+
     params = {"appid": WEATHER_API_KEY, "units": "imperial"}
 
     if city[0].isnumeric():
@@ -362,11 +363,11 @@ def get_weather(location, return_json=False):
             city = city[0]
         elif len(city) == 2:
             if len(city[1]) == 2:
-                city[1] = states[city[1].upper()]
+                city[1] = states.get(city[1].upper(), city[1])
             city = f"{city[0]},{city[1]}"
         params['q'] = city
 
-    weather = get(WEATHER_URL, params=params).json()
+    weather = get(WEATHER_URL, params=params, timeout=LOOKUP_TIMEOUT).json()
 
     if weather["cod"] == "404":
         return "City not found"
@@ -383,28 +384,32 @@ def get_weather(location, return_json=False):
            f"**Humidity:** {main['humidity']}%\n"                                               \
            f"**Visibility:** {weather['visibility'] // 1609} mi"
  
-async def send_card(ctx, card_json):
+async def send_card(send, card_json):
     if img_links := card_json.get("image_uris"):
-        await ctx.send(img_links["png"])
+        await send(img_links["png"])
     else:
-        merge_double(card_json["card_faces"][0]["image_uris"]["png"], card_json["card_faces"][1]["image_uris"]["png"])
-        await ctx.send(file=File(OUTPUT_PNG))
+        front, back = card_json["card_faces"][:2]
+        with await run_blocking(merge_double, front["image_uris"]["png"], back["image_uris"]["png"]) as img:
+            file = File(img, filename="output.png")
+            try:
+                await send(file=file)
+            finally:
+                file.close()
 
     if price := card_json['prices']['usd']:
-        await ctx.send(f"**Price:** ${price}")
+        await send(f"**Price:** ${price}")
 
 def merge_double(link0, link1):
-    with open(FACE_0, "wb") as img_file:
-        img_file.write(get(link0).content)
-
-    with open(FACE_1, "wb") as img_file:
-        img_file.write(get(link1).content)
-
-    img0 = remove_border_white(Image.open(FACE_0))
-    output_img = Image.new("RGBA", (img0.size[0] * 2, img0.size[1]), color=(0, 0, 0, 0))
-    output_img.paste(img0)
-    output_img.paste(remove_border_white(Image.open(FACE_1)), (img0.size[0], 0))
-    output_img.save(OUTPUT_PNG)
+    face0 = get(link0, timeout=LOOKUP_TIMEOUT).content
+    face1 = get(link1, timeout=LOOKUP_TIMEOUT).content
+    with Image.open(BytesIO(face0)) as img0, Image.open(BytesIO(face1)) as img1:
+        output_img = Image.new("RGBA", (img0.width * 2, img0.height), color=(0, 0, 0, 0))
+        output_img.paste(remove_border_white(img0))
+        output_img.paste(remove_border_white(img1), (img0.width, 0))
+        output = BytesIO()
+        output_img.save(output, format="PNG")
+        output.seek(0)
+        return output
 
 def remove_border_white(img, threshold=25):
     img = img.convert("RGBA")

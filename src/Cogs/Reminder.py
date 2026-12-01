@@ -16,6 +16,11 @@ DEFAULT_TZ = "America/Detroit"
 DEFAULT_REMIND_LIMIT = 50
 DEFAULT_LIST_LIMIT = 10
 
+
+class ReminderTimeError(ValueError):
+    pass
+
+
 @dataclass
 class Reminder:
     id: int
@@ -160,6 +165,14 @@ class Reminders(Cog):
             return await ctx.send("You must provide both a time and a message: `$remind <when> DELIMETER <message>`\n\n"
                                   "Please use `$help remind` for more information")
 
+        try:
+            _, confirmation = self.create_reminder(ctx, when_text, message)
+        except ReminderTimeError as error:
+            return await ctx.send(str(error))
+
+        await ctx.send(confirmation)
+
+    def create_reminder(self, ctx, when_text, message):
         # Add "today" if user only specified a time
         if match(r"^\s*\d{1,2}:\d{2}\s*$", when_text):
             when_text = f"today {when_text}"
@@ -167,15 +180,15 @@ class Reminders(Cog):
         tz_name = self.get_guild_tz(ctx.guild)
 
         if (remind_at_utc := self.parse_when(when_text, tz_name)) is None:
-            return await ctx.send("I couldn't understand that time.\n"
-                                  "Try things like:\n"
-                                  "* in 45 minutes\n"
-                                  "* tomorrow at 9am\n"
-                                  "* next friday at 5pm\n"
-                                  "* 2026-01-15 14:30")
+            raise ReminderTimeError("I couldn't understand that time.\n"
+                                    "Try things like:\n"
+                                    "* in 45 minutes\n"
+                                    "* tomorrow at 9am\n"
+                                    "* next friday at 5pm\n"
+                                    "* 2026-01-15 14:30")
 
         if remind_at_utc <= datetime.now(timezone.utc):
-            return await ctx.send("That time is in the past. Which is bold, but not useful.")
+            raise ReminderTimeError("That time is in the past. Which is bold, but not useful.")
 
         r_id = self.insert_reminder(
                 guild_id=ctx.guild.id if ctx.guild else 0,
@@ -186,7 +199,7 @@ class Reminders(Cog):
 
         local = remind_at_utc.astimezone(ZoneInfo(tz_name))
 
-        await ctx.send(f"Reminder #{r_id} set for **{local:%a, %b %d %Y %I:%M %p} ({tz_name})**")
+        return r_id, f"Reminder #{r_id} set for **{local:%a, %b %d %Y %I:%M %p} ({tz_name})**"
 
     @remind.error
     async def remind_error(self, ctx, error):

@@ -1,55 +1,36 @@
-from asyncio import sleep
-from datetime import datetime, timedelta
+from asyncio import Lock, TimeoutError, sleep, wait_for
 from discord import ClientException, Interaction, Message
 from discord.app_commands import ContextMenu
 from discord.ext.tasks import loop
 from discord.ext.commands import Bot, Cog, Context, errors, hybrid_command
-from json import dumps, loads
-from openai import APIError, AsyncOpenAI
-from os import getenv
+from os import getenv, name as os_name
 from random import choice, randint
 from re import DOTALL, IGNORECASE, search, sub
 from requests import post
-from tiktoken import encoding_for_model, get_encoding
-from zoneinfo import ZoneInfo
+from socket import SO_REUSEADDR, SOL_SOCKET, socket
 
 
 # Local dependencies
-from src.Cogs.Query import get_weather
-from src.context import *
 from src.global_vars import FILE_ROOT_DIR
 import src.help_messages as hlp
-from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SUPPORTED_SPEEDS, SUPPORTED_VOICES,             \
-                      get_cursor, get_flags, get_id_from_mention, get_json_from_socket, get_readme,         \
-                      is_slash_command, package_message, send_tts_if_in_vc, smart_typing, text_to_speech
+from src.LLM.agent import Agent
+from src.LLM.client import OpenAIClient
+from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOKENS, MODEL, \
+                            build_context, build_context_from_file, get_token_len
+from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
+from src.LLM.tools import TOOLS
+from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SOCKET_PORT, SOCKET_TIMEOUT, SUPPORTED_SPEEDS, \
+                      SUPPORTED_VOICES, get_cursor, get_flags, get_id_from_mention, get_json_from_socket, \
+                      is_slash_command, package_message, run_blocking, send_tts_if_in_vc, smart_typing, text_to_speech
 from src.util_objects import BoTracker
-from src.tools import get_tool_token_cost, tools
 
-OPENAI_API_KEY = getenv("CHATGPT_TOKEN")
-OPENAI_ORGANIZATION = getenv("CHATGPT_ORG")
 LEONARDO_API_KEY = getenv("LEONARDO_TOKEN")
 LEONARDO_WEBHOOK_AUTH = getenv("LEONARDO_WEBHOOK")
 
 DEFAULT_LEONARDO_MODEL = "b2614463-296c-462a-9586-aafdb8f00e36"
 LEONARDO_URL = "https://cloud.leonardo.ai/api/rest/v1/generations"
 
-# Constants (set by OpenAI and the encoding they use)
-MODEL = "gpt-6-luna"
-
-try:
-    ENCODING = encoding_for_model(MODEL)
-except KeyError:
-    ENCODING = get_encoding("o200k_base")
-
-TOKENS_PER_MESSAGE = 3  # Approximate structural overhead per message
-TOKENS_PER_REPLY = 3    # Approximate overhead for assistant-response priming
-INPUT_COST = 0.20 / 1_000_000
-OUTPUT_COST = 0.75 / 1_000_000
-
 # Project specific constants
-MAX_INPUT_TOKENS = 40_000       # Maximum number of tokens for context and response from OpenAI
-MAX_OUTPUT_TOKENS = 5_000
-MAX_DAYS_OLD = 256
 MIN_MESSAGE_LEN = 4                                     # Minimum message length bot will respond to
 RUDE_MESSAGES_FILENAME = "rude.txt"                     # File containing phrases the bot considers "rude"
 RUDE_RESPONSE_FILENAME = "respond_rude.txt"             # File containing responses to "rude" messages
@@ -63,16 +44,6 @@ DEFAULT_NICE_RESPONSE = "Thanks, I aim to please!"      # Response to "nice" mes
 DEFAULT_DESCRIPTOR = "your humble assistant"            # Self-descriptor to use if file not found
 REPLY_UPPER_LIMIT = 100                                 # Upper limit for unprompted reply chance
 ERROR_MESSAGE = "An error occured while trying to generate your message. Please try again later."
-DEFAULT_REASONING = "low"
-DEFAULT_VERBOSITY = "low"
-MAXIMUM_FILE_LINES = 128
-FILE_COMPLETION_TEMP = 1.1
-TARGET_COST = 0.01
-
-# The default context message used to "prime" the language model in preparation for it to act as our AI assistant
-GENESIS_MESSAGE = {"role": "developer", "content": GEN_MSG}
-FILE_GENESIS = {"role": "developer", "content": FILE_MSG}
-TOOL_RESPONSE = {"role": "developer", "content": TOOL_MSG}
 
 class AI(Cog):
 
@@ -83,8 +54,11 @@ class AI(Cog):
         self.bot = bot
         self.conn = conn
         self.reply_chance = 1
-        self.client = AsyncOpenAI(api_key=OPENAI_API_KEY)
-        self.tools_token_cost = get_tool_token_cost(tools, ENCODING)
+        self.agent = Agent(OpenAIClient())
+        self.agent_limits = AgentLimits.from_env()
+        self.reasoning_effort = getenv("AGENT_REASONING_EFFORT") or DEFAULT_REASONING
+        self.verbosity = getenv("AGENT_VERBOSITY") or DEFAULT_VERBOSITY
+        self.image_generation_lock = Lock()
         self.trackers = {}
 
         self.generate_menu = ContextMenu(name="Generate image", callback=self.generate_from_message)
@@ -136,45 +110,67 @@ class AI(Cog):
             return await ctx.send("Invalid argument given for number of images. "
                                   "Please use a valid integer. Use `$help generate` for more information.")
 
+        _, generation, error = await self.request_images(ctx, prompt, num_images, enhance_prompt='p' not in flags)
+        if error:
+            return await ctx.send(error)
+
+        await self.send_generated_images(ctx.send, generation)
+
+        if 'v' in flags:
+            await ctx.send(f"||{generation['prompt']}||")
+
+    async def request_images(self, ctx, prompt, num_images=1, enhance_prompt=True):
         msg = await ctx.send(f"Generating your image{'' if num_images == 1 else 's'}...")
-        
         headers = {
             'accept': 'application/json',
             'authorization': f'Bearer {LEONARDO_API_KEY}',
             'content-type': 'application/json',
         }
         json_data = {
-            "enhancePrompt": 'p' not in flags,
+            "enhancePrompt": enhance_prompt,
             'modelId': DEFAULT_LEONARDO_MODEL,
             'num_images': num_images,
             "presetStyle": "DYNAMIC",
             'prompt': prompt,
         }
 
-        async with smart_typing(ctx):
-            response = post(LEONARDO_URL, headers=headers, json=json_data).json()
-            
-            if "error" in response:
-                await msg.delete()
-                return await ctx.send("Unable to generate that image. Try modifying your prompt.")
+        generation_id = generation = None
+        try:
+            async with smart_typing(ctx), self.image_generation_lock:
+                with socket() as listener:
+                    listener.setblocking(False)
+                    if os_name != 'nt':
+                        listener.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+                    listener.bind(("127.0.0.1", SOCKET_PORT))
+                    listener.listen(1)
+                    response = await run_blocking(post, LEONARDO_URL, headers=headers, json=json_data,
+                                                  timeout=SOCKET_TIMEOUT, allow_redirects=False)
+                    job = response.json()
+                    if "error" in job and response.status_code < 500:
+                        return None, None, "Unable to generate that image. Try modifying your prompt."
 
-            try:
-                json_response = get_json_from_socket(LEONARDO_WEBHOOK_AUTH)
-            except TimeoutError:
-                await msg.delete()
-                return await ctx.send("Unable to retrieve image. Please try again later.")
-            except PermissionError:
-                await msg.delete()
-                return await ctx.send("An error occured, please try again.")
+                    response.raise_for_status()
+                    generation_id = job["sdGenerationJob"]["generationId"]
+                    if not isinstance(generation_id, str) or not generation_id:
+                        raise ValueError("Leonardo did not return a generation ID")
+                    generation = await wait_for(get_json_from_socket(listener, LEONARDO_WEBHOOK_AUTH, generation_id),
+                                                timeout=SOCKET_TIMEOUT)
 
-        if not is_slash_command(ctx):
-            await msg.delete()
-        
-        for image in json_response["data"]["object"]["images"]:
-            await ctx.send(image["url"])
+            if not generation["images"]:
+                return generation_id, None, "Unable to retrieve image. Please try again later."
+            return generation_id, generation, None
+        except TimeoutError:
+            return generation_id, None, "Unable to retrieve image. Please try again later."
+        except PermissionError:
+            return generation_id, None, "An error occured, please try again."
+        finally:
+            if not generation or not generation.get("images") or not is_slash_command(ctx):
+                await msg.delete(delay=0)
 
-        if 'v' in flags:
-            await ctx.send(f"||{json_response["data"]["object"]["prompt"]}||")
+    @staticmethod
+    async def send_generated_images(send, generation):
+        for image in generation["images"]:
+            await send(image["url"])
 
     @generate.error
     async def generate_error(self, ctx, error):
@@ -311,99 +307,62 @@ class AI(Cog):
     async def prompt(self, ctx, *, inp_prompt: str=None):
         await self.make_llm_request(ctx, inp_prompt=inp_prompt if is_slash_command(ctx) else None)
 
-    async def make_llm_request(self, ctx, **kwargs):
+    async def make_llm_request(self, ctx, *, inp_prompt=None, prompted=True):
         if ctx.message.author.bot and self.check_skip(ctx):
             return
 
         self.reply_chance = 1
-        
-        if (inp_prompt := kwargs.get("inp_prompt", None)) is not None:
-            inp_msg = {"role": "user", "content": f"{ctx.author}:: {inp_prompt}"}
-        else:
-            inp_msg = None
-
-        channel = ctx.channel
-        channel_id = ctx.channel.id
-        author = ctx.message.author
-        flags, not_flags = get_flags(ctx.message.content if inp_prompt is None else inp_prompt, make_dic=True, no_args=['c'])
-        chat_completion = 'c' in flags
-
-        if (file_context := 'f' in flags):
-            try:
-                context, encoded_len = self.build_context_from_file(ctx.guild.id, flags['f'])
-            except FileNotFoundError:
-                return await ctx.send("Input file not found. Use `$ls` to view available input files.")
-            
-            chat_completion = True
-        else:
-            gen_message = [{key: val for key, val in GENESIS_MESSAGE.items()}]
-            
-            cursor = get_cursor(self.conn)
-
-            cursor.execute("SELECT content FROM Genesis WHERE channel_id = %s", [channel_id])
-
-            if not (sys_msg := [{"role": "developer", "content": content[0]} for content in cursor.fetchall()]):
-                sys_msg = gen_message
-            else:
-                sys_msg = gen_message + sys_msg
-
-            cursor.close()
-
-            context, encoded_len = await self.build_context(channel, sys_msg, chat_completion, inp_msg)
-
-        max_output_tokens = int((TARGET_COST - encoded_len * INPUT_COST) / OUTPUT_COST)
-
-        if chat_completion:
-            openai_kwargs = {                "model": MODEL,
-                                          "messages": context,
-                                  "reasoning_effort": DEFAULT_REASONING,
-                                         "verbosity": DEFAULT_VERBOSITY,
-                             "max_completion_tokens": max_output_tokens
-                             } 
-            
-            if file_context:
-                openai_kwargs["reasoning_effort"] = "none"
-                openai_kwargs["temperature"] = FILE_COMPLETION_TEMP
-        else:
-            openai_kwargs = {            "model": MODEL,
-                                         "input": context,
-                                     "reasoning": {"effort": DEFAULT_REASONING},
-                                          "text": {"verbosity": DEFAULT_VERBOSITY},
-                             "max_output_tokens": max_output_tokens,
-                                         "tools": tools
-                             }
-
-        if (chat := await self.request_response(ctx, chat_completion, openai_kwargs, kwargs)) is False:
+        flags, _ = get_flags(ctx.message.content if inp_prompt is None else inp_prompt, make_dic=True, no_args=['c'])
+        if flags is None:
+            if prompted:
+                await ctx.send("Invalid prompt options. Use `$help prompt` for more information.")
             return
 
-        if chat_completion:
-            reply = chat.choices[0].message.content
-        else:
-            need_response = function_called = False
-            
-            for item in chat.output:
-                if item.type == "function_call":
-                    function_called = True
-                    msg = {"type": "function_call_output", "call_id": item.call_id, "output": "done"}
+        file_context = 'f' in flags
+        chat_completion = file_context or 'c' in flags
+        session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
+                               channel_id=ctx.channel.id, message_id=ctx.message.id, model=MODEL,
+                               chat_completion=chat_completion, tools=() if chat_completion else TOOLS,
+                               reasoning_effort="none" if file_context else self.reasoning_effort,
+                               verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
+                               limits=self.agent_limits)
 
-                    if (response := await self.handle_functions(ctx, item)):
-                        msg["output"] = dumps(response)
-                        need_response = True
+        async def initial_context():
+            if file_context:
+                if ctx.guild is None:
+                    raise FileNotFoundError
+                return build_context_from_file(ctx.guild.id, flags['f'])
 
-                    openai_kwargs["input"].append(msg)
+            cursor = get_cursor(self.conn)
+            try:
+                cursor.execute("SELECT content FROM Genesis WHERE channel_id = %s", [ctx.channel.id])
+                sys_msg = [GENESIS_MESSAGE.copy()]
+                sys_msg.extend({"role": "developer", "content": row[0]} for row in cursor.fetchall())
+            finally:
+                cursor.close()
 
-            if function_called:
-                if not need_response:
-                    return
-                
-                openai_kwargs["input"].append(TOOL_RESPONSE)
-                openai_kwargs["previous_response_id"] = chat.id
-                chat = await self.request_response(ctx, chat_completion, openai_kwargs, kwargs)
-            
-            reply = chat.output_text
-            
+            user_message = {"role": "user", "content": f"{ctx.author}:: {inp_prompt}"} if inp_prompt is not None else None
+            return await build_context(ctx.channel, self.bot.user, sys_msg, chat_completion, user_message, session.tools)
+
+        await self.agent.run(session, ctx, initial_context)
+        if session.status == "context_missing":
+            return await ctx.send("Input file not found. Use `$ls` to view available input files.")
+
+        reply = session.reply
+        if session.status != "completed":
+            if not prompted and session.status not in ("blank_response", "output_limit"):
+                return
+
+            notice = get_agent_notice(session)
+            if not reply.strip():
+                return await ctx.send(notice)
+
+            reply = f"{reply}\n\n{notice}"
+        elif not reply.strip():
+            return
+
         # Prevent bot from sending unprompted messages that are not helpful
-        if kwargs.get("prompted") is False:
+        if not prompted:
             # https://regex101.com/r/8MiYow/1
             if search(r"If you need any assistance or|[Ff]eel free to|If you have any|[Ll]et me know|I'm sorry, but I",
                       reply):
@@ -419,154 +378,17 @@ class AI(Cog):
                         "(?: language)*(?: text-based)*(?: model)*(?: assistant)*",
                         r"\1 " + choice(descriptors),
                         reply)
-        
+
         # Ensure bot is not formatting the response with the input formatting
         # https://regex101.com/r/Cuv7zX/1
         reply = sub(r"time: .+message: ", '', reply, flags=DOTALL)
 
-        # Send error message if OpenAI sent a blank response
-        if not reply:
+        if not reply.strip():
             return await ctx.send(ERROR_MESSAGE)
 
         await package_message(reply, ctx, multi_send=True)
-       
-        await send_tts_if_in_vc(self.bot, author, reply)
 
-    async def request_response(self, ctx, chat_completion, openai_kwargs, kwargs):
-        # Make the bot appear to be typing while waiting for the response from OpenAI
-        async with ctx.typing():
-            try:
-                if chat_completion:
-                    return await self.client.chat.completions.create(**openai_kwargs)
-                
-                return await self.client.responses.create(**openai_kwargs)
-            except APIError as e:
-                if kwargs.get("prompted") is not False:
-                    await ctx.send("Sorry I am unable to assist currently. Please try again later.")
-                
-                print(f"\nOpenAI request failed with error:\n{e}\n")
-                
-                return False
-
-
-    async def handle_functions(self, ctx, item):
-        args = loads(item.arguments)
-        response = None
-        
-        if item.name == "card":
-            await self.bot.get_cog("Query").card(ctx, card=args["query"])
-        elif item.name == "generate":
-            await self.bot.get_cog("AI").generate(ctx, query="-p " + args["prompt"])
-        elif item.name == "image":
-            await self.bot.get_cog("Query").image(ctx, query=f"-c {args['count']} {args['query']}")
-        elif item.name == "weather":
-            response = get_weather(location=args["location"], return_json=True)
-        elif item.name == "remind":
-            await self.bot.get_cog("Reminders").remind(ctx, args=f"{args['when']} | {args['message']}")
-        elif item.name == "readme":
-            response = get_readme()
-
-        return response
-
-    def build_context_from_file(self, guild_id, filename):
-        if search(r"\W", filename):
-            raise FileNotFoundError
-
-        filepath = f"{FILE_ROOT_DIR}/{guild_id}/{filename.lower()}.txt"
-
-        with open(filepath, "r") as in_file:
-            lines = in_file.readlines()
-
-        num_tokens = TOKENS_PER_REPLY + get_token_len(FILE_GENESIS)
-        context = [FILE_GENESIS]
-        usr_msg = {"role": "user", "content": f"#{filename}"}
-        usr_tokens = get_token_len(usr_msg)
-        lines_read = 0
-
-        while lines and lines_read < MAXIMUM_FILE_LINES:
-            msg = {"role": "assistant", "content": lines.pop(randint(0, len(lines) - 1))}
-            
-            if (encoding_len := get_token_len(msg)) + usr_tokens + num_tokens > MAX_INPUT_TOKENS:
-                break
-
-            num_tokens += encoding_len + usr_tokens
-            context.append(usr_msg)
-            context.append(msg)
-            lines_read += 1
-
-        context.append(usr_msg)
-
-        return context, num_tokens
-
-    # Builds the context for a request to OpenAI for chat completion
-    # param channel -
-    # param sys_msg -
-    # return:
-    #       context - list of dictionaries containing messages with a total token length < `MAX_MSG_LEN`
-    #    num_tokens - number of tokens used by the context
-    async def build_context(self, channel, sys_msg, chat_completion=False, inp_prompt=None):
-        num_tokens = TOKENS_PER_REPLY + get_token_len(sys_msg) + self.tools_token_cost if not chat_completion else 0
-        num_tokens += get_token_len(inp_prompt) if inp_prompt is not None else 0
-        context = [] if inp_prompt is None else [inp_prompt]
-        after = datetime.now() - timedelta(days=MAX_DAYS_OLD)
-        target_input_cost = TARGET_COST / 2
-
-        # Build the list of context messages
-        async for message in channel.history(after=after, oldest_first=False):
-            content_text = sub(r"\A\$prompt ", '', message.clean_content)
-            # Remove character that can cause blank responses from OpenAI
-            content_text = sub(r"‐", '', content_text)
-            is_bot = message.author == self.bot.user
-            content_blocks = []
-            synthetic_user_image_blocks = []
-
-            dt = message.created_at.astimezone(ZoneInfo("America/Detroit"))
-            timestamp = f"{dt.month}-{dt.day}-{dt.year}T{dt.hour}:{dt.minute}:{dt.second} "
-            content_blocks.append({"type": f"{'' if chat_completion else 'output_' if is_bot else 'input_'}text",
-                                   "text": f"time: {timestamp}\n"
-                                           f"speaker: {'assistant' if is_bot else message.author.display_name}\n"
-                                           f"message: {content_text.strip()}"})
-
-            for attachment in message.attachments:
-                if attachment.content_type and attachment.content_type.startswith("image/"):
-                    if chat_completion:
-                        img = {"type": "image_url", "image_url": {"url": attachment.url}}
-                    else:
-                        img = {"type": "input_image", "image_url": attachment.url}
-
-                    if is_bot:
-                        synthetic_user_image_blocks.append(img)
-                    else:
-                        content_blocks.append(img)
-
-            if synthetic_user_image_blocks:
-                label = "(Image previously sent by the assistant)"
-                synthetic_blocks = [{"type": f"{'' if chat_completion else 'input_'}text", "text": label}] + synthetic_user_image_blocks
-                synthetic_msg = {"role": "user", "content": synthetic_blocks}
-
-                if ((encoding_len := get_token_len(synthetic_msg)) + num_tokens) * INPUT_COST > target_input_cost:
-                    break
-
-                num_tokens += encoding_len
-                context.append(synthetic_msg)
-            
-            if not content_blocks:
-                continue
-
-            msg = {"role": "assistant" if is_bot else "user", "content": content_blocks}
-            
-            # Break the loop if adding the next messages pushes us past the token limit
-            if ((encoding_len := get_token_len(msg)) + num_tokens) * INPUT_COST > target_input_cost:
-                break
-
-            num_tokens += encoding_len
-            context.append(msg)
-
-        sys_msg.reverse()
-        context.extend(sys_msg)
-        context.reverse()
-
-        return context, num_tokens
+        await send_tts_if_in_vc(self.bot, ctx.message.author, reply)
 
     # $set_context command used to set the genesis message of a channel
     @hybrid_command(help=hlp.SET_CONTEXT_FULL,
@@ -761,30 +583,40 @@ class AI(Cog):
 
         # Random chance to respond to any given message
         if randint(1, REPLY_UPPER_LIMIT) <= self.reply_chance:
-            return await self.make_llm_request(await self.bot.get_context(msg), author=msg.author, prompted=False)
+            return await self.make_llm_request(await self.bot.get_context(msg), prompted=False)
 
         # Random chance to increase likelihood of responses in the future
         if not randint(0, self.reply_chance):
             self.reply_chance += 1
 
-# Returns number of tokens for a given context message
-# param msg - dictionary containing the context message
-def get_token_len(messages):
-    messages = [messages] if isinstance(messages, dict) else messages
+def get_agent_notice(session):
+    results = [(tool.name, tool.result) for tool in session.tool_history if tool.executed]
+    delivered = sorted({name for name, result in results if result.delivered})
+    confirmed = sorted({name for name, result in results if result.side_effect == "completed"
+                        and (not result.delivered or not result.success)})
+    uncertain = sorted({name for name, result in results if result.side_effect == "uncertain" or result.delivery_uncertain})
 
-    num_tokens = 0
-    for msg in messages:
-        num_tokens += TOKENS_PER_MESSAGE
-        for key, val in msg.items():
-            if isinstance(val, list):
-                num_tokens += sum(len(ENCODING.encode(str(i))) for i in val)
-            elif isinstance(val, dict):
-                for _, sub_val in val.items():
-                    num_tokens += len(ENCODING.encode(str(sub_val)))
-            else:
-                num_tokens += len(ENCODING.encode(str(val)))
+    if session.status == "budget_exhausted":
+        limit = {"llm_requests": "model request", "tool_calls": "tool call", "duration": "time"}[session.detail]
+        notice = f"I reached the {limit} limit for this request."
+    elif session.status == "output_limit":
+        notice = "I reached the output limit for this request."
+    elif delivered or confirmed or uncertain:
+        notice = "I couldn't finish the response."
+    elif session.status == "blank_response":
+        notice = ERROR_MESSAGE
+    else:
+        notice = "Sorry I am unable to assist currently. Please try again later."
 
-    return num_tokens
+    if delivered:
+        notice += f" I already posted output from {', '.join(f'`{name}`' for name in delivered)}."
+    if confirmed:
+        notice += f" I confirmed changes made by {', '.join(f'`{name}`' for name in confirmed)}."
+    if uncertain:
+        notice += f" I couldn't confirm all actions from {', '.join(f'`{name}`' for name in uncertain)}. Check what happened before retrying."
+
+    return notice
+
 
 # Imports responses from the input file, and returns a random line from it
 def get_random_response(guild_id, rude=True):
