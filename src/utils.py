@@ -150,7 +150,7 @@ def make_guild_dir(guild_id):
     if not os.path.isdir(filepath):
         os.makedirs(filepath)
 
-async def package_message(obj, ctx, multi_send=False):
+async def package_message(obj, ctx, multi_send=False, *, suppress_embeds=False):
     if isinstance(obj, (int, float)):
         obj = str(obj)
     elif isinstance(obj, (list, set, tuple)):
@@ -158,8 +158,9 @@ async def package_message(obj, ctx, multi_send=False):
     elif isinstance(obj, dict):
         obj = ', '.join([str(i) for i in obj.items()])
 
+    send_options = {"suppress_embeds": True} if suppress_embeds else {}
     if len(obj) <= MAX_MSG_LEN:
-        await ctx.send(obj)
+        await ctx.send(obj, **send_options)
 
         return
 
@@ -169,6 +170,10 @@ async def package_message(obj, ctx, multi_send=False):
         matches = finditer(fence_pattern, obj, MULTILINE | DOTALL) if isinstance(obj, str) else ()
         blocks = (match for match in matches if match["closing"] and match.end() - match.start() <= MAX_MSG_LEN)
         block = next(blocks, None)
+        links = (match for match in finditer(r"\[[^\]\r\n]+\]\(<https?://[^<>\s]+>\)", obj)
+                 if match.end() - match.start() <= MAX_MSG_LEN)
+        link = next(links, None)
+        has_links = link is not None
 
         i = 0
         while i < len(obj):
@@ -191,7 +196,15 @@ async def package_message(obj, ctx, multi_send=False):
                     i = next_index
                     continue
 
-            await ctx.send(obj[i:end_index])
+            while link and link.end() <= end_index:
+                link = next(links, None)
+            if link and link.start() < end_index < link.end():
+                end_index = link.end() if link.end() <= limit else link.start()
+            if has_links:
+                # Keep the entire link and the character at a hard split.
+                next_index = end_index + (obj[end_index:end_index + 1] == '\n')
+
+            await ctx.send(obj[i:end_index], **send_options)
             i = next_index
 
         return
@@ -202,7 +215,7 @@ async def package_message(obj, ctx, multi_send=False):
         with open(filepath, 'w', encoding='utf8') as msg_file:
             msg_file.write(obj)
 
-        await ctx.send(file=discord.File(filepath))
+        await ctx.send(file=discord.File(filepath), **send_options)
     finally:
         filepath.unlink(missing_ok=True)
 

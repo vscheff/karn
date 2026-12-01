@@ -349,7 +349,7 @@ class Query(Cog):
         await ctx.send(f"||*{comic.altText}*||")
 
 
-def get_weather(location, return_json=False):
+def get_weather(location):
     city = [i.strip() for i in location.split(',') if i.strip()]
     if not city:
         return "City not found"
@@ -371,9 +371,6 @@ def get_weather(location, return_json=False):
 
     if weather["cod"] == "404":
         return "City not found"
-
-    if return_json:
-        return weather
 
     main = weather["main"]
     

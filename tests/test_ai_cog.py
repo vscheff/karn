@@ -8,12 +8,12 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, mock_open, patch
 
 from mysql.connector.errors import DataError
-from openai import APIError
+from httpx2 import Request, Response
+from openai import BadRequestError
 from PIL import Image
 
 from src.LLM.client import OpenAIClient
 from src.LLM.context import FILE_COMPLETION_TEMP, FILE_GENESIS, GENESIS_MESSAGE
-from src.LLM.session import AgentLimits
 from tests.test_llm_agent import call, completion, response, sdk_mock, typing
 
 # Importing the cogs also initializes the existing voice client.
@@ -24,7 +24,7 @@ with patch.dict("os.environ", {"CHATGPT_TOKEN": "mock-karn-key"}):
     from src.utils import get_json_from_socket
 
 
-class PromptTests(unittest.IsolatedAsyncioTestCase):
+class PromptTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.sdk = sdk_mock()
         self.author = SimpleNamespace(id=11, bot=False, display_name="Sam")
@@ -60,6 +60,8 @@ class PromptTests(unittest.IsolatedAsyncioTestCase):
     async def prompt(self, **options):
         await AI.prompt.callback(self.cog, self.ctx, **options)
 
+
+class PromptTests(PromptTestCase):
     async def test_responses_prompt_keeps_default_and_channel_context_and_images(self):
         self.history_messages += [self.message(self.bot_user, "A card", "https://example.test/karn.png", message_id=40)]
         self.ctx.message.attachments = [SimpleNamespace(content_type="image/png", url="https://example.test/user.png")]
@@ -257,6 +259,7 @@ class PromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.channel.history.call_args.kwargs["before"], self.ctx.message)
         self.assertEqual((request["reasoning_effort"], request["verbosity"]), ("low", "low"))
         self.assertNotIn("tools", request)
+        self.assertTrue({"include", "max_tool_calls", "safety_identifier"}.isdisjoint(request))
         self.sdk.responses.create.assert_not_awaited()
 
     async def test_file_prompt_preserves_chat_completion_settings(self):
@@ -279,6 +282,7 @@ class PromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["reasoning_effort"], "none")
         self.assertEqual(request["temperature"], FILE_COMPLETION_TEMP)
         self.assertNotIn("tools", request)
+        self.assertTrue({"include", "max_tool_calls", "safety_identifier"}.isdisjoint(request))
         self.conn.cursor.assert_not_called()
         self.channel.history.assert_not_called()
 
@@ -337,19 +341,14 @@ class PromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["data"], {"card_count": 1})
         self.assertNotIn(card_url, dumps(result))
 
-    async def test_image_tool_budget_notice_acknowledges_delivered_output(self):
-        self.cog.agent_limits = AgentLimits(max_requests=1)
-        self.bot.get_cog.return_value = Query()
-        self.sdk.responses.create.return_value = response(call("image", '{"query":"silver golem","count":1}', "image-1"))
+    async def test_image_command_still_uses_duckduckgo(self):
         with patch("src.Cogs.Query.DDGS") as ddgs:
             ddgs.return_value.images.return_value = [{"image": "https://example.test/golem.png"}]
-            await self.prompt()
+            await Query.image.callback(Query(), self.ctx, query="-c 1 silver golem")
 
-        self.sdk.responses.create.assert_awaited_once()
-        image, notice = [sent.args[0] for sent in self.ctx.send.await_args_list]
-        self.assertEqual(image, "https://example.test/golem.png")
-        self.assertIn("model request limit", notice)
-        self.assertIn("already posted output from `image`", notice)
+        ddgs.return_value.images.assert_called_once_with(query="silver golem", safesearch="off")
+        self.ctx.send.assert_awaited_once_with("https://example.test/golem.png")
+        self.sdk.responses.create.assert_not_awaited()
 
     async def test_readme_data_is_linked_as_tool_output(self):
         self.sdk.responses.create.side_effect = [response(call("readme", "{}", "readme-1")), response(text="Use `$help`. ")]
@@ -362,42 +361,35 @@ class PromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["delivered"])
         self.ctx.send.assert_awaited_once_with("Use `$help`. ")
 
-    async def test_weather_tool_returns_provider_data_without_sending_directly(self):
-        self.sdk.responses.create.side_effect = [response(call("weather", '{"location":"Detroit, MI"}', "weather-1")),
-                                                 response(text="It's 42°F in Detroit.")]
-        forecast = {"cod": 200, "name": "Detroit", "main": {"temp": 42}}
+    async def test_weather_command_still_uses_openweather(self):
+        forecast = {"cod": 200, "main": {"temp": 42, "feels_like": 36, "pressure": 1020, "humidity": 48},
+                    "wind": {"speed": 9}, "weather": [{"description": "clear sky"}], "visibility": 9000}
         weather = Mock()
         weather.json.return_value = forecast
-        with patch("src.Cogs.Query.get", return_value=weather):
-            await self.prompt()
+        with patch("src.Cogs.Query.get", return_value=weather) as get:
+            await Query.weather.callback(Query(), self.ctx, location="Detroit, MI")
 
-        result = loads(self.sdk.responses.create.call_args.kwargs["input"][0]["output"])
-        self.assertEqual(result["data"], forecast)
-        self.assertFalse(result["delivered"])
-        self.ctx.send.assert_awaited_once_with("It's 42°F in Detroit.")
+        self.assertEqual(get.call_args.kwargs["params"]["q"], "Detroit,Michigan")
+        self.assertIn("**Temperature:** 42°F", self.ctx.send.await_args.args[0])
+        self.sdk.responses.create.assert_not_awaited()
 
     async def test_model_api_failure_preserves_prompted_and_unprompted_feedback(self):
-        request = SimpleNamespace(headers={})
-        self.sdk.responses.create.side_effect = APIError("Private SDK error", request=request, body=None)
+        rejected = Response(400, request=Request("POST", "https://api.openai.test/v1/responses"))
+        self.sdk.responses.create.side_effect = BadRequestError("Private SDK error", response=rejected, body=None)
 
         await self.cog.make_llm_request(self.ctx, prompted=False)
         self.ctx.send.assert_not_awaited()
         await self.prompt()
         self.ctx.send.assert_awaited_once_with("Sorry I am unable to assist currently. Please try again later.")
 
-    async def test_generate_tool_uses_a_single_submission_and_one_discord_send(self):
-        self.bot.get_cog.return_value = self.cog
-        self.sdk.responses.create.side_effect = [response(call("generate", '{"prompt":"silver golem"}', "generate-1")),
-                                                 response()]
+    async def test_generate_command_still_uses_leonardo(self):
         generation = {"images": [{"url": "https://example.test/generated.png"}]}
         with patch.object(self.cog, "request_images", new=AsyncMock(return_value=("job-1", generation, None))) as request:
-            await self.prompt()
+            await AI.generate.callback(self.cog, self.ctx, query="-p silver golem")
 
-        request.assert_awaited_once_with(self.ctx, "silver golem", enhance_prompt=False)
+        request.assert_awaited_once_with(self.ctx, "silver golem", 1, enhance_prompt=False)
         self.ctx.send.assert_awaited_once_with("https://example.test/generated.png")
-        result = loads(self.sdk.responses.create.call_args.kwargs["input"][0]["output"])
-        self.assertEqual(result["side_effect"], "completed")
-        self.assertEqual(result["data"], {"image_count": 1})
+        self.sdk.responses.create.assert_not_awaited()
 
 
 class WebhookTests(unittest.IsolatedAsyncioTestCase):

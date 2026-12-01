@@ -1,8 +1,9 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from os import getenv
+from re import fullmatch
 from typing import Optional
 
-from openai import AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI
 
 from src.LLM.context import get_request_instructions
 from src.LLM.tools import ToolCall
@@ -15,11 +16,14 @@ class ModelTurn:
     status: str = "completed"
     response_id: Optional[str] = None
     assistant_message: Optional[dict] = None
+    output: tuple = field(default=(), repr=False)
+    native_tools: frozenset = frozenset()
+    tool_usage: object = field(default=None, repr=False)
 
 
 class OpenAIClient:
     def __init__(self, client=None):
-        self.client = client if client is not None else AsyncOpenAI(api_key=getenv("CHATGPT_TOKEN"), max_retries=0)
+        self.sdk = client if client is not None else AsyncOpenAI(api_key=getenv("CHATGPT_TOKEN"), max_retries=0)
 
     async def request(self, session, input_items, max_output_tokens, previous_response_id):
         instructions = get_request_instructions(session)
@@ -29,6 +33,15 @@ class OpenAIClient:
 
         kwargs = {"model": session.model, "input": input_items, "instructions": instructions,
                   "max_output_tokens": max_output_tokens, "timeout": session.remaining_seconds}
+        native = session.native
+        hosted, include = native.request_tools() if native else ([], [])
+        if hosted:
+            tools.extend(hosted)
+            kwargs["max_tool_calls"] = native.remaining_calls
+            if include:
+                kwargs["include"] = include
+        if native and native.settings.image_generation and native.settings.max_calls:
+            kwargs["safety_identifier"] = native.safety_identifier(session.user_id)
         if session.supports_model_settings:
             kwargs["reasoning"] = {"effort": session.reasoning_effort}
             kwargs["text"] = {"verbosity": session.verbosity}
@@ -37,18 +50,37 @@ class OpenAIClient:
         if previous_response_id is not None:
             kwargs["previous_response_id"] = previous_response_id
 
-        response = await self.client.responses.create(**kwargs)
+        if native:
+            native.request_pending = bool(hosted or native.uploaded_files or native.container_id)
+        try:
+            response = await self.sdk.responses.create(**kwargs)
+        except APIStatusError as error:
+            if native and error.status_code in (400, 401, 403, 404, 422, 429):
+                native.request_pending = False
+            raise
+        if native:
+            native.request_pending = response.status in ("queued", "in_progress")
+            error_code = getattr(getattr(response, "error", None), "code", None)
+            if isinstance(error_code, str) and fullmatch(r"[a-z_]{1,60}", error_code):
+                native.errors[f"provider_{error_code}"] += 1
+
         self.record_usage(session, response.usage)
+        turn = ModelTurn(response_id=response.id, output=tuple(response.output),
+                         native_tools=frozenset(tool["type"] for tool in hosted), tool_usage=getattr(response, "tool_usage", None))
         if response.status == "incomplete":
             if getattr(response.incomplete_details, "reason", None) == "max_output_tokens":
-                return ModelTurn(text=response.output_text, status="output_limit")
-            return ModelTurn(status="incomplete_response")
+                turn.text, turn.status = response.output_text, "output_limit"
+            else:
+                turn.status = "incomplete_response"
+            return turn
         if response.status not in (None, "completed"):
-            return ModelTurn(status="failed_response")
+            turn.status = "failed_response"
+            return turn
 
-        calls = tuple(ToolCall(item.call_id, item.name, item.arguments if item.status in (None, "completed") else None)
-                      for item in response.output if item.type == "function_call")
-        return ModelTurn(text=response.output_text, calls=calls, response_id=response.id)
+        turn.calls = tuple(ToolCall(item.call_id, item.name, item.arguments if item.status in (None, "completed") else None)
+                           for item in turn.output if item.type == "function_call")
+        turn.text = response.output_text
+        return turn
 
     async def request_chat_completion(self, session, messages, max_output_tokens, instructions, tools):
         first_conversation = next((i for i, msg in enumerate(messages) if msg["role"] != "developer"), len(messages))
@@ -63,7 +95,7 @@ class OpenAIClient:
         if tools:
             kwargs["tools"] = tools
 
-        response = await self.client.chat.completions.create(**kwargs)
+        response = await self.sdk.chat.completions.create(**kwargs)
         self.record_usage(session, response.usage)
         if not response.choices:
             return ModelTurn(status="empty_completion")

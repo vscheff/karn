@@ -5,6 +5,8 @@ from time import monotonic
 from typing import Optional
 from uuid import uuid4
 
+from src.LLM.native_tools import NativeInvocation
+
 
 LUNA_MODEL = "gpt-6-luna"
 ADAPTIVE_REASONING_LEVELS = ("low", "medium", "high")
@@ -63,6 +65,7 @@ class AgentSession:
     temperature: Optional[float] = None
     tools: tuple = ()
     limits: AgentLimits = field(default_factory=AgentLimits)
+    native: Optional[NativeInvocation] = None
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)
@@ -76,6 +79,8 @@ class AgentSession:
     detail: Optional[str] = field(init=False, default=None)
 
     def __post_init__(self):
+        if self.chat_completion or not self.supports_model_settings:
+            self.native = None
         if self.supports_model_settings:
             if self.reasoning_effort not in LUNA_REASONING_LEVELS:
                 raise ValueError("Reasoning effort is unsupported by GPT-6 Luna")

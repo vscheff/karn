@@ -5,7 +5,7 @@ ddgs
 dnspython
 lxml
 mysql-connector-python
-openai
+openai >= 3.61.0
 pillow
 PyNaCl
 python-dotenv

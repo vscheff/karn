@@ -10,7 +10,7 @@ from src.LLM.session import ADAPTIVE_REASONING_LEVELS, LUNA_REASONING_LEVELS, VE
 
 MAX_TOOL_ARGUMENT_CHARS = 16_000
 MAX_TOOL_RESULT_CHARS = 64_000
-MAX_IMAGE_RESULTS = 10
+MAX_SEARCH_IMAGES_PER_CALL = 10
 CONFIGURATION_REASONS = ("complex programming", "math or logic", "technical investigation", "analysis or synthesis",
                          "competing constraints", "accuracy or reliability", "deliverable detail")
 
@@ -73,6 +73,7 @@ class Tool:
     external_effect: bool = False
     uses_session: bool = False
     available_properties: Optional[Callable] = None
+    deduplicate: bool = True
 
     def definition(self, session):
         properties = self.available_properties(session, self.properties) if self.available_properties else self.properties
@@ -152,7 +153,7 @@ class ToolDispatcher:
                 return result
 
             key = (tool.name, dumps(arguments, sort_keys=True))
-            if key in self.previous_effects:
+            if tool.deduplicate and key in self.previous_effects:
                 execution.result = replace(self.previous_effects[key], replayed=True)
                 return execution.result
 
@@ -174,7 +175,7 @@ class ToolDispatcher:
                 self.mark_failure(tool, result, "TOOL_FAILED")
                 execution.error_type = type(error).__name__
             finally:
-                if result.delivered or result.delivery_uncertain or result.side_effect != "none":
+                if tool.deduplicate and (result.delivered or result.delivery_uncertain or result.side_effect != "none"):
                     self.previous_effects[key] = result
                 if result.delivery_uncertain or result.side_effect == "uncertain":
                     self.uncertain_tools.add(tool.name)
@@ -190,21 +191,6 @@ class ToolDispatcher:
         result.fail(code, "The tool could not finish. Use the reported delivery and side-effect status.")
 
 
-async def generate(ctx, execution, prompt):
-    cog = ctx.bot.get_cog("AI")
-    generation_id, generation, error = await cog.request_images(ctx, prompt, enhance_prompt=False)
-    if generation_id is not None:
-        execution.result.side_effect = "completed"
-
-    if error:
-        execution.result.fail("GENERATION_FAILED", error)
-        await execution.send(error)
-        return
-
-    await cog.send_generated_images(execution.send, generation)
-    execution.result.data = {"image_count": len(generation["images"])}
-
-
 async def card(ctx, execution, query):
     count, error = await ctx.bot.get_cog("Query").send_cards(execution.send, query)
     if error:
@@ -214,25 +200,30 @@ async def card(ctx, execution, query):
         execution.result.data = {"card_count": count}
 
 
-async def image(ctx, execution, query, count):
-    sent = await ctx.bot.get_cog("Query").send_images(execution.send, query, count)
-    if sent:
-        execution.result.data = {"image_count": sent}
-    else:
-        execution.result.fail("NO_IMAGES", "The image search returned no usable images.")
+def image_delivery_properties(session, properties):
+    native = session.native
+    if not native or not native.settings.search_images or not native.remaining_search_images:
+        return None
+    if not native.remaining_calls and not native.image_candidates:
+        return None
+    return {"count": {**properties["count"], "maximum": min(MAX_SEARCH_IMAGES_PER_CALL, native.remaining_search_images)}}
 
 
-async def weather(ctx, execution, location):
-    from src.Cogs.Query import get_weather
-    from src.utils import run_blocking
+async def show_search_images(session, execution, count, *, can_continue):
+    result = execution.result
+    if not session.native or not session.native.settings.search_images:
+        return result.fail("IMAGE_SEARCH_UNAVAILABLE", "Image search is unavailable in this invocation.")
+    if not session.native.remaining_search_images:
+        return result.fail("IMAGE_DELIVERY_LIMIT", "The image delivery allowance has been used.")
 
-    forecast = await run_blocking(get_weather, location, return_json=True)
-    if forecast == "City not found":
-        execution.result.fail("LOCATION_NOT_FOUND", forecast)
-    elif str(forecast.get("cod")) != "200":
-        execution.result.fail("WEATHER_LOOKUP_FAILED", "The weather service could not return a forecast.")
-    else:
-        execution.result.data = forecast
+    sent, linked, uncertain = await session.native.deliver_search_images(count)
+    result.delivered = sent + linked > 0
+    result.delivery_uncertain = uncertain
+    result.data = {"image_count": sent, "source_links": linked}
+    if uncertain:
+        result.fail("IMAGE_DELIVERY_UNCONFIRMED", "One or more image posts could not be confirmed.")
+    elif not result.delivered:
+        result.fail("NO_IMAGES", "The most recent image search has no usable images left to send.")
 
 
 async def remind(ctx, execution, when, message):
@@ -307,17 +298,12 @@ async def configure_response(session, execution, reasoning_effort, verbosity, re
 
 
 TOOLS = (
-    Tool("generate", "Generates an image and sends it to the channel",
-         {"prompt": {"type": "string", "description": "Prompt used to generate the image", "maxLength": 2000}},
-         generate, external_effect=True),
     Tool("card", "Sends the image of a Magic: the Gathering card and its price to the channel",
          {"query": {"type": "string", "description": "Name of the MtG card", "maxLength": 500}}, card),
-    Tool("image", "Searches the web for an image and sends one or more results to the channel",
-         {"query": {"type": "string", "description": "Query used to search for the images", "maxLength": 500},
-          "count": {"type": "integer", "description": "Number of images to return", "minimum": 1,
-                    "maximum": MAX_IMAGE_RESULTS}}, image),
-    Tool("weather", "Fetches and returns the current weather for a given location",
-         {"location": {"type": "string", "description": "City, city and state, or ZIP code", "maxLength": 200}}, weather),
+    Tool("show_search_images", "Posts selected images from the latest relevant native image search, with links to their sources.",
+         {"count": {"type": "integer", "description": "Number of search results requested for Discord delivery", "minimum": 1,
+                    "maximum": MAX_SEARCH_IMAGES_PER_CALL}},
+         show_search_images, uses_session=True, available_properties=image_delivery_properties, deduplicate=False),
     Tool("remind", "Sets a reminder in this channel for the requesting user at the specified time",
          {"when": {"type": "string", "description": "Absolute or relative time, e.g. tomorrow at 4:20pm", "maxLength": 200},
           "message": {"type": "string", "description": "Message that will be sent with the reminder", "maxLength": 1900}},

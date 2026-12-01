@@ -43,11 +43,17 @@ class Agent:
         except Exception as error:
             session.status, session.detail = "error", type(error).__name__
         finally:
-            session.duration = monotonic() - session.started_at
-            self.log_session(session)
+            try:
+                if session.native:
+                    await session.native.cleanup(self.client.sdk, session)
+            finally:
+                session.duration = monotonic() - session.started_at
+                self.log_session(session)
 
     async def run_loop(self, session, ctx, build_context):
         try:
+            if session.native:
+                await session.native.upload_inputs(self.client.sdk, session)
             input_items, input_tokens = await build_context()
         except FileNotFoundError:
             session.status = "context_missing"
@@ -67,16 +73,22 @@ class Agent:
                 session.request_count += 1
                 turn = await self.client.request(session, input_items, max_output_tokens, previous_response_id)
 
+            if session.native:
+                text, substantive = await session.native.process_output(self.client.sdk, session, turn)
+                if turn.status == "output_limit" or (turn.status == "completed" and (not turn.calls or substantive)):
+                    session.reply = self.merge_text(session.reply, text)
+
             self.check_duration(session)
+            if not session.native and (turn.status != "completed" or not turn.calls):
+                session.reply = turn.text
             if turn.status != "completed":
-                session.status, session.reply = turn.status, turn.text
+                session.status = turn.status
                 return
             if not turn.calls:
-                delivered = any(tool.result.delivered for tool in session.tool_history)
+                delivered = bool(session.native and session.native.delivered) or any(tool.result.delivered for tool in session.tool_history)
                 unresolved = any(tool.result.delivery_uncertain or tool.result.side_effect == "uncertain"
                                  or (tool.result.error and not tool.result.delivered) for tool in session.tool_history)
-                session.status = "completed" if turn.text.strip() or (delivered and not unresolved) else "blank_response"
-                session.reply = turn.text
+                session.status = "completed" if session.reply.strip() or (delivered and not unresolved) else "blank_response"
                 return
 
             call_ids = [call.call_id for call in turn.calls]
@@ -107,6 +119,14 @@ class Agent:
             raise BudgetExceeded("duration")
 
     @staticmethod
+    def merge_text(previous, current):
+        if not current.strip() or (previous and current.strip() in previous):
+            return previous
+        if not previous or previous.strip() in current:
+            return current
+        return f"{previous}\n\n{current}"
+
+    @staticmethod
     def log_session(session):
         tools = []
         for tool in session.tool_history:
@@ -122,10 +142,10 @@ class Agent:
         level = INFO if session.status in ("completed", "context_missing", "cancelled") else WARNING
         logger.log(level, "Agent %s user=%s guild=%s channel=%s message=%s model=%s api=%s status=%s detail=%s "
                           "seconds=%.3f requests=%d tool_calls=%d tool_executions=%d input_tokens=%d output_tokens=%d "
-                          "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s",
+                          "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s native=%s",
                    session.invocation_id, session.user_id, session.guild_id, session.channel_id, session.message_id,
                    session.model, "chat_completions" if session.chat_completion else "responses", session.status,
                    session.detail, session.duration, session.request_count, len(tools),
                    sum(tool.executed for tool in session.tool_history), session.usage.input, session.usage.output,
                    session.usage.cached, session.usage.reasoning, session.config_changes, session.reasoning_effort,
-                   session.verbosity, tools)
+                   session.verbosity, tools, session.native.summary() if session.native else None)

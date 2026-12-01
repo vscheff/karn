@@ -1,8 +1,11 @@
 from asyncio import Lock, TimeoutError, sleep, wait_for
-from discord import ClientException, Interaction, Message
+from discord import ClientException, Embed, File, HTTPException, Interaction, Message
 from discord.app_commands import ContextMenu
 from discord.ext.tasks import loop
 from discord.ext.commands import Bot, Cog, Context, errors, hybrid_command
+from discord.utils import DEFAULT_FILE_SIZE_LIMIT_BYTES
+from functools import partial
+from io import BytesIO
 from mysql.connector.errorcode import ER_DATA_TOO_LONG
 from mysql.connector.errors import DataError
 from os import getenv, name as os_name
@@ -19,6 +22,7 @@ from src.LLM.agent import Agent
 from src.LLM.client import OpenAIClient
 from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOKENS, MODEL, \
                             build_context, build_context_from_file, get_token_len
+from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
 from src.LLM.tools import TOOLS
 from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SOCKET_PORT, SOCKET_TIMEOUT, SUPPORTED_SPEEDS, \
@@ -60,6 +64,7 @@ class AI(Cog):
         self.reply_chance = 1
         self.agent = Agent(OpenAIClient())
         self.agent_limits = AgentLimits.from_env()
+        self.native_settings = NativeSettings.from_env()
         self.reasoning_effort = getenv("AGENT_REASONING_EFFORT") or DEFAULT_REASONING
         self.verbosity = getenv("AGENT_VERBOSITY") or DEFAULT_VERBOSITY
         self.image_generation_lock = Lock()
@@ -325,12 +330,18 @@ class AI(Cog):
 
         file_context = 'f' in flags
         chat_completion = file_context or 'c' in flags
+        native = None
+        if not chat_completion:
+            attachments = tuple(trigger.attachments) if prompted and not trigger.author.bot and trigger.author.id == ctx.author.id else ()
+            guild_limit = getattr(ctx.guild, "filesize_limit", DEFAULT_FILE_SIZE_LIMIT_BYTES)
+            native = NativeInvocation(self.native_settings, partial(send_native_result, ctx),
+                                      attachment_limit=getattr(ctx, "filesize_limit", guild_limit), inputs=attachments)
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
                                channel_id=ctx.channel.id, message_id=trigger.id, model=MODEL,
                                chat_completion=chat_completion, tools=() if chat_completion else TOOLS,
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
-                               limits=self.agent_limits)
+                               limits=self.agent_limits, native=native)
 
         async def initial_context():
             if file_context:
@@ -353,6 +364,7 @@ class AI(Cog):
             return await ctx.send("Input file not found. Use `$ls` to view available input files.")
 
         reply = session.reply
+        delivery_notice = get_native_delivery_notice(session.native)
         if session.status != "completed":
             if not prompted and session.status not in ("blank_response", "output_limit"):
                 return
@@ -362,6 +374,8 @@ class AI(Cog):
                 return await ctx.send(notice)
 
             reply = f"{reply}\n\n{notice}"
+        elif delivery_notice:
+            reply = f"{reply}\n\n{delivery_notice}" if reply.strip() else delivery_notice
         elif not reply.strip():
             return
 
@@ -390,7 +404,7 @@ class AI(Cog):
         if not reply.strip():
             return await ctx.send(ERROR_MESSAGE)
 
-        await package_message(reply, ctx, multi_send=True)
+        await package_message(reply, ctx, multi_send=True, suppress_embeds=bool(session.native and session.native.has_citations))
 
         await send_tts_if_in_vc(self.bot, ctx.message.author, reply)
 
@@ -603,19 +617,59 @@ class AI(Cog):
         if not randint(0, self.reply_chance):
             self.reply_chance += 1
 
+async def send_native_result(ctx, result):
+    if isinstance(result, SearchImage):
+        embed = Embed(title=result.caption or "Image source", url=result.source)
+        embed.set_image(url=result.url)
+        try:
+            await ctx.send(embed=embed)
+        except HTTPException as error:
+            if error.status not in (400, 403):
+                raise
+            await package_message(f"Image preview unavailable. [Image](<{result.url}>) · [Source](<{result.source}>)",
+                                  ctx, multi_send=True, suppress_embeds=True)
+            return "source_link"
+        return
+
+    with BytesIO(result.data) as content:
+        file = File(content, filename=result.filename)
+        try:
+            await ctx.send(file=file)
+        finally:
+            file.close()
+
+
+def get_native_delivery_notice(native):
+    if not native:
+        return ""
+
+    failures = set()
+    generated = any(kind == "image_generation" and status == "delivered" for (kind, _), status in native.deliveries.items())
+    for (kind, _), status in native.deliveries.items():
+        if status in ("delivered", "source_link") or (kind == "image_generation" and status == "delivery_limit" and generated):
+            continue
+        failures.add("generated files" if kind == "container_file" else "images")
+
+    return f"I couldn't confirm delivery of all {' or '.join(sorted(failures))}." if failures else ""
+
+
 def get_agent_notice(session):
     results = [(tool.name, tool.result) for tool in session.tool_history if tool.executed]
     delivered = sorted({name for name, result in results if result.delivered})
     confirmed = sorted({name for name, result in results if result.side_effect == "completed"
                         and (not result.delivered or not result.success)})
     uncertain = sorted({name for name, result in results if result.side_effect == "uncertain" or result.delivery_uncertain})
+    native = session.native
+    delivery_notice = get_native_delivery_notice(native)
+    if session.status == "blank_response" and delivery_notice:
+        return delivery_notice
 
     if session.status == "budget_exhausted":
         limit = {"llm_requests": "model request", "tool_calls": "tool call", "duration": "time"}[session.detail]
         notice = f"I reached the {limit} limit for this request."
     elif session.status == "output_limit":
         notice = "I reached the output limit for this request."
-    elif delivered or confirmed or uncertain:
+    elif delivered or confirmed or uncertain or (native and (native.delivered or native.request_pending)):
         notice = "I couldn't finish the response."
     elif session.status == "blank_response":
         notice = ERROR_MESSAGE
@@ -628,6 +682,12 @@ def get_agent_notice(session):
         notice += f" I confirmed changes made by {', '.join(f'`{name}`' for name in confirmed)}."
     if uncertain:
         notice += f" I couldn't confirm all actions from {', '.join(f'`{name}`' for name in uncertain)}. Check what happened before retrying."
+    if native and native.delivered:
+        notice += " I already posted the available images or files."
+    if delivery_notice:
+        notice += f" {delivery_notice}"
+    if native and native.request_pending:
+        notice += " I stopped waiting locally. OpenAI may still be processing the last request."
 
     return notice
 

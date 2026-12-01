@@ -72,7 +72,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["reasoning"], {"effort": "low"})
         self.assertEqual(request["text"], {"verbosity": "low"})
         self.assertEqual({tool["name"] for tool in request["tools"]},
-                         {"generate", "card", "image", "weather", "remind", "readme", "configure_response"})
+                         {"card", "remind", "readme", "configure_response"})
         self.assertEqual(session.config_changes, 0)
         self.assertEqual(len(logs.output), 1)
         self.assertIn(session.invocation_id, logs.output[0])
@@ -115,12 +115,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejects_unavailable_tools_and_invalid_args_before_dispatch(self):
         handler = AsyncMock()
-        image = next(tool for tool in TOOLS if tool.name == "image")
+        image = next(tool for tool in TOOLS if tool.name == "show_search_images")
         session = self.session(tools=(image, make_tool(handler)))
         self.sdk.responses.create.side_effect = [response(
             call("remind", '{}', "1"), call("example", '{', "2"), call("example", '[]', "3"),
             call("example", '{"value":"x","extra":1}', "4"), call("example", '{"value":"  "}', "5"),
-            call("image", '{"query":"x","count":true}', "6"), call("image", '{"query":"x","count":999}', "7")),
+            call("show_search_images", '{"count":true}', "6"), call("show_search_images", '{"count":999}', "7")),
             response(text="Couldn't run those calls.")]
 
         await self.agent.run(session, self.ctx, self.build_context)

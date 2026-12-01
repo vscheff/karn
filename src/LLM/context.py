@@ -153,6 +153,8 @@ def get_request_instructions(session):
     if (session.supports_adaptive_configuration and session.limits.max_config_changes
             and any(tool.name == "configure_response" for tool in session.tools)):
         instructions += CONFIGURATION_MSG
+    if session.native:
+        instructions += session.native.instructions()
     return instructions
 
 
