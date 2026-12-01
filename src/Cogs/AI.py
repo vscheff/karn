@@ -312,11 +312,12 @@ class AI(Cog):
         await self.make_llm_request(ctx, inp_prompt=inp_prompt if is_slash_command(ctx) else None)
 
     async def make_llm_request(self, ctx, *, inp_prompt=None, prompted=True):
-        if ctx.message.author.bot and self.check_skip(ctx):
+        trigger = ctx.message
+        if trigger.author.bot and self.check_skip(ctx):
             return
 
         self.reply_chance = 1
-        flags, _ = get_flags(ctx.message.content if inp_prompt is None else inp_prompt, make_dic=True, no_args=['c'])
+        flags, _ = get_flags(trigger.content if inp_prompt is None else inp_prompt, make_dic=True, no_args=['c'])
         if flags is None:
             if prompted:
                 await ctx.send("Invalid prompt options. Use `$help prompt` for more information.")
@@ -325,7 +326,7 @@ class AI(Cog):
         file_context = 'f' in flags
         chat_completion = file_context or 'c' in flags
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
-                               channel_id=ctx.channel.id, message_id=ctx.message.id, model=MODEL,
+                               channel_id=ctx.channel.id, message_id=trigger.id, model=MODEL,
                                chat_completion=chat_completion, tools=() if chat_completion else TOOLS,
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
@@ -345,8 +346,7 @@ class AI(Cog):
             finally:
                 cursor.close()
 
-            user_message = {"role": "user", "content": f"{ctx.author}:: {inp_prompt}"} if inp_prompt is not None else None
-            return await build_context(ctx.channel, self.bot.user, sys_msg, chat_completion, user_message, session.tools)
+            return await build_context(trigger, self.bot.user, sys_msg, session, inp_prompt)
 
         await self.agent.run(session, ctx, initial_context)
         if session.status == "context_missing":

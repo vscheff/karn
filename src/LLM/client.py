@@ -4,7 +4,7 @@ from typing import Optional
 
 from openai import AsyncOpenAI
 
-from src.LLM.context import TOOL_MSG
+from src.LLM.context import get_request_instructions
 from src.LLM.tools import ToolCall
 
 
@@ -22,15 +22,15 @@ class OpenAIClient:
         self.client = client if client is not None else AsyncOpenAI(api_key=getenv("CHATGPT_TOKEN"), max_retries=0)
 
     async def request(self, session, input_items, max_output_tokens, previous_response_id):
+        instructions = get_request_instructions(session)
         if session.chat_completion:
-            return await self.request_chat_completion(session, input_items, max_output_tokens)
+            return await self.request_chat_completion(session, input_items, max_output_tokens, instructions)
 
-        kwargs = {"model": session.model, "input": input_items,
+        kwargs = {"model": session.model, "input": input_items, "instructions": instructions,
                   "reasoning": {"effort": session.reasoning_effort}, "text": {"verbosity": session.verbosity},
                   "max_output_tokens": max_output_tokens, "timeout": session.remaining_seconds}
         if session.tools:
             kwargs["tools"] = [tool.definition() for tool in session.tools]
-            kwargs["instructions"] = TOOL_MSG
         if previous_response_id is not None:
             kwargs["previous_response_id"] = previous_response_id
 
@@ -47,15 +47,17 @@ class OpenAIClient:
                       for item in response.output if item.type == "function_call")
         return ModelTurn(text=response.output_text, calls=calls, response_id=response.id)
 
-    async def request_chat_completion(self, session, messages, max_output_tokens):
-        kwargs = {"model": session.model, "messages": messages, "reasoning_effort": session.reasoning_effort,
+    async def request_chat_completion(self, session, messages, max_output_tokens, instructions):
+        first_conversation = next((i for i, msg in enumerate(messages) if msg["role"] != "developer"), len(messages))
+        scope = {"role": "developer", "content": instructions}
+        kwargs = {"model": session.model, "messages": [*messages[:first_conversation], scope, *messages[first_conversation:]],
+                  "reasoning_effort": session.reasoning_effort,
                   "verbosity": session.verbosity, "max_completion_tokens": max_output_tokens,
                   "timeout": session.remaining_seconds}
         if session.temperature is not None:
             kwargs["temperature"] = session.temperature
         if session.tools:
             kwargs["tools"] = [tool.definition(chat_completion=True) for tool in session.tools]
-            kwargs["messages"] = [{"role": "developer", "content": TOOL_MSG}, *messages]
 
         response = await self.client.chat.completions.create(**kwargs)
         self.record_usage(session, response.usage)
