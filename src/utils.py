@@ -6,7 +6,7 @@ from openai import OpenAI
 import os
 from pathlib import Path
 from random import choices, randint
-from re import search
+from re import DOTALL, MULTILINE, finditer, search
 from shlex import split
 from string import ascii_letters, digits
 
@@ -164,16 +164,35 @@ async def package_message(obj, ctx, multi_send=False):
         return
 
     if multi_send:
+        fence_pattern = (r"^[ \t]*```[^`\r\n]*\r?\n"
+                         r".*?(?P<closing>^[ \t]*```(?=[ \t]*\r?$)|\Z)")
+        matches = finditer(fence_pattern, obj, MULTILINE | DOTALL) if isinstance(obj, str) else ()
+        blocks = (match for match in matches if match["closing"] and match.end() - match.start() <= MAX_MSG_LEN)
+        block = next(blocks, None)
+
         i = 0
         while i < len(obj):
-            end_index = i + MAX_MSG_LEN
+            limit = i + MAX_MSG_LEN
+            end_index = limit
+            if limit <= len(obj):
+                newline = obj[i:limit].rfind('\n')
+                if newline != -1:
+                    end_index = i + newline
 
-            if end_index <= len(obj):
-                end_index = obj[i:i + MAX_MSG_LEN].rfind('\n')
-                end_index = MAX_MSG_LEN if end_index == -1 else end_index
+            while block and block.end() <= end_index:
+                block = next(blocks, None)
 
-            await ctx.send(obj[i:i + end_index])
-            i += end_index + 1
+            next_index = end_index + 1
+            if block and block.start() <= next_index:
+                # Extend the chunk through the closing fence or split at the newline before the opening fence.
+                end_index = block.end() if block.end() <= limit else block.start() - 1
+                next_index = end_index + (obj[end_index:end_index + 1] == '\n')
+                if end_index == i:
+                    i = next_index
+                    continue
+
+            await ctx.send(obj[i:end_index])
+            i = next_index
 
         return
 
