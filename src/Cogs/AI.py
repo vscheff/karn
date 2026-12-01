@@ -3,6 +3,8 @@ from discord import ClientException, Interaction, Message
 from discord.app_commands import ContextMenu
 from discord.ext.tasks import loop
 from discord.ext.commands import Bot, Cog, Context, errors, hybrid_command
+from mysql.connector.errorcode import ER_DATA_TOO_LONG
+from mysql.connector.errors import DataError
 from os import getenv, name as os_name
 from random import choice, randint
 from re import DOTALL, IGNORECASE, search, sub
@@ -44,6 +46,8 @@ DEFAULT_NICE_RESPONSE = "Thanks, I aim to please!"      # Response to "nice" mes
 DEFAULT_DESCRIPTOR = "your humble assistant"            # Self-descriptor to use if file not found
 REPLY_UPPER_LIMIT = 100                                 # Upper limit for unprompted reply chance
 ERROR_MESSAGE = "An error occured while trying to generate your message. Please try again later."
+MAX_CHANNEL_CONTEXT_CHARS = 4096                        # Genesis.content in setup/discord.sql
+CONTEXT_TOO_LONG = "Input genesis message is too long. Context was not set."
 
 class AI(Cog):
 
@@ -395,42 +399,52 @@ class AI(Cog):
                     brief="Set a new genesis message",
                     aliases=["context"])
     async def set_context(self, ctx, *, message: str=None):
-        flags, msg = get_flags(message)
-        
-        if not (reset_context := 'c' in flags or message is None):
-            msg = '' if reset_context else ' '.join(msg)
-            new_gen_msg = msg if 'o' in flags else f"{GENESIS_MESSAGE['content']} {msg}"
+        flags, words = get_flags(message)
+        # The default genesis message is already supplied when building the model request.
+        content = None if 'c' in flags or message is None else ' '.join(words)
+        token_len = self.save_channel_context(ctx.channel.id, content, replace=True)
 
-            if (token_len := get_token_len({"role": "system", "content": new_gen_msg})) > MAX_INPUT_TOKENS:
-                return await ctx.send("Input genesis message is too long. Context was not set.")
+        if token_len is None:
+            return await ctx.send(CONTEXT_TOO_LONG)
+        if content is None:
+            return await ctx.send("System context message has been reset to default settings")
 
-        cursor = get_cursor(self.conn)
-
-        cursor.execute("DELETE FROM Genesis WHERE channel_id = %s", [ctx.channel.id])
-        
-        if not reset_context:
-            cursor.execute("INSERT INTO Genesis (channel_id, content) VALUES (%s, %s)", [ctx.channel.id, new_gen_msg])
-            await ctx.send(f"New genesis message of length {token_len} has been set!")
-        else:
-            await ctx.send("System context message has been reset to default settings")
-
-        self.conn.commit()
-        cursor.close()
+        await ctx.send(f"New genesis message of length {token_len} has been set!")
 
     @hybrid_command(help=hlp.ADD_CONTEXT_FULL,
                     brief="Add additional system context")
     async def add_context(self, ctx, *, message: str):
-        if (token_len := get_token_len({"role": "system", "content": message})) > MAX_INPUT_TOKENS:
-            return await ctx.send("Input genesis message is too long. Context was not set.")
-
-        cursor = get_cursor(self.conn)
-
-        cursor.execute("INSERT INTO Genesis (channel_id, content) VALUES (%s, %s)", [ctx.channel.id, message])
+        token_len = self.save_channel_context(ctx.channel.id, message)
+        if token_len is None:
+            return await ctx.send(CONTEXT_TOO_LONG)
 
         await ctx.send(f"New system context message of length {token_len} has been added!")
 
-        self.conn.commit()
-        cursor.close()
+    def save_channel_context(self, channel_id, content, *, replace=False):
+        token_len = 0
+        if content is not None:
+            if len(content) > MAX_CHANNEL_CONTEXT_CHARS:
+                return None
+            token_len = get_token_len({"role": "system", "content": content})
+            if token_len > MAX_INPUT_TOKENS:
+                return None
+
+        cursor = get_cursor(self.conn)
+        try:
+            if replace:
+                cursor.execute("DELETE FROM Genesis WHERE channel_id = %s", [channel_id])
+            if content is not None:
+                cursor.execute("INSERT INTO Genesis (channel_id, content) VALUES (%s, %s)", [channel_id, content])
+            self.conn.commit()
+        except Exception as error:
+            self.conn.rollback()
+            if isinstance(error, DataError) and error.errno == ER_DATA_TOO_LONG:
+                return None
+            raise
+        finally:
+            cursor.close()
+
+        return token_len
     
     @add_context.error
     async def add_context_error(self, ctx, error):

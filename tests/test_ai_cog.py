@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+from mysql.connector.errors import DataError
 from openai import APIError
 from PIL import Image
 
@@ -16,7 +17,7 @@ from tests.test_llm_agent import call, completion, response, sdk_mock, typing
 
 # Importing the cogs also initializes the existing voice client.
 with patch.dict("os.environ", {"CHATGPT_TOKEN": "mock-karn-key"}):
-    from src.Cogs.AI import AI
+    from src.Cogs.AI import AI, MAX_CHANNEL_CONTEXT_CHARS
     from src.Cogs.Query import Query
     from src.Cogs.Reminder import Reminders
     from src.utils import get_json_from_socket
@@ -66,6 +67,59 @@ class PromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[3]["content"][1], {"type": "input_image", "image_url": "https://example.test/karn.png"})
         self.assertTrue(messages[4]["content"][0]["text"].endswith("speaker: Sam\nmessage: Hello"))
         self.conn.cursor.return_value.close.assert_called_once()
+
+    async def test_set_context_saves_only_the_channel_instruction_before_confirming(self):
+        instruction = 'Always end your responses with "The spark endures."'
+        cursor = self.conn.cursor.return_value
+
+        async def confirm(*args):
+            self.conn.commit.assert_called_once()
+            cursor.close.assert_called_once()
+
+        self.ctx.send.side_effect = confirm
+        await AI.set_context.callback(self.cog, self.ctx, message=instruction)
+
+        delete, insert = cursor.execute.call_args_list
+        self.assertEqual(delete.args, ("DELETE FROM Genesis WHERE channel_id = %s", [31]))
+        self.assertEqual(insert.args, ("INSERT INTO Genesis (channel_id, content) VALUES (%s, %s)", [31, instruction]))
+        self.ctx.send.assert_awaited_once()
+
+    async def test_context_commands_reject_oversized_instructions_before_writing(self):
+        text = "x" * (MAX_CHANNEL_CONTEXT_CHARS + 1)
+        for command in (AI.set_context, AI.add_context):
+            with self.subTest(command=command.name):
+                await command.callback(self.cog, self.ctx, message=text)
+                self.conn.cursor.assert_not_called()
+                self.ctx.send.assert_awaited_once_with("Input genesis message is too long. Context was not set.")
+                self.ctx.send.reset_mock()
+
+    async def test_set_context_rolls_back_delete_when_database_rejects_insert(self):
+        cursor = self.conn.cursor.return_value
+        cursor.execute.side_effect = [None, DataError("Data too long for column 'content'", errno=1406, sqlstate="22001")]
+
+        await AI.set_context.callback(self.cog, self.ctx, message="Replacement instruction")
+
+        self.assertEqual(cursor.execute.call_count, 2)
+        self.conn.rollback.assert_called_once()
+        self.conn.commit.assert_not_called()
+        cursor.close.assert_called_once()
+        self.ctx.send.assert_awaited_once_with("Input genesis message is too long. Context was not set.")
+
+    async def test_set_context_reset_only_deletes_channel_instructions(self):
+        await AI.set_context.callback(self.cog, self.ctx, message="-c")
+
+        self.conn.cursor.return_value.execute.assert_called_once_with("DELETE FROM Genesis WHERE channel_id = %s", [31])
+        self.conn.commit.assert_called_once()
+        self.ctx.send.assert_awaited_once_with("System context message has been reset to default settings")
+
+    async def test_add_context_saves_a_full_length_instruction_without_deleting_rows(self):
+        instruction = "🔥" * MAX_CHANNEL_CONTEXT_CHARS
+        await AI.add_context.callback(self.cog, self.ctx, message=instruction)
+
+        self.conn.cursor.return_value.execute.assert_called_once_with(
+            "INSERT INTO Genesis (channel_id, content) VALUES (%s, %s)", [31, instruction])
+        self.conn.commit.assert_called_once()
+        self.ctx.send.assert_awaited_once()
 
     async def test_slash_prompt_with_c_uses_text_only_chat_completions(self):
         self.ctx.interaction = object()
