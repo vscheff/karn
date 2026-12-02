@@ -20,7 +20,7 @@ DEFAULT_VERBOSITY = "low"
 class AgentLimits:
     max_requests: int = 8
     max_tool_calls: int = 20
-    max_seconds: float = 120
+    max_seconds: float = 240
     max_reasoning_effort: str = "high"
     max_config_changes: int = 2
 

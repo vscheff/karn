@@ -1,6 +1,5 @@
 import asyncio
 from json import dumps, loads
-from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -180,7 +179,8 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tools", second)
 
     async def test_configuration_checks_remaining_duration_before_mutating(self):
-        session = self.session(started_at=monotonic() - 121)
+        session = self.session()
+        session.started_at -= session.limits.max_seconds + 1
         result = await ToolDispatcher(session).execute(self.ctx, configure("change", "high"), can_continue=True)
 
         self.assertEqual(result.error["code"], "CONFIGURATION_BUDGET_EXHAUSTED")
