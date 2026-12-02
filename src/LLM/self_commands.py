@@ -12,6 +12,7 @@ from src.pipeline import PIPELINE_COMMANDS
 AVAILABLE = "available"
 UNAVAILABLE = "unavailable"
 UNKNOWN = "unknown"
+REGISTERED = "registered"
 
 
 def app_check_code(factory):
@@ -153,8 +154,13 @@ def route_status(scope, cmd):
         return None
     if unavailable:
         return UNAVAILABLE
-    # Discord can apply slash command overrides. Prefix callbacks can have extra DM requirements.
-    return UNKNOWN if unknown or not prefix or not in_guild else AVAILABLE
+    if unknown:
+        return UNKNOWN
+    if not prefix:
+        # The local tree confirms registration. Discord can apply its own command permissions.
+        return REGISTERED
+    # Prefix callbacks can have extra DM requirements.
+    return AVAILABLE if in_guild else UNKNOWN
 
 
 @dataclass(frozen=True)

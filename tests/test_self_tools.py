@@ -85,6 +85,8 @@ class SelfDiscoveryTests(PromptTestCase):
         self.assertEqual(named["find"]["category"], "Terminal")
         self.assertNotIn("pipeline", named["cp"]["invocations"])
         self.assertEqual(named["Generate image"]["command_type"], "context_menu")
+        self.assertEqual(named["Generate image"]["invocations"]["context_menu"]["availability"], "registered")
+        self.assertEqual(named["generate"]["invocations"]["slash"], {"availability": "registered", "names": ["/generate"]})
         self.assertEqual(named["demo"]["aliases"], ["alias"])
         self.assertTrue(named["sort"]["invocations"]["pipeline"]["accepts_stdin"])
         self.assertFalse(named["echo"]["invocations"]["pipeline"]["accepts_stdin"])
@@ -183,8 +185,15 @@ class SelfDiscoveryTests(PromptTestCase):
         async def unclassified(ctx):
             await self.unexpected_execution(ctx)
 
+        @self.bot.tree.command(extras={"public_help": True}, description="Public slash help")
+        @app_commands.check(check)
+        async def conditional_slash(interaction):
+            await self.unexpected_execution(interaction)
+
         visible = (await self.discover("get_command_help", command="conditional")).data
         self.assertEqual(visible["invocations"]["prefix"]["availability"], "unknown")
+        slash = (await self.discover("get_command_help", command="/conditional_slash")).data
+        self.assertEqual(slash["invocations"]["slash"]["availability"], "unknown")
         self.assertEqual((await self.discover("get_command_help", command="unclassified")).error["code"], "COMMAND_NOT_FOUND")
         check.assert_not_called()
 
