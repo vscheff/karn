@@ -84,13 +84,13 @@ def attachment(name, data, *, url=None, size=None, content_type="text/csv"):
                            content_type=content_type, read=AsyncMock(return_value=data))
 
 
-def mock_files(sdk, payloads, *, metadata=None):
+def mock_files(sdk, payloads, *, metadata=None, headers_by_file=None):
     @asynccontextmanager
     async def stream(file_id, **kwargs):
         async def chunks(chunk_size):
             yield payloads[file_id]
 
-        yield SimpleNamespace(headers={}, iter_bytes=chunks)
+        yield SimpleNamespace(headers=(headers_by_file or {}).get(file_id, {}), iter_bytes=chunks)
 
     def get_metadata(file_id, *, container_id, timeout):
         return SimpleNamespace(container_id=container_id, id=file_id, source="assistant", bytes=len(payloads[file_id]))
@@ -380,6 +380,66 @@ class NativePromptTests(PromptTestCase):
         self.ctx.send.assert_awaited_once()
         self.assertEqual(self.ctx.send.await_args.args[0].count("file unavailable"), 2)
         self.assertNotIn("file", self.ctx.send.await_args.kwargs)
+
+    async def test_artifacts_with_unknown_sizes_use_streamed_bytes_for_delivery_and_limits(self):
+        workbook = b"test workbook"
+        self.cog.native_settings = NativeSettings(artifact_bytes=len(workbook) + 1)
+
+        def metadata(file_id, *, container_id, timeout):
+            return SimpleNamespace(container_id=container_id, id=file_id, source="assistant", bytes=None)
+
+        read_content = mock_files(self.sdk, {"cfile_workbook": workbook, "cfile_large": b"12"}, metadata=metadata)
+        parts = [text(f"[File](sandbox:/mnt/data/{name}.xlsx)", file_citation("cntr_native", f"cfile_{name}", f"{name}.xlsx"))
+                 for name in ("workbook", "large", "after_limit")]
+        self.sdk.responses.create.return_value = response(code_call(), message(*parts))
+        sent_files = {}
+
+        async def send(*args, **kwargs):
+            if file := kwargs.get("file"):
+                sent_files[file.filename] = file.fp.read()
+
+        self.ctx.send.side_effect = send
+        await self.prompt()
+
+        self.assertEqual(sent_files, {"workbook.xlsx": workbook})
+        self.assertEqual([request.args[0] for request in read_content.call_args_list], ["cfile_workbook", "cfile_large"])
+        reply = self.ctx.send.await_args.args[0]
+        self.assertIn("attached file `workbook.xlsx`", reply)
+        self.assertEqual(reply.count("file unavailable"), 2)
+
+    async def test_invalid_artifacts_log_the_failed_check_without_posting_files(self):
+        metadata_overrides = {
+            "metadata_id_mismatch": {"id": "cfile_wrong"},
+            "metadata_source_mismatch": {"source": "user"},
+            "invalid_metadata_size": {"bytes": -1},
+            "invalid_content_length": {},
+            "empty_content": {},
+            "content_size_mismatch": {"bytes": 10},
+        }
+        self.cog.native_settings = NativeSettings(max_artifacts=len(metadata_overrides))
+
+        def metadata(file_id, *, container_id, timeout):
+            fields = {"container_id": container_id, "id": file_id, "source": "assistant", "bytes": None}
+            fields.update(metadata_overrides[file_id.removeprefix("cfile_")])
+            return SimpleNamespace(**fields)
+
+        payloads = {"cfile_empty_content": b"", "cfile_content_size_mismatch": b"short"}
+        headers = {"cfile_invalid_content_length": {"content-length": "private malformed header"}}
+        read_content = mock_files(self.sdk, payloads, metadata=metadata, headers_by_file=headers)
+        parts = [text(f"[File](sandbox:/mnt/data/{name}.xlsx)", file_citation("cntr_native", f"cfile_{name}", f"{name}.xlsx"))
+                 for name in metadata_overrides]
+        self.sdk.responses.create.return_value = response(code_call(), message(*parts))
+
+        with self.assertLogs("discord.karn.agent", level="INFO") as logs:
+            await self.prompt()
+
+        self.assertEqual([request.args[0] for request in read_content.call_args_list], [*headers, *payloads])
+        self.ctx.send.assert_awaited_once()
+        self.assertNotIn("file", self.ctx.send.await_args.kwargs)
+        self.assertEqual(self.ctx.send.await_args.args[0].count("file unavailable"), len(metadata_overrides))
+        for reason in metadata_overrides:
+            self.assertIn(f"'artifact_{reason}': 1", logs.output[0])
+        self.assertNotIn("private malformed header", logs.output[0])
 
     async def test_failed_discord_attachment_is_not_retried_or_reported_as_delivered(self):
         read_content = mock_files(self.sdk, {"cfile_data": b"a,b"})

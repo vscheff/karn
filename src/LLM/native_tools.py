@@ -93,6 +93,10 @@ class NativeFile:
     data: bytes = field(repr=False)
 
 
+class ArtifactValidationError(ValueError):
+    """An invalid container file response with a fixed log reason."""
+
+
 def file_name(value):
     name = PurePosixPath(str(value or "").replace('\\', '/')).name
     name = sub(r"[^A-Za-z0-9_. -]", '_', name).strip(' .')
@@ -399,7 +403,8 @@ class NativeInvocation:
         try:
             data = await self.download_container_file(sdk, session, container_id, file_id, size_limit)
         except (APIError, TimeoutError, OSError, ValueError, TypeError) as error:
-            self.errors[f"artifact_{type(error).__name__}"] += 1
+            reason = str(error) if isinstance(error, ArtifactValidationError) else type(error).__name__
+            self.errors[f"artifact_{reason}"] += 1
             return
         if data is None:
             self.deliveries[key] = "attachment_limit"
@@ -410,25 +415,37 @@ class NativeInvocation:
     async def download_container_file(self, sdk, session, container_id, file_id, size_limit):
         files = sdk.containers.files
         metadata = await files.retrieve(file_id, container_id=container_id, timeout=min(RESOURCE_TIMEOUT, session.remaining_seconds))
-        if metadata.container_id != container_id or metadata.id != file_id or metadata.source != "assistant":
-            raise ValueError("File is not an artifact from this invocation")
-        if type(metadata.bytes) is not int or metadata.bytes < 0:
-            raise ValueError("Invalid container file size")
-        if metadata.bytes > size_limit:
-            return None
+        if (get_value(metadata, "container_id"), get_value(metadata, "id")) != (container_id, file_id):
+            raise ArtifactValidationError("metadata_id_mismatch")
+        if get_value(metadata, "source") != "assistant":
+            raise ArtifactValidationError("metadata_source_mismatch")
+        expected_size = get_value(metadata, "bytes")
+        if expected_size is not None:
+            if type(expected_size) is not int or expected_size < 0:
+                raise ArtifactValidationError("invalid_metadata_size")
+            if expected_size > size_limit:
+                return None
 
         data = bytearray()
         async with files.content.with_streaming_response.retrieve(
                 file_id, container_id=container_id, timeout=min(RESOURCE_TIMEOUT, session.remaining_seconds)) as stream:
-            if int(stream.headers.get("content-length", "0")) > size_limit:
+            try:
+                content_length = int(stream.headers.get("content-length", "0"))
+            except (TypeError, ValueError) as error:
+                raise ArtifactValidationError("invalid_content_length") from error
+            if content_length < 0:
+                raise ArtifactValidationError("invalid_content_length")
+            if content_length > size_limit:
                 return None
             async for chunk in stream.iter_bytes(chunk_size=65536):
                 self.downloaded_bytes += len(chunk)
                 if len(data) + len(chunk) > size_limit:
                     return None
                 data.extend(chunk)
-        if len(data) != metadata.bytes:
-            raise ValueError("Incomplete container file")
+        if not data and expected_size != 0:
+            raise ArtifactValidationError("empty_content")
+        if expected_size is not None and len(data) != expected_size:
+            raise ArtifactValidationError("content_size_mismatch")
         return bytes(data)
 
     async def cleanup(self, sdk, session):
