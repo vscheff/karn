@@ -33,7 +33,7 @@ activity = discord.Activity(type=discord.ActivityType.streaming,
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
-intents.presences = (getenv("DISCORD_PRESENCES") or "false").lower() == "true"
+intents.presences = True
 
 bot = commands.Bot(command_prefix='$',
                    case_insensitive=True,

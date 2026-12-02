@@ -35,7 +35,6 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 
 ### Environment Variables
 - `DISCORD_TOKEN` - Discord Application API Token
-- `DISCORD_PRESENCES` - Subscribe to member presence events (default `false`). Enable Presence Intent in the Developer Portal before setting this to `true`.
 - `WEATHER_TOKEN` - API Token from openweathermap.org
 - `WORDNIK_TOKEN` - API Token from wordnik.com
 - `CHATGPT_TOKEN` - API Token from openai.com
@@ -91,7 +90,7 @@ Karn will modify the response from the LLM to replace descriptors of himself wit
 
 Ask Karn about a channel, member, role, voice occupancy, event, emoji, or earlier discussion in an explicit chat request. You can paste a Discord message jump link or ask Karn to locate an attachment from earlier in the conversation. Discord lookup functions use the Responses path. `$prompt -c`, `$prompt -f`, and unprompted replies omit them.
 
-Enable **Server Members Intent** and **Message Content Intent** on the application's Bot page in the [Discord Developer Portal](https://discord.com/developers/applications). Karn already requests both. For presence, also enable **Presence Intent** and set `DISCORD_PRESENCES=true`. Member lists use the gateway cache and report partial membership when appropriate. Exact member lookup can fetch one member. For larger or incomplete caches, an unobserved presence stays unknown. Discord combines offline and invisible. Voice and stage membership means currently connected, while text-channel membership means permission to view the channel. Role results omit roster counts.
+Karn requests **Server Members Intent**, **Message Content Intent**, and **Presence Intent**. Enable all three on the application's Bot page in the [Discord Developer Portal](https://discord.com/developers/applications). Member lists use the gateway cache and report partial membership when appropriate. Exact member lookup can fetch one member. For larger or incomplete caches, an unobserved presence stays unknown. Discord combines offline and invisible. Voice and stage membership means currently connected, while text-channel membership means permission to view the channel. Role results omit roster counts.
 
 Karn checks its own and the requester's effective channel permissions, including history rights and voice connect where applicable. Same-channel history, including default prompt history, requires the audience to have history access as well. Another channel in the same guild must grant the required access to `@everyone` without a relevant role or member deny. This deliberately excludes restricted cross-channel configurations, including those an administrator can see. Age-restricted channels and private threads stay in their own conversation. Private-thread access requires Discord-confirmed membership or Manage Threads. Discovery uses cached threads. An explicit ID or link can resolve an authorized archived public thread. Group DMs, unresolved DM recipients, other DM conversations, and other guilds are outside the scope.
 
