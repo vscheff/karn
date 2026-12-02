@@ -6,7 +6,7 @@ from discord import Object, app_commands
 from discord.ext import commands
 
 from src.help_command import command_documentation
-from src.pipeline import PIPELINE_COMMANDS
+from src.pipeline import PIPELINE_COMMANDS, terminal_policy
 
 
 AVAILABLE = "available"
@@ -185,7 +185,7 @@ class DiscoveredCommand:
                 "slash_options": options, "help": body, "help_available": bool(body)}
 
 
-def describe_command(scope, prefix, app, pipeline_name=None):
+def describe_command(scope, prefix, app, pipeline_name=None, *, terminal_execution=False):
     prefix_status = route_status(scope, prefix) if prefix else None
     if prefix and prefix_status is None:
         # A hybrid command or pipeline mapping must not disclose a hidden prefix command.
@@ -233,9 +233,12 @@ def describe_command(scope, prefix, app, pipeline_name=None):
     if description in ("...", "…"):
         description = None
     identifier_type = next(iter(invocations))
+    policy = terminal_policy(prefix.name) if category == "Terminal" and prefix and not prefix.parent else None
     return DiscoveredCommand(
         {"id": f"{identifier_type}:{name}", "name": name, "aliases": list(prefix.aliases) if prefix else [],
-         "category": category, "command_type": command_type, "brief": description, "invocations": invocations},
+         "category": category, "command_type": command_type, "brief": description, "invocations": invocations,
+         "agent_terminal_policy": policy or "unavailable",
+         "agent_terminal_available": bool(policy and terminal_execution and prefix_status == AVAILABLE)},
         prefix, app)
 
 
@@ -251,7 +254,7 @@ def application_commands(scope):
             yield from cmd.walk_commands()
 
 
-def discover_commands(scope):
+def discover_commands(scope, *, terminal_execution=False):
     prefixes = list(scope.bot.walk_commands())
     prefix_apps = {id(cmd.app_command): cmd for cmd in prefixes if getattr(cmd, "app_command", None)}
     apps_by_prefix = {}
@@ -272,7 +275,8 @@ def discover_commands(scope):
         if (cmd.cog and cmd.cog.qualified_name == "Terminal" and cmd.parent is None and cmd.name in PIPELINE_COMMANDS):
             pipeline_name = cmd.name
             terminal_names.add(cmd.name)
-        entries.append(describe_command(scope, cmd, apps_by_prefix.get(cmd), pipeline_name))
+        entries.append(describe_command(scope, cmd, apps_by_prefix.get(cmd), pipeline_name,
+                                        terminal_execution=terminal_execution))
     entries.extend(describe_command(scope, None, cmd) for cmd in other_apps)
     entries.extend(describe_command(scope, None, None, name) for name in PIPELINE_COMMANDS if name not in terminal_names)
     return sorted((entry for entry in entries if entry), key=lambda entry: (entry.summary["name"].casefold(), entry.summary["id"]))

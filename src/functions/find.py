@@ -1,12 +1,12 @@
 from fnmatch import fnmatch
 from operator import eq, gt, lt
-from pathlib import Path
-from re import compile, error, IGNORECASE, search
+from re import error, IGNORECASE, search
 from shlex import split
 from time import time
 
 from src.global_vars import FILE_ROOT_DIR
 from src.util_objects import TerminalResult as TR
+from src.virtual_files import terminal_files
 
 
 SECONDS_PER_MINUTE = 60
@@ -14,8 +14,8 @@ SECONDS_PER_DAY = 86400
 
 
 def find(guild_id, args):
-    directory = Path(FILE_ROOT_DIR) / str(guild_id)
-    files = [i for i in directory.iterdir() if i.is_file() and i.suffix == ".txt"]
+    directory = terminal_files(guild_id, FILE_ROOT_DIR)
+    files = directory.find_files()
 
     if not (arguments := split(args)):
         output = '\n'.join(f"./{i.stem}" for i in files)
@@ -147,7 +147,7 @@ class FindParser:
                 pattern = self.consume()
 
                 try:
-                    regex = compile(pattern, IGNORECASE if expression == "-iregex" else 0)
+                    regex = self.directory.pattern(pattern, IGNORECASE if expression == "-iregex" else 0)
                 except error:
                     raise ValueError(f"Invalid regular expression: `{pattern}`.")
 
@@ -173,9 +173,7 @@ class FindParser:
                    raise ValueError("`-newer` requires a filename")
 
                 filename = self.consume()
-                reference = self.directory / f"{filename}.txt"
-
-                if search(r"\W", filename) or not reference.is_file():
+                if search(r"\W", filename) or not (reference := self.directory.entry(filename)).is_file():
                    raise ValueError(f"No file named \"{filename}\" found.")
 
                 reference_mtime = reference.stat().st_mtime

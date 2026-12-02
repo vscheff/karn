@@ -12,6 +12,7 @@ python-dotenv
 qrcode
 randfacts
 requests
+regex
 tiktoken
 wikipedia
 xkcd

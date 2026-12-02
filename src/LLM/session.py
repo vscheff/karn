@@ -1,3 +1,5 @@
+from asyncio import get_running_loop
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from math import isfinite
 from os import getenv
@@ -10,6 +12,7 @@ from src.LLM.native_tools import NativeInvocation
 
 if TYPE_CHECKING:
     from src.LLM.self_tools import SelfDiscovery
+    from src.LLM.terminal_tools import TerminalInvocation
 
 
 LUNA_MODEL = "gpt-6-luna"
@@ -72,9 +75,13 @@ class AgentSession:
     native: Optional[NativeInvocation] = None
     discord: Optional[DiscordInvocation] = None
     self_discovery: Optional["SelfDiscovery"] = None
+    terminal: Optional["TerminalInvocation"] = None
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)
+    confirmation_wait: float = field(init=False, default=0)
+    waiting_since: Optional[float] = field(init=False, default=None)
+    execution_timer: object = field(init=False, default=None, repr=False)
     request_count: int = field(init=False, default=0)
     tool_history: list = field(init=False, default_factory=list)
     config_changes: int = field(init=False, default=0)
@@ -87,6 +94,7 @@ class AgentSession:
     def __post_init__(self):
         if self.chat_completion:
             self.self_discovery = None
+            self.terminal = None
         if self.chat_completion or not self.supports_model_settings:
             self.native = None
         if self.supports_model_settings:
@@ -105,4 +113,34 @@ class AgentSession:
 
     @property
     def remaining_seconds(self):
-        return max(0, self.limits.max_seconds - (monotonic() - self.started_at))
+        return max(0, min(self.limits.max_seconds - self.active_seconds, self.remaining_lifetime))
+
+    @property
+    def active_seconds(self):
+        return (self.waiting_since if self.waiting_since is not None else monotonic()) - self.started_at - self.confirmation_wait
+
+    @property
+    def remaining_lifetime(self):
+        allowance = self.terminal.confirmations.max_wait if self.terminal else 0
+        return max(0, self.limits.max_seconds + allowance - (monotonic() - self.started_at))
+
+    @property
+    def remaining_confirmation_wait(self):
+        allowance = self.terminal.confirmations.max_wait if self.terminal else 0
+        return max(0, allowance - self.confirmation_wait)
+
+    @contextmanager
+    def pause_for_confirmation(self):
+        if self.waiting_since is not None:
+            raise RuntimeError("Already waiting for confirmation")
+        self.waiting_since = monotonic()
+        timer = self.execution_timer
+        if timer:
+            timer.reschedule(get_running_loop().time() + self.remaining_lifetime)
+        try:
+            yield
+        finally:
+            self.confirmation_wait += monotonic() - self.waiting_since
+            self.waiting_since = None
+            if timer and not timer.expired():
+                timer.reschedule(get_running_loop().time() + self.remaining_seconds)

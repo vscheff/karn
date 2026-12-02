@@ -20,6 +20,7 @@ from src.global_vars import FILE_ROOT_DIR
 import src.help_messages as hlp
 from src.LLM.agent import Agent
 from src.LLM.client import OpenAIClient
+from src.LLM.confirmation import ConfirmationLimits
 from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOKENS, MODEL, \
                             build_context, build_context_from_file, get_token_len
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordReadSettings
@@ -27,6 +28,7 @@ from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
+from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation
 from src.LLM.tools import TOOLS
 from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SOCKET_PORT, SOCKET_TIMEOUT, SUPPORTED_SPEEDS, \
                       SUPPORTED_VOICES, get_cursor, get_flags, get_id_from_mention, get_json_from_socket, \
@@ -67,6 +69,7 @@ class AI(Cog):
         self.reply_chance = 1
         self.agent = Agent(OpenAIClient())
         self.agent_limits = AgentLimits.from_env()
+        self.confirmation_limits = ConfirmationLimits.from_env()
         self.native_settings = NativeSettings.from_env()
         self.discord_settings = DiscordReadSettings.from_env()
         self.build_metadata = build_metadata()
@@ -327,7 +330,8 @@ class AI(Cog):
             return
 
         self.reply_chance = 1
-        flags, _ = get_flags(trigger.content if inp_prompt is None else inp_prompt, make_dic=True, no_args=['c'])
+        prompt_text = trigger.content if inp_prompt is None else inp_prompt
+        flags, _ = get_flags(prompt_text, make_dic=True, no_args=['c', 'w'])
         if flags is None:
             if prompted:
                 await ctx.send("Invalid prompt options. Use `$help prompt` for more information.")
@@ -345,13 +349,28 @@ class AI(Cog):
             native = NativeInvocation(self.native_settings, partial(send_native_result, ctx, discord=discord),
                                       attachment_limit=getattr(ctx, "filesize_limit", guild_limit), inputs=attachments)
         discovery = None if chat_completion or not prompted else SelfDiscovery(self.build_metadata, self.read_channel_settings)
+        terminal = None
+        if not chat_completion and prompted and discord.guild_id is not None and not trigger.author.bot:
+            words = prompt_text.split(None, 2)
+            if inp_prompt is None and words:
+                names = (self.prompt.name, *self.prompt.aliases)
+                prefix = getattr(ctx, "prefix", None) or '$'
+                if words[0].casefold() in {f"{prefix}{name}".casefold() for name in names}:
+                    words = words[1:]
+            reserved = tuple(name.removesuffix(".txt") for name in (
+                RUDE_MESSAGES_FILENAME, RUDE_RESPONSE_FILENAME, NICE_MESSAGES_FILENAME, NICE_RESPONSE_FILENAME,
+                AI_DESCRIPTOR_FILENAME,
+            ))
+            terminal = TerminalInvocation(self.confirmation_limits, allow_writes=words[:1] == ['-w'], reserved_files=reserved)
         tools = () if chat_completion else TOOLS + (DISCORD_TOOLS if discord.enabled else ()) + (SELF_TOOLS if discovery else ())
+        if terminal:
+            tools += (TERMINAL_TOOL,)
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
                                channel_id=ctx.channel.id, message_id=trigger.id, model=MODEL,
                                chat_completion=chat_completion, tools=tools,
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
-                               limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery)
+                               limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery, terminal=terminal)
 
         async def initial_context():
             if file_context:

@@ -11,6 +11,7 @@ from src.functions.find import find
 from src.functions.terminal import *
 from src.response_strings import NO_DM_SUPPORT
 from src.util_objects import TerminalResult as TR
+from src.virtual_files import MAX_OPERATION_FILES, virtual_name
 
 async def run_pipeline(ctx, pipeline):
     try:
@@ -21,73 +22,59 @@ async def run_pipeline(ctx, pipeline):
     if not segments:
         return TR(stderr="No command provided.", exit_code=2)
 
-    stdin = ''
-
     guild_id = None if ctx.guild is None else ctx.guild.id
+    return await run_stages(guild_id, [split_command(segment) for segment in segments], '', process_command)
 
-    for segment in segments:
-        command_name, raw_arguments = split_command(segment)
 
+async def run_stages(guild_id, stages, stdin, dispatch):
+    result = TR(stderr="No command provided.", exit_code=2)
+    for command_name, raw_arguments in stages:
         if not command_name:
             continue
-
-        result = await process_command(guild_id, command_name, raw_arguments, stdin)
-
+        result = await dispatch(guild_id, command_name, raw_arguments, stdin)
         if not result.succeeded:
             return result
-
         stdin = result.stdout
-
-    return TR(stdout=stdin, formatted_output=result.formatted_output, exit_code=0)
+    return result
 
 def split_pipeline(command):
     segments = []
-    current = []
+    start = 0
+    for index, operator in shell_operators(command):
+        if segment := command[start:index].strip():
+            segments.append(segment)
+        start = index + len(operator)
+    if segment := command[start:].strip():
+        segments.append(segment)
+    return segments
+
+
+def shell_operators(command, *, redirection=False):
+    """Locate standalone operators outside quotes, preserving the original argument text."""
     quote = None
     escaped = False
 
     for index, char in enumerate(command):
         if escaped:
-            current.append(char)
             escaped = False
-            
             continue
-        
         if char == '\\':
-            current.append(char)
             escaped = True
-            
             continue
-
         if char in {'\'', '"'}:
-            current.append(char)
-
             if quote is None:
                 quote = char
             elif quote == char:
                 quote = None
-
             continue
 
-        previous = command[index - 1] if index > 0 else ''
-        following = command[index + 1] if index + 1 < len(command) else ''
-
-        if char == '|' and quote is None and previous.isspace() and following.isspace():
-            segment = ''.join(current).strip()
-
-            if segment:
-                segments.append(segment)
-            
-            current = []
-    
+        if quote is not None or index == 0 or not command[index - 1].isspace():
             continue
-
-        current.append(char)
-    
-    if final_segment := ''.join(current).strip():
-        segments.append(final_segment)
-
-    return segments
+        if char == '|' or redirection and char in '<>':
+            operator = '>>' if redirection and command[index:index + 2] == '>>' else char
+            end = index + len(operator)
+            if (end == len(command) and redirection) or (end < len(command) and command[end].isspace()):
+                yield index, operator
 
 def split_command(segment):
     command_name, separator, raw_arguments = segment.strip().partition(' ')
@@ -107,6 +94,7 @@ class PipelineCommand:
     handler: Callable
     dm_support: str
     accepts_stdin: bool = True
+    agent_effect: str = ""
 
 
 async def pipe_dig(_guild_id, raw_arguments, *, stdin):
@@ -138,21 +126,44 @@ def pipe_ls(guild_id, _raw_arguments, *, stdin):
 
 
 PIPELINE_COMMANDS = {
-    "cat": PipelineCommand(cat, "stdin_only"),
-    "diff": PipelineCommand(diff, "stdin_only"),
+    "cat": PipelineCommand(cat, "stdin_only", agent_effect="read"),
+    "diff": PipelineCommand(diff, "stdin_only", agent_effect="read"),
     "dig": PipelineCommand(pipe_dig, "allowed", accepts_stdin=False),
-    "echo": PipelineCommand(pipe_echo, "allowed", accepts_stdin=False),
-    "find": PipelineCommand(pipe_find, "guild_only", accepts_stdin=False),
-    "grep": PipelineCommand(pipe_grep, "stdin_only"),
-    "head": PipelineCommand(partial(get_lines, reverse=False), "stdin_only"),
-    "ls": PipelineCommand(pipe_ls, "guild_only", accepts_stdin=False),
-    "nl": PipelineCommand(nl, "stdin_only"),
-    "sort": PipelineCommand(sort, "stdin_only"),
-    "tail": PipelineCommand(partial(get_lines, reverse=True), "stdin_only"),
-    "uniq": PipelineCommand(uniq, "stdin_only"),
-    "tee": PipelineCommand(tee, "guild_only"),
-    "wc": PipelineCommand(wc, "guild_only"),
+    "echo": PipelineCommand(pipe_echo, "allowed", accepts_stdin=False, agent_effect="read"),
+    "find": PipelineCommand(pipe_find, "guild_only", accepts_stdin=False, agent_effect="read"),
+    "grep": PipelineCommand(pipe_grep, "stdin_only", agent_effect="read"),
+    "head": PipelineCommand(partial(get_lines, reverse=False), "stdin_only", agent_effect="read"),
+    "ls": PipelineCommand(pipe_ls, "guild_only", accepts_stdin=False, agent_effect="read"),
+    "nl": PipelineCommand(nl, "stdin_only", agent_effect="read"),
+    "sort": PipelineCommand(sort, "stdin_only", agent_effect="read"),
+    "tail": PipelineCommand(partial(get_lines, reverse=True), "stdin_only", agent_effect="read"),
+    "uniq": PipelineCommand(uniq, "stdin_only", agent_effect="read"),
+    "tee": PipelineCommand(tee, "guild_only", agent_effect="write"),
+    "wc": PipelineCommand(wc, "guild_only", agent_effect="read"),
 }
+
+
+def remove_files(guild_id, arguments):
+    names = parse_arguments(arguments)
+    if not names or len(names) > MAX_OPERATION_FILES:
+        return TR(stderr=f"Supply between 1 and {MAX_OPERATION_FILES} virtual filenames.", exit_code=1)
+    confirmations = []
+    for name in names:
+        result = rm(guild_id, virtual_name(name))
+        if not result.succeeded:
+            return result
+        confirmations.append(result.stdout)
+    return TR(stdout="\n".join(confirmations))
+
+
+AGENT_DIRECT_OPERATIONS = {"cp": cp, "mv": mv, "rm": remove_files}
+
+
+def terminal_policy(name):
+    if name in AGENT_DIRECT_OPERATIONS:
+        return "write"
+    stage = PIPELINE_COMMANDS.get(name)
+    return stage.agent_effect if stage and stage.agent_effect else None
 
 
 async def process_command(guild_id, command_name, raw_arguments, stdin):

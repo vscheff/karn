@@ -119,8 +119,8 @@ def get_lines_from_file(guild_id, filename, join=False, stdin=None):
             return TR(stderr=f"Invalid filename: `{filename}`\nPlease only use word characters.", exit_code=1)
 
         try:
-            with open(f"{FILE_ROOT_DIR}/{guild_id}/{filename}.txt", "r") as in_file:
-                lines = in_file.readlines()
+            from src.virtual_files import terminal_files
+            lines = terminal_files(guild_id, FILE_ROOT_DIR).read_lines(filename)
         except FileNotFoundError:
             return TR(stderr=f"No file named \"{filename}\" found! Try using `$tee` first.", exit_code=2)
     else:

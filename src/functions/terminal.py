@@ -1,13 +1,10 @@
 from itertools import groupby
-from os import listdir, remove
-from os.path import isfile
-from pathlib import Path
 from re import finditer, search
-from shutil import copyfile
 
 from src.global_vars import FILE_ROOT_DIR
 from src.utils import get_flags, get_lines_from_file
 from src.util_objects import TerminalResult as TR
+from src.virtual_files import PlannedFiles, VirtualFileError, guild_file_lock, terminal_files
 
 
 DEFAULT_LINE_COUNT = 10
@@ -46,17 +43,14 @@ def cp(guild_id, arguments):
         if search(r"\W", filename):
             return TR(stderr=f"Invalid filename: `{filename}`\nPlease only use word characters.", exit_code=2)
     
-    guild_dir = Path(FILE_ROOT_DIR) / str(guild_id)
-    source_path = guild_dir / f"{source}.txt"
-    destination_path = guild_dir / f"{destination}.txt"
-    
-    if 'n' in flags and destination_path.is_file():
-        return TR(stderr=f"File `{destination}` already exists.", exit_code=3)
-
-    try:
-        copyfile(source_path, destination_path)
-    except FileNotFoundError:
-        return TR(stderr=f"No file named \"{source}\" found! Try using `$tee` first.", exit_code=4)
+    files = terminal_files(guild_id, FILE_ROOT_DIR)
+    with guild_file_lock(guild_id):
+        if 'n' in flags and files.entry(destination).is_file():
+            return TR(stderr=f"File `{destination}` already exists.", exit_code=3)
+        try:
+            files.copy(source, destination)
+        except FileNotFoundError:
+            return TR(stderr=f"No file named \"{source}\" found! Try using `$tee` first.", exit_code=4)
 
     return TR(stdout=f"`{destination}` succesfully created as a copy of `{source}`.", exit_code=0)
 
@@ -72,17 +66,14 @@ def mv(guild_id, arguments):
         if search(r"\W", filename):
             return TR(stderr=f"Invalid filename: `{filename}`\nPlease only use word characters.", exit_code=2)
    
-    guild_dir = Path(FILE_ROOT_DIR) / str(guild_id)
-    source_path = guild_dir / f"{source}.txt"
-    destination_path = guild_dir / f"{destination}.txt"
-
-    if 'f' not in flags and destination_path.exists():
-        return TR(stderr=f"File `{destination}` already exists.", exit_code=3)
-
-    try:
-        source_path.rename(destination_path)
-    except FileNotFoundError:
-        return TR(stderr=f"No file named \"{source}\" found! Try using `$tee` first.", exit_code=4)
+    files = terminal_files(guild_id, FILE_ROOT_DIR)
+    with guild_file_lock(guild_id):
+        if 'f' not in flags and files.entry(destination).exists():
+            return TR(stderr=f"File `{destination}` already exists.", exit_code=3)
+        try:
+            files.move(source, destination)
+        except FileNotFoundError:
+            return TR(stderr=f"No file named \"{source}\" found! Try using `$tee` first.", exit_code=4)
 
     return TR(stdout=f"`{source}` succesfully renamed to `{destination}`.", exit_code=0)
 
@@ -147,6 +138,10 @@ def nl(guild_id, arguments, stdin=None):
                          "Use `$help nl` for more information.",
                   exit_code=5)
 
+    if isinstance(terminal_files(guild_id, FILE_ROOT_DIR), PlannedFiles):
+        if width > 128 or len(separator) > 128 or max(abs(start), abs(increment)) > 10 ** 9:
+            raise VirtualFileError("EXECUTION_LIMIT_EXCEEDED", "The line numbering options exceed terminal limits.")
+
     output_lines = number_lines(
                                 response.stdout,
                                 number_nonblank=number_nonblank,
@@ -183,7 +178,8 @@ def grep(guild_id, arguments, stdin=None):
 
     lines = response.stdout
 
-    if matches := [i for i in lines if search(pattern, i)]:
+    expression = terminal_files(guild_id, FILE_ROOT_DIR).pattern(pattern) if lines else None
+    if expression and (matches := [i for i in lines if expression.search(i)]):
         output = ''.join(matches)
 
         return TR(stdout=output, formatted_output=f"```text\n{output}\n```", exit_code=0)
@@ -211,8 +207,7 @@ def get_lines(guild_id, filename, reverse=False, stdin=None):
     if not stdin:
         for file in files:
             try:
-                with open(f"{FILE_ROOT_DIR}/{guild_id}/{file}.txt", 'r') as in_file:
-                    lines = in_file.readlines()
+                lines = terminal_files(guild_id, FILE_ROOT_DIR).read_lines(file)
             except FileNotFoundError:
                 response.append(f"Cannot open file `{file}`. Try using `$tee` first!\n")
 
@@ -227,7 +222,7 @@ def get_lines(guild_id, filename, reverse=False, stdin=None):
     return TR(stdout=output, formatted_output=f"```text\n{output}\n```", exit_code=0)
 
 def ls(guild_id, stdin=None):
-	file_names = sorted(listdir(f"{FILE_ROOT_DIR}/{guild_id}"))
+	file_names = sorted(terminal_files(guild_id, FILE_ROOT_DIR).names())
 	files = '\n'.join(i.replace(".txt", '') for i in file_names if i[0] != '.')
 																																	
 	if not files:
@@ -242,7 +237,7 @@ def rm(guild_id, filename):
     filename = filename.lower()
 
     try:
-        remove(Path(FILE_ROOT_DIR) / str(guild_id) / f"{filename}.txt")
+        terminal_files(guild_id, FILE_ROOT_DIR).remove(filename)
     except FileNotFoundError:
         return TR(stderr=f"No file named \"{filename}\" found! Try using `$tee` first.", exit_code=2)
 
@@ -316,8 +311,7 @@ def tee(guild_id, arguments, stdin=None):
     num_lines = len(data.split('\n'))
     filename = filename.lower()
 
-    with open(f"{FILE_ROOT_DIR}/{guild_id}/{filename}.txt", 'w' if 'o' in flags else 'a') as out_file:
-        out_file.write(f"{data}\n")
+    terminal_files(guild_id, FILE_ROOT_DIR).write(filename, f"{data}\n", append='o' not in flags)
 
     return TR(stdout=f"Successfully wrote {num_lines} line{'' if num_lines == 1 else 's'} into `{filename}`", exit_code=0) 
 
@@ -388,8 +382,7 @@ def wc(guild_id, args, stdin=None):
                 continue
 
             try:
-                with open(f"{FILE_ROOT_DIR}/{guild_id}/{file}.txt", mode) as in_file:
-                    lines = in_file.readlines()
+                lines = terminal_files(guild_id, FILE_ROOT_DIR).read_lines(file, binary=mode == "rb")
             except FileNotFoundError:
                 return TR(stdout=f"{file}: No such file", exit_code=1)
 

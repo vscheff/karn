@@ -1,4 +1,4 @@
-from asyncio import CancelledError, TimeoutError, create_task, wait_for
+from asyncio import CancelledError, TimeoutError, timeout, wait_for
 from logging import getLogger, INFO, WARNING
 from time import monotonic
 
@@ -26,13 +26,15 @@ class Agent:
             raise RuntimeError("An agent session can only be run once")
 
         session.status = "running"
-        task = create_task(self.run_loop(session, ctx, build_context))
+        timer = timeout(session.remaining_seconds)
         try:
-            await wait_for(task, timeout=session.remaining_seconds)
+            async with timer:
+                session.execution_timer = timer
+                await self.run_loop(session, ctx, build_context)
         except BudgetExceeded as error:
             session.status, session.detail = "budget_exhausted", str(error)
         except TimeoutError:
-            if task.cancelled():
+            if timer.expired():
                 session.status, session.detail = "budget_exhausted", "duration"
             else:
                 session.status, session.detail = "error", "TimeoutError"
@@ -46,6 +48,7 @@ class Agent:
         except Exception as error:
             session.status, session.detail = "error", type(error).__name__
         finally:
+            session.execution_timer = None
             try:
                 if session.native:
                     await session.native.cleanup(self.client.sdk, session)
@@ -89,7 +92,8 @@ class Agent:
                 session.request_count += 1
                 discord_tokens = discord.result_tokens if discord else 0
                 discovery_tokens = session.self_discovery.result_tokens if session.self_discovery else 0
-                max_output_tokens = get_output_token_limit(input_tokens + discord_tokens + discovery_tokens)
+                terminal_tokens = session.terminal.result_tokens if session.terminal else 0
+                max_output_tokens = get_output_token_limit(input_tokens + discord_tokens + discovery_tokens + terminal_tokens)
                 turn = await self.client.request(session, input_items, max_output_tokens, previous_response_id)
 
             if discord:
@@ -158,6 +162,8 @@ class Agent:
                        "replayed": tool.result.replayed}
             if tool.configuration is not None:
                 details["configuration"] = tool.configuration
+            if tool.terminal is not None:
+                details["terminal"] = tool.terminal
             if isinstance(tool.result.data, dict) and tool.result.data.get("truncated") is True:
                 details["truncated"] = True
             tools.append(details)
@@ -165,11 +171,13 @@ class Agent:
         level = INFO if session.status in ("completed", "context_missing", "cancelled") else WARNING
         logger.log(level, "Agent %s user=%s guild=%s channel=%s message=%s model=%s api=%s status=%s detail=%s "
                           "seconds=%.3f requests=%d tool_calls=%d tool_executions=%d input_tokens=%d output_tokens=%d "
-                          "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s native=%s discord=%s",
+                          "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s native=%s "
+                          "discord=%s terminal=%s active_seconds=%.3f confirmation_wait=%.3f",
                    session.invocation_id, session.user_id, session.guild_id, session.channel_id, session.message_id,
                    session.model, "chat_completions" if session.chat_completion else "responses", session.status,
                    session.detail, session.duration, session.request_count, len(tools),
                    sum(tool.executed for tool in session.tool_history), session.usage.input, session.usage.output,
                    session.usage.cached, session.usage.reasoning, session.config_changes, session.reasoning_effort,
                    session.verbosity, tools, session.native.summary() if session.native else None,
-                   session.discord.summary() if session.discord else None)
+                   session.discord.summary() if session.discord else None,
+                   session.terminal.summary() if session.terminal else None, session.active_seconds, session.confirmation_wait)

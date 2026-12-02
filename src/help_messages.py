@@ -351,7 +351,10 @@ This command has the following flags:
 * **-c**: Generate a response using Chat Completions instead of Responses.
 \tExample: `$prompt -c What is the answer to Life, the Universe, and Everything?`
 * **-f**: Generate a response in the style of an input file.
-\tExample: `$prompt -f dracula`'''
+\tExample: `$prompt -f dracula`
+* **-w**: Authorize non-destructive edits to virtual files in this server. Put this option first.
+\tExample: `$prompt -w Copy notes to a new file named notes_backup`
+\tOperations that overwrite or delete files still require approval using Discord buttons.'''
 
 PURGE_FULL = \
 '''Delete all messages in a channel older than a given number of days.

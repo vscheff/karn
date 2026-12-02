@@ -70,11 +70,15 @@ def command_page(state, rows, limit, offset):
             "truncated": len(selected) < min(limit, max(0, len(rows) - offset))}
 
 
+def has_terminal_tool(session):
+    return any(tool.name == "execute_command" and tool.definition(session) is not None for tool in session.tools)
+
+
 async def list_commands(session, query, category, command_type, limit, offset):
     query = query.casefold() if query else None
     category = category.casefold() if category else None
     rows = []
-    for entry in discover_commands(session.discord):
+    for entry in discover_commands(session.discord, terminal_execution=has_terminal_tool(session)):
         row = entry.summary
         if category and row["category"].casefold() != category:
             continue
@@ -88,7 +92,8 @@ async def list_commands(session, query, category, command_type, limit, offset):
 
 async def get_command_help(session, command):
     scope = session.discord
-    matches = list(matching_commands(scope, discover_commands(scope), command))
+    entries = discover_commands(scope, terminal_execution=has_terminal_tool(session))
+    matches = list(matching_commands(scope, entries, command))
     if not matches:
         raise DiscordReadError("COMMAND_NOT_FOUND", "No matching command help is available.")
     if len(matches) > 1:
@@ -151,7 +156,7 @@ async def get_capabilities(session, category):
                                                  for row in rows),
             "virtual_filesystem": scope.guild_id is not None and any(row["command_type"] == "terminal" for row in rows),
             "line_response_prefix": SEND_LINE_CHAR if scope.guild_id is not None else None,
-            "agent_command_execution": False,
+            "agent_command_execution": has_terminal_tool(session),
         }
     return data
 

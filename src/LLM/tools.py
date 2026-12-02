@@ -65,6 +65,7 @@ class ToolExecution:
     duration: float = 0
     error_type: Optional[str] = None
     configuration: Optional[dict] = None
+    terminal: Optional[dict] = None
     sdk: object = field(default=None, repr=False)
 
     async def send(self, *args, **kwargs):
@@ -86,6 +87,8 @@ class Tool:
     deduplicate: bool = True
     outbound: bool = False
     required_cog: Optional[str] = None
+    verbatim_properties: tuple = ()
+    resource_scoped_effects: bool = False
 
     def cog_loaded(self, session):
         if self.required_cog and session.discord:
@@ -133,9 +136,10 @@ class Tool:
 
             if value_type == "string":
                 max_length = schema.get("maxLength", MAX_TOOL_ARGUMENT_CHARS)
-                if not isinstance(value, str) or not value.strip() or len(value) > max_length:
+                verbatim = name in self.verbatim_properties
+                if not isinstance(value, str) or len(value) > max_length or (not verbatim and not value.strip()):
                     raise ValueError(f"{name} must be nonblank text of at most {max_length} characters.")
-                arguments[name] = value.strip()
+                arguments[name] = value if verbatim else value.strip()
             elif value_type == "integer":
                 if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
                     raise ValueError(f"{name} must be an integer from {schema['minimum']} to {schema['maximum']}.")
@@ -210,7 +214,7 @@ class ToolDispatcher:
             finally:
                 if tool.deduplicate and (result.delivered or result.delivery_uncertain or result.side_effect != "none"):
                     self.previous_effects[key] = result
-                if result.delivery_uncertain or result.side_effect == "uncertain":
+                if not tool.resource_scoped_effects and (result.delivery_uncertain or result.side_effect == "uncertain"):
                     self.uncertain_tools.add(tool.name)
 
             return result
