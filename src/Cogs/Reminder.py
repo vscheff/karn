@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from dateparser import parse
 from datetime import datetime, timezone
-from discord import TextChannel, Thread
+from discord import AllowedMentions, Object, TextChannel, Thread
 from discord.ext.commands import Cog, errors, hybrid_command
 from discord.ext.tasks import loop
 from re import match
@@ -121,7 +121,10 @@ class Reminders(Cog):
                     continue
 
                 author_mention = f"<@{reminder.author_id}>"
-                await channel.send(f"Reminder for {author_mention}:\n{reminder.message}")
+                await channel.send(f"Reminder for {author_mention}:\n{reminder.message}",
+                                   allowed_mentions=AllowedMentions(everyone=False, roles=False,
+                                                                    users=[Object(id=reminder.author_id)],
+                                                                    replied_user=False))
             except Exception:
                 pass
             finally:

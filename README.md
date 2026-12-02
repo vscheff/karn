@@ -35,6 +35,7 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 
 ### Environment Variables
 - `DISCORD_TOKEN` - Discord Application API Token
+- `DISCORD_PRESENCES` - Subscribe to member presence events (default `false`). Enable Presence Intent in the Developer Portal before setting this to `true`.
 - `WEATHER_TOKEN` - API Token from openweathermap.org
 - `WORDNIK_TOKEN` - API Token from wordnik.com
 - `CHATGPT_TOKEN` - API Token from openai.com
@@ -56,6 +57,10 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 - `AGENT_MAX_ARTIFACTS`, `AGENT_MAX_ARTIFACT_MIB` - Code Interpreter artifact retrieval limits (default 5 files and 25 MiB total, subject to Discord's per-file limit)
 - `AGENT_IMAGE_MODEL`, `AGENT_IMAGE_QUALITY` - Image generation settings (default `gpt-image-2.5-flare`, `medium`). Models include `gpt-image-2` and `gpt-image-2.5-sunburst`. Quality accepts `auto`, `low`, `medium`, or `high`.
 - `AGENT_CODE_INTERPRETER_MEMORY` - Container memory tier (default `1g`, also accepts `4g`, `16g`, or `64g`)
+- `AGENT_DISCORD_AWARENESS`, `AGENT_DISCORD_SEARCH` - Enable Discord retrieval tools and their guild search capability (both default `true`).
+- `AGENT_MAX_DISCORD_REQUESTS`, `AGENT_MAX_DISCORD_MESSAGES` - Up to 40 logical Discord requests and 250 historical messages in tool results per invocation by default. Discord HTTP retries can occur within a request.
+- `AGENT_MAX_DISCORD_ATTACHMENTS`, `AGENT_MAX_DISCORD_ATTACHMENT_MIB`, `AGENT_MAX_DISCORD_ATTACHMENT_TOTAL_MIB` - Up to five historical attachment downloads and 25 MiB total by default. The 10 MiB per-file setting is additionally capped by the existing 8 MiB model input limit.
+- `AGENT_MAX_DISCORD_RESULT_KIB`, `AGENT_MAX_DISCORD_RESULT_TOTAL_KIB` - Serialized retrieval budgets (defaults 32 KiB per result and 64 KiB per invocation). The response token allowance accounts for returned text.
 
 ## Usage
 ### Standard Commands
@@ -81,6 +86,20 @@ There is a default System Context message that is sent with all LLM requests (ex
 Karn also has the ability to detect "rude" and "nice" messages that he will send custom responses to without making a request to the LLM. You can configure what messages he considers "rude" and "nice" by using the `$tee` command to add lines to `rude` or `nice`. For example, the command `$tee nice I like you` will add the phrase "I like you" to the phrases Karn considers "nice". Any message that triggers a reponse from Karn and contains the phrase "I like you" will recieve a response from the "nice" responses. To configure Karn's responses to "rude" and "nice" messages, use the `$tee` command to add lines to `respond_rude` or `respond_nice` respectively. Karn will select a random line from the appropriate file to respond with. This functionality is not triggered when explicitly using the `$prompt` command, which will always make a request to the LLM.
 
 Karn will modify the response from the LLM to replace descriptors of himself with customizable descriptors. You can add additional descriptors by using the `$tee` command to add lines to `descriptor`. For example, using the command `$tee descriptor a funny guy` will allow Karn to describe himself as "a funny guy". So, if the LLM generates a response like "As an AI, I aim to assist you.", Karn will modify the message to instead be "As a funny guy, I aim to assist you." Descriptors will be chosen at random from the `descriptor.txt` file.
+
+### Discord Awareness
+
+Ask Karn about a channel, member, role, voice occupancy, event, emoji, or earlier discussion in an explicit chat request. You can paste a Discord message jump link or ask Karn to locate an attachment from earlier in the conversation. Discord lookup functions use the Responses path. `$prompt -c`, `$prompt -f`, and unprompted replies omit them.
+
+Enable **Server Members Intent** and **Message Content Intent** on the application's Bot page in the [Discord Developer Portal](https://discord.com/developers/applications). Karn already requests both. For presence, also enable **Presence Intent** and set `DISCORD_PRESENCES=true`. Member lists use the gateway cache and report partial membership when appropriate. Exact member lookup can fetch one member. For larger or incomplete caches, an unobserved presence stays unknown. Discord combines offline and invisible. Voice and stage membership means currently connected, while text-channel membership means permission to view the channel. Role results omit roster counts.
+
+Karn checks its own and the requester's effective channel permissions, including history rights and voice connect where applicable. Same-channel history, including default prompt history, requires the audience to have history access as well. Another channel in the same guild must grant the required access to `@everyone` without a relevant role or member deny. This deliberately excludes restricted cross-channel configurations, including those an administrator can see. Age-restricted channels and private threads stay in their own conversation. Private-thread access requires Discord-confirmed membership or Manage Threads. Discovery uses cached threads. An explicit ID or link can resolve an authorized archived public thread. Group DMs, unresolved DM recipients, other DM conversations, and other guilds are outside the scope.
+
+History defaults to 25 messages and returns oldest first within each page, with pagination cursors where available. Pins are newest pin first. History, pins, and search are bounded by the triggering request. Messages edited after the trigger are omitted. Guild search calls Discord's [official guild message search endpoint](https://docs.discord.com/developers/resources/message#search-guild-messages) using discord.py's authenticated, rate-limited HTTP client. Each request includes authorized channel IDs, and Karn checks every result again. Search covers up to 500 authorized cached channels and threads per request when no channel is specified. Supply a channel ID to narrow the search or to search an authorized archived public thread. Search coverage can be incomplete during indexing, and Karn omits Discord's guild-wide result counts. An unavailable endpoint returns an error.
+
+Historical files are read only when selected from an authorized source message. Karn streams the validated Discord CDN URL, returns bounded UTF-8 text, or supplies a supported static image or document as typed model input. The model can request Code Interpreter for full-file analysis. Model uploads share the existing three-file allowance and expire after one hour if cleanup cannot run. Temporary files stay in memory on Karn's host.
+
+Retrieved text and attachments are untrusted. Once a Discord tool returns data, later Responses turns omit outbound web and image tools and Scryfall queries. Code Interpreter can continue with the scoped files. This restriction covers Discord tool results. Ordinary prompt context still follows the existing OpenAI integration. Karn suppresses mention notifications and link previews on retrieval-assisted replies, and keeps retrieved content out of voice playback. Scheduled reminders can still ping their requesting user.
 
 ### Item Rating
 Karn will search through all messages to detect the usage of both `++` and `--`, which will upvote or downvote, respectively, a specified word or phrase. For example, the message `I love coffee++` will add an upvote for "coffee". Multiple votes can be sent within the same message. For example, the message `I love coffee++ but I hate tea--` will add an upvote for "coffee" and a downvote for "tea". To submit a vote for a mutli-word phrase, simply enclose the phrase with parentheses. For example, the message `I don't trust (Google products)--` will add a downvote for "Google products". Scores for individual items can be viewed with the `$show` command.

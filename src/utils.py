@@ -150,7 +150,7 @@ def make_guild_dir(guild_id):
     if not os.path.isdir(filepath):
         os.makedirs(filepath)
 
-async def package_message(obj, ctx, multi_send=False, *, suppress_embeds=False):
+async def package_message(obj, ctx, multi_send=False, *, suppress_embeds=False, allowed_mentions=None):
     if isinstance(obj, (int, float)):
         obj = str(obj)
     elif isinstance(obj, (list, set, tuple)):
@@ -159,6 +159,8 @@ async def package_message(obj, ctx, multi_send=False, *, suppress_embeds=False):
         obj = ', '.join([str(i) for i in obj.items()])
 
     send_options = {"suppress_embeds": True} if suppress_embeds else {}
+    if allowed_mentions is not None:
+        send_options["allowed_mentions"] = allowed_mentions
     if len(obj) <= MAX_MSG_LEN:
         await ctx.send(obj, **send_options)
 

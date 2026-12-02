@@ -1,5 +1,5 @@
 from asyncio import Lock, TimeoutError, sleep, wait_for
-from discord import ClientException, Embed, File, HTTPException, Interaction, Message
+from discord import AllowedMentions, ClientException, Embed, File, HTTPException, Interaction, Message
 from discord.app_commands import ContextMenu
 from discord.ext.tasks import loop
 from discord.ext.commands import Bot, Cog, Context, errors, hybrid_command
@@ -22,6 +22,8 @@ from src.LLM.agent import Agent
 from src.LLM.client import OpenAIClient
 from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOKENS, MODEL, \
                             build_context, build_context_from_file, get_token_len
+from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordReadSettings
+from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
 from src.LLM.tools import TOOLS
@@ -65,6 +67,7 @@ class AI(Cog):
         self.agent = Agent(OpenAIClient())
         self.agent_limits = AgentLimits.from_env()
         self.native_settings = NativeSettings.from_env()
+        self.discord_settings = DiscordReadSettings.from_env()
         self.reasoning_effort = getenv("AGENT_REASONING_EFFORT") or DEFAULT_REASONING
         self.verbosity = getenv("AGENT_VERBOSITY") or DEFAULT_VERBOSITY
         self.image_generation_lock = Lock()
@@ -330,18 +333,22 @@ class AI(Cog):
 
         file_context = 'f' in flags
         chat_completion = file_context or 'c' in flags
+        discord = None if file_context else DiscordInvocation.from_context(self.discord_settings, ctx, trigger, prompted)
+        if not file_context and discord is None:
+            return
         native = None
         if not chat_completion:
             attachments = tuple(trigger.attachments) if prompted and not trigger.author.bot and trigger.author.id == ctx.author.id else ()
             guild_limit = getattr(ctx.guild, "filesize_limit", DEFAULT_FILE_SIZE_LIMIT_BYTES)
-            native = NativeInvocation(self.native_settings, partial(send_native_result, ctx),
+            native = NativeInvocation(self.native_settings, partial(send_native_result, ctx, discord=discord),
                                       attachment_limit=getattr(ctx, "filesize_limit", guild_limit), inputs=attachments)
+        tools = () if chat_completion else TOOLS + (DISCORD_TOOLS if discord.enabled else ())
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
                                channel_id=ctx.channel.id, message_id=trigger.id, model=MODEL,
-                               chat_completion=chat_completion, tools=() if chat_completion else TOOLS,
+                               chat_completion=chat_completion, tools=tools,
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
-                               limits=self.agent_limits, native=native)
+                               limits=self.agent_limits, native=native, discord=discord)
 
         async def initial_context():
             if file_context:
@@ -362,7 +369,6 @@ class AI(Cog):
         await self.agent.run(session, ctx, initial_context)
         if session.status == "context_missing":
             return await ctx.send("Input file not found. Use `$ls` to view available input files.")
-
         reply = session.reply
         delivery_notice = get_native_delivery_notice(session.native)
         if session.status != "completed":
@@ -404,9 +410,13 @@ class AI(Cog):
         if not reply.strip():
             return await ctx.send(ERROR_MESSAGE)
 
-        await package_message(reply, ctx, multi_send=True, suppress_embeds=bool(session.native and session.native.has_citations))
+        if discord and discord.used:
+            await package_message(reply, ctx, multi_send=True, suppress_embeds=True, allowed_mentions=AllowedMentions.none())
+        else:
+            await package_message(reply, ctx, multi_send=True, suppress_embeds=bool(session.native and session.native.has_citations))
 
-        await send_tts_if_in_vc(self.bot, ctx.message.author, reply)
+        if not discord or not (discord.retrieved_data or discord.restricted_history):
+            await send_tts_if_in_vc(self.bot, ctx.message.author, reply)
 
     # $set_context command used to set the genesis message of a channel
     @hybrid_command(help=hlp.SET_CONTEXT_FULL,
@@ -617,7 +627,13 @@ class AI(Cog):
         if not randint(0, self.reply_chance):
             self.reply_chance += 1
 
-async def send_native_result(ctx, result):
+async def send_native_result(ctx, result, *, discord=None):
+    if discord:
+        try:
+            await discord.verify_sources()
+        except DiscordReadError:
+            discord.outcomes["delivery_unverified"] += 1
+            return "authorization_failed"
     if isinstance(result, SearchImage):
         embed = Embed(title=result.caption or "Image source", url=result.source)
         embed.set_image(url=result.url)
@@ -664,7 +680,9 @@ def get_agent_notice(session):
     if session.status == "blank_response" and delivery_notice:
         return delivery_notice
 
-    if session.status == "budget_exhausted":
+    if session.status == "discord_access_unverified":
+        notice = "I couldn't verify that the referenced Discord information can still be shared here."
+    elif session.status == "budget_exhausted":
         limit = {"llm_requests": "model request", "tool_calls": "tool call", "duration": "time"}[session.detail]
         notice = f"I reached the {limit} limit for this request."
     elif session.status == "output_limit":

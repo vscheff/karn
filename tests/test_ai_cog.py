@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, mock_open, patch
 
+from discord import ChannelType, Intents, Permissions
 from mysql.connector.errors import DataError
 from httpx2 import Request, Response
 from openai import BadRequestError
@@ -29,14 +30,27 @@ class PromptTestCase(unittest.IsolatedAsyncioTestCase):
         self.sdk = sdk_mock()
         self.author = SimpleNamespace(id=11, bot=False, display_name="Sam")
         self.bot_user = SimpleNamespace(id=12, bot=True, display_name="Karn")
-        self.bot = SimpleNamespace(user=self.bot_user, tree=Mock(), get_cog=Mock(), voice_clients=[])
+        self.guild = SimpleNamespace(id=21, unavailable=False, threads=[])
+        self.members = {self.bot_user.id: SimpleNamespace(id=self.bot_user.id, bot=True, guild=self.guild)}
+        self.guild.get_member = self.members.get
+        allowed = Permissions(view_channel=True, read_message_history=True, connect=True)
+        self.guild.default_role = SimpleNamespace(id=self.guild.id, permissions=allowed)
+        self.channel = SimpleNamespace(id=31, type=ChannelType.text, guild=self.guild, name="general",
+                                       history=Mock(side_effect=self.history), overwrites={},
+                                       permissions_for=Mock(return_value=allowed), is_nsfw=Mock(return_value=False))
+        self.guild.channels = [self.channel]
+        self.channels = {self.channel.id: self.channel}
+        self.guild.get_channel_or_thread = self.channels.get
+        self.bot = SimpleNamespace(user=self.bot_user, tree=Mock(), get_cog=Mock(), voice_clients=[],
+                                   get_guild={self.guild.id: self.guild}.get, get_channel=self.channels.get,
+                                   is_ready=lambda: True, intents=Intents.default())
+        self.bot.intents.members = True
+        self.bot.intents.message_content = True
         self.conn = Mock()
         self.conn.cursor.return_value.fetchall.return_value = [("Channel-specific instructions",)]
         with patch("src.Cogs.AI.OpenAIClient", return_value=OpenAIClient(self.sdk)):
             self.cog = AI(self.bot, self.conn)
 
-        self.guild = SimpleNamespace(id=21)
-        self.channel = SimpleNamespace(id=31, history=Mock(side_effect=self.history))
         self.ctx = self.context_for(self.message(self.author, "$prompt Hello"))
         self.history_messages = [self.ctx.message]
 
@@ -44,11 +58,13 @@ class PromptTestCase(unittest.IsolatedAsyncioTestCase):
         attachments = [SimpleNamespace(content_type="image/png", url=image_url)] if image_url else []
         reference = SimpleNamespace(message_id=reply_to) if reply_to is not None else None
         return SimpleNamespace(id=message_id, author=author, clean_content=content, content=content,
-                               channel=self.channel, guild=self.guild, reference=reference,
+                               channel=self.channel, guild=self.guild, reference=reference, edited_at=None,
                                created_at=datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(milliseconds=message_id),
                                attachments=attachments)
 
     def context_for(self, message):
+        if message.guild is self.guild:
+            self.members[message.author.id] = SimpleNamespace(id=message.author.id, bot=message.author.bot, guild=self.guild)
         return SimpleNamespace(bot=self.bot, author=message.author, guild=message.guild, channel=message.channel,
                                typing=typing, send=AsyncMock(), interaction=None, message=message)
 

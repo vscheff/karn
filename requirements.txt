@@ -1,6 +1,6 @@
 comics >= 0.7.0
 dateparser
-discord
+discord.py >= 2.7.1
 ddgs
 dnspython
 lxml

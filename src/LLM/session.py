@@ -5,6 +5,7 @@ from time import monotonic
 from typing import Optional
 from uuid import uuid4
 
+from src.LLM.discord_access import DiscordInvocation
 from src.LLM.native_tools import NativeInvocation
 
 
@@ -66,6 +67,7 @@ class AgentSession:
     tools: tuple = ()
     limits: AgentLimits = field(default_factory=AgentLimits)
     native: Optional[NativeInvocation] = None
+    discord: Optional[DiscordInvocation] = None
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)

@@ -34,13 +34,14 @@ class OpenAIClient:
         kwargs = {"model": session.model, "input": input_items, "instructions": instructions,
                   "max_output_tokens": max_output_tokens, "timeout": session.remaining_seconds}
         native = session.native
-        hosted, include = native.request_tools() if native else ([], [])
+        allow_outbound = not session.discord or not session.discord.retrieved_data
+        hosted, include = native.request_tools(allow_outbound=allow_outbound) if native else ([], [])
         if hosted:
             tools.extend(hosted)
             kwargs["max_tool_calls"] = native.remaining_calls
             if include:
                 kwargs["include"] = include
-        if native and native.settings.image_generation and native.settings.max_calls:
+        if any(tool["type"] == "image_generation" for tool in hosted):
             kwargs["safety_identifier"] = native.safety_identifier(session.user_id)
         if session.supports_model_settings:
             kwargs["reasoning"] = {"effort": session.reasoning_effort}
@@ -122,7 +123,7 @@ class OpenAIClient:
             return [*input_items, turn.assistant_message, *messages], None
 
         # The parent response carries the original messages and reasoning items.
-        return [{"type": "function_call_output", "call_id": call_id, "output": result.to_json()}
+        return [{"type": "function_call_output", "call_id": call_id, "output": result.to_response_output()}
                 for call_id, result in results], turn.response_id
 
     @staticmethod

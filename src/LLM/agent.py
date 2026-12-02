@@ -5,6 +5,7 @@ from time import monotonic
 from openai import APIError
 
 from src.LLM.context import get_output_token_limit
+from src.LLM.discord_access import DiscordReadError
 from src.LLM.tools import ToolDispatcher
 
 
@@ -40,12 +41,20 @@ class Agent:
             raise
         except APIError as error:
             session.status, session.detail = "api_error", type(error).__name__
+        except DiscordReadError as error:
+            session.status, session.detail, session.reply = "discord_access_unverified", error.code, ""
         except Exception as error:
             session.status, session.detail = "error", type(error).__name__
         finally:
             try:
                 if session.native:
                     await session.native.cleanup(self.client.sdk, session)
+                if (session.reply and session.discord and (session.discord.sources or session.discord.retrieved_data)
+                        and session.status not in ("cancelled", "discord_access_unverified")):
+                    try:
+                        await wait_for(session.discord.verify_sources(), timeout=session.remaining_seconds)
+                    except (DiscordReadError, TimeoutError):
+                        session.status, session.detail, session.reply = "discord_access_unverified", "delivery_check", ""
             finally:
                 session.duration = monotonic() - session.started_at
                 self.log_session(session)
@@ -59,8 +68,8 @@ class Agent:
             session.status = "context_missing"
             return
 
-        max_output_tokens = get_output_token_limit(input_tokens)
-        dispatcher = ToolDispatcher(session)
+        discord = session.discord
+        dispatcher = ToolDispatcher(session, self.client.sdk)
         seen_call_ids = set()
         previous_response_id = None
 
@@ -69,10 +78,20 @@ class Agent:
                 raise BudgetExceeded("llm_requests")
 
             async with ctx.typing():
+                if discord:
+                    await discord.verify_sources()
+                    if discord.pending_interpreter_files:
+                        for file_id in discord.pending_interpreter_files:
+                            await session.native.add_interpreter_file(self.client.sdk, session, file_id)
+                        discord.pending_interpreter_files.clear()
+                        await discord.verify_sources()
                 self.check_duration(session)
                 session.request_count += 1
+                max_output_tokens = get_output_token_limit(input_tokens + (discord.result_tokens if discord else 0))
                 turn = await self.client.request(session, input_items, max_output_tokens, previous_response_id)
 
+            if discord:
+                await discord.verify_sources()
             if session.native:
                 text, substantive = await session.native.process_output(self.client.sdk, session, turn)
                 if turn.status == "output_limit" or (turn.status == "completed" and (not turn.calls or substantive)):
@@ -142,10 +161,11 @@ class Agent:
         level = INFO if session.status in ("completed", "context_missing", "cancelled") else WARNING
         logger.log(level, "Agent %s user=%s guild=%s channel=%s message=%s model=%s api=%s status=%s detail=%s "
                           "seconds=%.3f requests=%d tool_calls=%d tool_executions=%d input_tokens=%d output_tokens=%d "
-                          "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s native=%s",
+                          "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s native=%s discord=%s",
                    session.invocation_id, session.user_id, session.guild_id, session.channel_id, session.message_id,
                    session.model, "chat_completions" if session.chat_completion else "responses", session.status,
                    session.detail, session.duration, session.request_count, len(tools),
                    sum(tool.executed for tool in session.tool_history), session.usage.input, session.usage.output,
                    session.usage.cached, session.usage.reasoning, session.config_changes, session.reasoning_effort,
-                   session.verbosity, tools, session.native.summary() if session.native else None)
+                   session.verbosity, tools, session.native.summary() if session.native else None,
+                   session.discord.summary() if session.discord else None)

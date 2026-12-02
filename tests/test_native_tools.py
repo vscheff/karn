@@ -113,8 +113,9 @@ class NativePromptTests(PromptTestCase):
 
         request, = self.requests()
         hosted = {tool["type"]: tool for tool in request["tools"] if tool["type"] != "function"}
-        self.assertEqual({tool["name"] for tool in request["tools"] if tool["type"] == "function"},
-                         {"card", "readme", "remind", "configure_response", "show_search_images"})
+        functions = {tool["name"] for tool in request["tools"] if tool["type"] == "function"}
+        self.assertTrue({"card", "readme", "remind", "configure_response", "show_search_images"} <= functions)
+        self.assertTrue({"image", "generate", "weather"}.isdisjoint(functions))
         self.assertEqual(request["model"], "gpt-6-luna")
         self.assertEqual(request["max_tool_calls"], 16)
         self.assertEqual(len(request["safety_identifier"]), 64)

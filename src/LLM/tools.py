@@ -1,6 +1,8 @@
 from asyncio import CancelledError
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from discord import AllowedMentions
+from functools import partial
 from json import dumps, loads
 from time import monotonic
 from typing import Callable, Optional
@@ -31,12 +33,14 @@ class ToolResult:
     delivery_uncertain: bool = False
     error: Optional[dict] = None
     replayed: bool = False
+    content: tuple = field(default=(), repr=False)
 
     def fail(self, code, message):
         self.error = {"code": code, "message": message}
 
     def to_json(self):
         payload = vars(self).copy()
+        del payload["content"]
         output = dumps(payload)
         if len(output) > MAX_TOOL_RESULT_CHARS:
             data = self.data if isinstance(self.data, str) else dumps(self.data)
@@ -45,6 +49,10 @@ class ToolResult:
             output = dumps(payload)
 
         return output
+
+    def to_response_output(self):
+        text = self.to_json()
+        return [{"type": "input_text", "text": text}, *self.content] if self.content else text
 
 
 @dataclass
@@ -56,6 +64,7 @@ class ToolExecution:
     duration: float = 0
     error_type: Optional[str] = None
     configuration: Optional[dict] = None
+    sdk: object = field(default=None, repr=False)
 
     async def send(self, *args, **kwargs):
         self.result.delivery_uncertain = True
@@ -74,8 +83,11 @@ class Tool:
     uses_session: bool = False
     available_properties: Optional[Callable] = None
     deduplicate: bool = True
+    outbound: bool = False
 
     def definition(self, session):
+        if self.outbound and session.discord and session.discord.retrieved_data:
+            return None
         properties = self.available_properties(session, self.properties) if self.available_properties else self.properties
         if properties is None:
             return None
@@ -105,10 +117,10 @@ class Tool:
         for name, schema in self.properties.items():
             value = arguments[name]
             value_type = schema["type"]
-            if value_type == ["string", "null"]:
-                if value is None:
+            if isinstance(value_type, list):
+                if value is None and "null" in value_type:
                     continue
-                value_type = "string"
+                value_type = next(item for item in value_type if item != "null")
 
             if value_type == "string":
                 max_length = schema.get("maxLength", MAX_TOOL_ARGUMENT_CHARS)
@@ -118,6 +130,9 @@ class Tool:
             elif value_type == "integer":
                 if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
                     raise ValueError(f"{name} must be an integer from {schema['minimum']} to {schema['maximum']}.")
+            elif value_type == "boolean":
+                if type(value) is not bool:
+                    raise ValueError(f"{name} must be true or false.")
             else:
                 raise ValueError("This tool has an unsupported parameter type.")
 
@@ -128,15 +143,18 @@ class Tool:
 
 
 class ToolDispatcher:
-    def __init__(self, session):
+    def __init__(self, session, sdk=None):
         self.session = session
+        self.sdk = sdk
         self.tools = {tool.name: tool for tool in session.tools}
         self.previous_effects = {}
         self.uncertain_tools = set()
 
     async def execute(self, ctx, call, *, can_continue):
         tool = self.tools.get(call.name)
-        execution = ToolExecution(tool.name if tool else "unknown", ctx.send)
+        scope = self.session.discord
+        send = partial(ctx.send, allowed_mentions=AllowedMentions.none()) if scope and scope.used else ctx.send
+        execution = ToolExecution(tool.name if tool else "unknown", send, sdk=self.sdk)
         self.session.tool_history.append(execution)
         result = execution.result
         started = monotonic()
@@ -144,6 +162,9 @@ class ToolDispatcher:
         try:
             if tool is None:
                 result.fail("UNKNOWN_TOOL", "This tool is unavailable in this invocation.")
+                return result
+            if tool.outbound and scope and scope.retrieved_data:
+                result.fail("TOOL_UNAVAILABLE", "External lookups are unavailable after retrieving Discord data.")
                 return result
 
             try:
@@ -299,7 +320,7 @@ async def configure_response(session, execution, reasoning_effort, verbosity, re
 
 TOOLS = (
     Tool("card", "Sends the image of a Magic: the Gathering card and its price to the channel",
-         {"query": {"type": "string", "description": "Name of the MtG card", "maxLength": 500}}, card),
+         {"query": {"type": "string", "description": "Name of the MtG card", "maxLength": 500}}, card, outbound=True),
     Tool("show_search_images", "Posts selected images from the latest relevant native image search, with links to their sources.",
          {"count": {"type": "integer", "description": "Number of search results requested for Discord delivery", "minimum": 1,
                     "maximum": MAX_SEARCH_IMAGES_PER_CALL}},
