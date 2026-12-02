@@ -1,4 +1,9 @@
+from dataclasses import dataclass
+from functools import partial
 import shlex
+from typing import Callable
+
+from discord.utils import maybe_coroutine
 
 from src.functions.diff import diff
 from src.functions.dig import dig
@@ -97,96 +102,63 @@ def split_first_argument(raw_arguments):
 def parse_arguments(raw_arguments):
     return shlex.split(raw_arguments)
 
+@dataclass(frozen=True)
+class PipelineCommand:
+    handler: Callable
+    dm_support: str
+    accepts_stdin: bool = True
+
+
+async def pipe_dig(_guild_id, raw_arguments, *, stdin):
+    try:
+        arguments = shlex.split(raw_arguments)
+    except ValueError as error:
+        return TR(stderr=f"shell: {error}", exit_code=1)
+    if not arguments:
+        return TR(stderr="usage: `dig [@DNS] [flags] [options] <domain> [record_type]`", exit_code=1)
+    return await dig(' '.join(arguments))
+
+
+def pipe_echo(_guild_id, raw_arguments, *, stdin):
+    return TR(stdout=raw_arguments, exit_code=0)
+
+
+def pipe_find(guild_id, raw_arguments, *, stdin):
+    return find(guild_id, raw_arguments)
+
+
+def pipe_grep(guild_id, raw_arguments, *, stdin):
+    if not raw_arguments:
+        return TR(stderr="usage: `grep [filename] <pattern>`", exit_code=1)
+    return grep(guild_id, raw_arguments, stdin=stdin)
+
+
+def pipe_ls(guild_id, _raw_arguments, *, stdin):
+    return ls(guild_id, stdin=stdin)
+
+
+PIPELINE_COMMANDS = {
+    "cat": PipelineCommand(cat, "stdin_only"),
+    "diff": PipelineCommand(diff, "stdin_only"),
+    "dig": PipelineCommand(pipe_dig, "allowed", accepts_stdin=False),
+    "echo": PipelineCommand(pipe_echo, "allowed", accepts_stdin=False),
+    "find": PipelineCommand(pipe_find, "guild_only", accepts_stdin=False),
+    "grep": PipelineCommand(pipe_grep, "stdin_only"),
+    "head": PipelineCommand(partial(get_lines, reverse=False), "stdin_only"),
+    "ls": PipelineCommand(pipe_ls, "guild_only", accepts_stdin=False),
+    "nl": PipelineCommand(nl, "stdin_only"),
+    "sort": PipelineCommand(sort, "stdin_only"),
+    "tail": PipelineCommand(partial(get_lines, reverse=True), "stdin_only"),
+    "uniq": PipelineCommand(uniq, "stdin_only"),
+    "tee": PipelineCommand(tee, "guild_only"),
+    "wc": PipelineCommand(wc, "guild_only"),
+}
+
+
 async def process_command(guild_id, command_name, raw_arguments, stdin):
-    match command_name:
-        case "cat":
-            if guild_id is None and not stdin:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return cat(guild_id, raw_arguments, stdin=stdin)
-
-        case "diff":
-            if guild_id is None and not stdin:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return diff(guild_id, raw_arguments, stdin=stdin)
-
-        case "dig":
-            try:
-                arguments = shlex.split(raw_arguments)
-            except ValueError as e:
-                return TR(stderr=f"shell: {e}", exit_code=1)
-            
-            if not arguments:
-                return TR(stderr="usage: `dig [@DNS] [flags] [options] <domain> [record_type]`", exit_code=1)
-
-            return await dig(' '.join(arguments))
-
-        case "echo":
-            return TR(stdout=raw_arguments, exit_code=0)
-
-        case "find":
-            if guild_id is None:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return find(guild_id, raw_arguments)
-
-        case "grep":
-            if guild_id is None and not stdin:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            if not raw_arguments:
-                return TR(stderr="usage: `grep [filename] <pattern>`", exit_code=1)
-
-            return grep(guild_id, raw_arguments, stdin=stdin)
-
-        case "ls":
-            if guild_id is None:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return ls(guild_id, stdin=stdin)
-
-        case "head":
-            if guild_id is None and not stdin:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return get_lines(guild_id, raw_arguments, reverse=False, stdin=stdin)
-
-        case "nl":
-            if guild_id is None and not stdin:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return nl(guild_id, raw_arguments, stdin=stdin)
-
-        case "sort":
-            if guild_id is None and not stdin:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return sort(guild_id, raw_arguments, stdin=stdin)
-
-        case "tail":
-            if guild_id is None and not stdin:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return get_lines(guild_id, raw_arguments, reverse=True, stdin=stdin)
-      
-        case "uniq":
-            if guild_id is None and not stdin:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return uniq(guild_id, raw_arguments, stdin=stdin)
-
-        case "tee":
-            if guild_id is None:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return tee(guild_id, raw_arguments, stdin=stdin) 
-
-        case "wc":
-            if guild_id is None and not stdin:
-                return TR(stderr=NO_DM_SUPPORT, exit_code=1)
-
-            return wc(guild_id, raw_arguments, stdin=stdin)
-
-        case _:
-            return TR(stderr=f"`{command_name}` does not have pipeline support.", exit_code=2)
+    command = PIPELINE_COMMANDS.get(command_name)
+    if command is None:
+        return TR(stderr=f"`{command_name}` does not have pipeline support.", exit_code=2)
+    if guild_id is None and (command.dm_support == "guild_only" or (command.dm_support == "stdin_only" and not stdin)):
+        return TR(stderr=NO_DM_SUPPORT, exit_code=1)
+    return await maybe_coroutine(command.handler, guild_id, raw_arguments, stdin=stdin)

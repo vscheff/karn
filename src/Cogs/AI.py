@@ -25,6 +25,7 @@ from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOK
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordReadSettings
 from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage
+from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
 from src.LLM.tools import TOOLS
 from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SOCKET_PORT, SOCKET_TIMEOUT, SUPPORTED_SPEEDS, \
@@ -68,6 +69,7 @@ class AI(Cog):
         self.agent_limits = AgentLimits.from_env()
         self.native_settings = NativeSettings.from_env()
         self.discord_settings = DiscordReadSettings.from_env()
+        self.build_metadata = build_metadata()
         self.reasoning_effort = getenv("AGENT_REASONING_EFFORT") or DEFAULT_REASONING
         self.verbosity = getenv("AGENT_VERBOSITY") or DEFAULT_VERBOSITY
         self.image_generation_lock = Lock()
@@ -342,13 +344,14 @@ class AI(Cog):
             guild_limit = getattr(ctx.guild, "filesize_limit", DEFAULT_FILE_SIZE_LIMIT_BYTES)
             native = NativeInvocation(self.native_settings, partial(send_native_result, ctx, discord=discord),
                                       attachment_limit=getattr(ctx, "filesize_limit", guild_limit), inputs=attachments)
-        tools = () if chat_completion else TOOLS + (DISCORD_TOOLS if discord.enabled else ())
+        discovery = None if chat_completion or not prompted else SelfDiscovery(self.build_metadata, self.read_channel_settings)
+        tools = () if chat_completion else TOOLS + (DISCORD_TOOLS if discord.enabled else ()) + (SELF_TOOLS if discovery else ())
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
                                channel_id=ctx.channel.id, message_id=trigger.id, model=MODEL,
                                chat_completion=chat_completion, tools=tools,
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
-                               limits=self.agent_limits, native=native, discord=discord)
+                               limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery)
 
         async def initial_context():
             if file_context:
@@ -552,6 +555,21 @@ class AI(Cog):
         else:
             await ctx.send(f"I will no longer respond to messages in <#{channel}> without being prompted.")
 
+    @staticmethod
+    def channel_unprompted_replies_enabled(cursor, channel_id):
+        cursor.execute("SELECT respond FROM Channels WHERE channel_id = %s", [channel_id])
+        rows = cursor.fetchall()
+        return bool(not rows or rows[0][0])
+
+    def read_channel_settings(self, channel_id):
+        cursor = get_cursor(self.conn)
+        try:
+            unprompted = self.channel_unprompted_replies_enabled(cursor, channel_id)
+            cursor.execute("SELECT EXISTS(SELECT 1 FROM Genesis WHERE channel_id = %s)", [channel_id])
+            return {"unprompted_replies_enabled": unprompted, "custom_context_configured": bool(cursor.fetchone()[0])}
+        finally:
+            cursor.close()
+
     # Called to read through server messages and feed them into the $prompt command if necessary
     async def send_reply(self, msg):
         # Check if the message contains the bot's name (Karn) but not as a voted item (Karn++ or Karn--)
@@ -612,8 +630,7 @@ class AI(Cog):
             return
 
         # Ignore channels that don't want unprompted responses
-        cursor.execute("SELECT respond FROM Channels WHERE channel_id = %s", [msg.channel.id])
-        if (result := cursor.fetchall()) and not result[0][0]:
+        if not self.channel_unprompted_replies_enabled(cursor, msg.channel.id):
             cursor.close()
             return
 

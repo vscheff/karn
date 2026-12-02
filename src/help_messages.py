@@ -185,16 +185,17 @@ This command has the following flags:
 \tExample: `$fact -n`'''
 
 FIND_FULL = \
-'''Search for files your server's directory.
+'''Search the current server's virtual text files. With no expression, list the virtual text files.
+Usage: `$find [expression]`
 Example: `$find -name dracula`
 
 The following tests are supported:
-* **-empty**: File is empty
+* **-empty**: File contains at most one byte.
 \tExample: `$find -empty`
 * **-iname __pattern__**: Like `-name`, but the match is case insensitive.
 \tExample: `$find -iname FiLe_WiTh_DiFfErEnT_CaSeS`
 * **-iregex __pattern__**: Like `-regex`, but the match is case insensitive.
-\tExample: `$find -iregex CAP*_files`
+\tExample: `$find -iregex 'cap.*_files'`
 * **-mmin __n__**: File's data was last modified less than, more than or exactly __n__ minutes ago.
 \tExample: `$find -mmin 67`
 * **-mtime __n__**: Files data was last modified less than, more than or exactly __n__*24 hours ago.
@@ -202,14 +203,17 @@ The following tests are supported:
 * **-name __pattern__**: File name matches shell pattern __pattern__.
 \tExample: `$find -name my_file`
 * **-newer __reference__**: Time of the last data modification of the current file is more recent than that of the last data modification of the __reference__ file.
-* **-regex __pattern__*: File name matches regular expression __pattern__. This is a match on the whole file name, not a search. The regular expressions understood by `$find` are Python regular expressions.
-\tExample: `$find *bar`
-* **-size __n__[ckMG]: File uses less than, more than or exactly __n__ units of space, rounding up. The following suffixes can be used:
+* **-regex __pattern__**: Match the entire filename stem against a Python regular expression.
+\tExample: `$find -regex '.*bar'`
+* **-size __n__[ckMG]**: Compare the file's byte size against a threshold. The following suffixes can be used:
   - *c*: for bytes (this is the default if no suffix is used)
   - *k*: for kibibytes (KiB, units of 1024 bytes)
-  - *M*: for mebibytes (MiB, units of 1204 * 1024 = 1048576 bytes)
+  - *M*: for mebibytes (MiB, units of 1024 * 1024 = 1048576 bytes)
   - *G*: for gibibytes (GiB, units of 1024 * 1024 * 1024 = 1073741824 bytes)
-  '''
+
+Use `+` or `-` before a time or size to test for greater or less than the value. Adjacent tests must all match.
+Use `-o` for alternatives, `-not` to negate a test, and separated parentheses to group tests.
+Results contain virtual filenames, one per line, and can feed the next pipeline stage.'''
 
 FLIP_FULL = \
 '''Returns either "heads" or "tails" via random selection.

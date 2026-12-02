@@ -87,7 +87,9 @@ class Agent:
                         await discord.verify_sources()
                 self.check_duration(session)
                 session.request_count += 1
-                max_output_tokens = get_output_token_limit(input_tokens + (discord.result_tokens if discord else 0))
+                discord_tokens = discord.result_tokens if discord else 0
+                discovery_tokens = session.self_discovery.result_tokens if session.self_discovery else 0
+                max_output_tokens = get_output_token_limit(input_tokens + discord_tokens + discovery_tokens)
                 turn = await self.client.request(session, input_items, max_output_tokens, previous_response_id)
 
             if discord:
@@ -156,6 +158,8 @@ class Agent:
                        "replayed": tool.result.replayed}
             if tool.configuration is not None:
                 details["configuration"] = tool.configuration
+            if isinstance(tool.result.data, dict) and tool.result.data.get("truncated") is True:
+                details["truncated"] = True
             tools.append(details)
 
         level = INFO if session.status in ("completed", "context_missing", "cancelled") else WARNING

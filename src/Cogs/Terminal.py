@@ -102,7 +102,7 @@ class Terminal(Cog):
             error.handled = True
 
     @guild_only()
-    @hybrid_command(help='',
+    @hybrid_command(help=hlp.FIND_FULL,
                     brief="Search for files")
     async def find(self, ctx, *, arguments:str=''):
         result = find(ctx.guild.id, arguments)

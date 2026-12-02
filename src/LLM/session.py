@@ -2,11 +2,14 @@ from dataclasses import dataclass, field
 from math import isfinite
 from os import getenv
 from time import monotonic
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 from uuid import uuid4
 
 from src.LLM.discord_access import DiscordInvocation
 from src.LLM.native_tools import NativeInvocation
+
+if TYPE_CHECKING:
+    from src.LLM.self_tools import SelfDiscovery
 
 
 LUNA_MODEL = "gpt-6-luna"
@@ -68,6 +71,7 @@ class AgentSession:
     limits: AgentLimits = field(default_factory=AgentLimits)
     native: Optional[NativeInvocation] = None
     discord: Optional[DiscordInvocation] = None
+    self_discovery: Optional["SelfDiscovery"] = None
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)
@@ -81,6 +85,8 @@ class AgentSession:
     detail: Optional[str] = field(init=False, default=None)
 
     def __post_init__(self):
+        if self.chat_completion:
+            self.self_discovery = None
         if self.chat_completion or not self.supports_model_settings:
             self.native = None
         if self.supports_model_settings:

@@ -5,6 +5,16 @@ from discord.ext.commands import Cog, Command, HelpCommand
 from src.utils import package_message
 
 
+def command_documentation(cmd):
+    if isinstance(cmd, Command):
+        return cmd.help or None
+    return cmd.extras.get("help") or getattr(cmd, "description", None)
+
+
+def format_command_help(cmd):
+    return f"# {cmd.name}\n{command_documentation(cmd) or 'No detailed help is available.'}"
+
+
 class CustomHelpCommand(HelpCommand):
     def __init__(self):
         super().__init__()
@@ -60,17 +70,17 @@ class CustomHelpCommand(HelpCommand):
     async def send_command_help(self, cmd):
         if cmd.hidden:
             return
-        await package_message(f"# {cmd.name}\n{cmd.help}", self.get_destination(), multi_send=True)
+        await package_message(format_command_help(cmd), self.get_destination(), multi_send=True)
 
     async def command_not_found(self, name):
         for cmd in self.context.bot.tree.get_commands():
-            if cmd.name != name:
+            if cmd.name.casefold() != name.casefold() or cmd.extras.get("hidden"):
                 continue
 
-            return f"# {name}\n{cmd.extras['help']}"
+            return format_command_help(cmd)
 
         for cog in self.context.bot.cogs.values():
-            if cog.qualified_name.lower() == name:
+            if cog.qualified_name.casefold() == name.casefold():
                 return await self.send_cog_help(cog, return_text=True)
 
         return f"No command called \"{name}\" found."
@@ -97,7 +107,7 @@ class SlashHelp(Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @command(name="help", description="Gives a brief explanation of my commands")
+    @command(name="help", description="Gives a brief explanation of my commands", extras={"prefix_equivalent": "help"})
     @describe(target="Optional command or category name")
     async def help_slash(self, interaction: Interaction, target: str=None):
         class FakeCtx:
@@ -118,32 +128,19 @@ class SlashHelp(Cog):
                 
             return SlashDest()
 
-        help_cmd = self.bot.help_command
-        original_ctx = help_cmd.context
-        original_dest = help_cmd.get_destination
+        help_cmd = self.bot.help_command.copy()
         help_cmd.context = FakeCtx(interaction, self.bot)
         help_cmd.get_destination = slash_destination
 
-        try:
-            if not target:
-                mapping = {i: [] for i in self.bot.cogs.values()}
+        if not target:
+            mapping = {i: [] for i in self.bot.cogs.values()}
 
-                for cmd in self.bot.commands:
-                    if cmd.cog:
-                        mapping[cmd.cog].append(cmd)
-                    else:
-                        mapping.setdefault(None, []).append(cmd)
+            for cmd in self.bot.commands:
+                mapping.setdefault(cmd.cog, []).append(cmd)
 
-                return await help_cmd.send_bot_help(mapping)
+            return await help_cmd.send_bot_help(mapping)
 
-            if (cmd := self.bot.get_command(target)):
-                return await help_cmd.send_command_help(cmd)
+        if (cmd := self.bot.get_command(target)):
+            return await help_cmd.send_command_help(cmd)
 
-            if (cog := self.bot.cogs.get(target.capitalize()if target[0].islower() else target)):
-                return await help_cmd.send_cog_help(cog)
-
-            await help_cmd.send_error_message(f"No command or category \"{target}\" found.")
-
-        finally:
-            help_cmd.context = original_ctx
-            help_cmd.get_destination = original_dest
+        await package_message(await help_cmd.command_not_found(target), help_cmd.get_destination(), multi_send=True)

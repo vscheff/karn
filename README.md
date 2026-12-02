@@ -86,6 +86,14 @@ Karn also has the ability to detect "rude" and "nice" messages that he will send
 
 Karn will modify the response from the LLM to replace descriptors of himself with customizable descriptors. You can add additional descriptors by using the `$tee` command to add lines to `descriptor`. For example, using the command `$tee descriptor a funny guy` will allow Karn to describe himself as "a funny guy". So, if the LLM generates a response like "As an AI, I aim to assist you.", Karn will modify the message to instead be "As a funny guy, I aim to assist you." Descriptors will be chosen at random from the `descriptor.txt` file.
 
+### Self-Discovery
+
+In an explicit Responses prompt, Karn can look up command names, aliases, categories, invocation methods, and the same detailed help used by `$help`. Terminal entries show which commands can run as pipeline stages and which stages accept piped input. Availability reflects registered restrictions. Callback prerequisites and Discord's slash command permission overrides may require runtime checks. Hidden commands and commands with unverified privilege requirements stay out of discovery.
+
+Karn can also report its current agent tools and model. Application commands are listed separately from tools the agent can use. `get_server_settings` exposes static prefixes and two values from the authorized originating guild channel, whether unprompted replies are enabled and whether custom context exists. The channel lookup reads only the existence of custom context.
+
+Build information is available when a deployment supplies `KARN_VERSION`, `KARN_BUILD_COMMIT` (full Git hash), `KARN_BUILD_TIMESTAMP` (ISO 8601 with a timezone), or `KARN_RELEASE`. Those values describe the deployed build. Without a deployment stamp, Karn reports build information as unavailable and can still report the running model and dependency versions.
+
 ### Discord Awareness
 
 Ask Karn about a channel, member, role, voice occupancy, event, emoji, or earlier discussion in an explicit chat request. You can paste a Discord message jump link or ask Karn to locate an attachment from earlier in the conversation. Discord lookup functions use the Responses path. `$prompt -c`, `$prompt -f`, and unprompted replies omit them.

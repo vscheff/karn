@@ -1,4 +1,5 @@
 from asyncio import CancelledError
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from discord import AllowedMentions
@@ -84,9 +85,17 @@ class Tool:
     available_properties: Optional[Callable] = None
     deduplicate: bool = True
     outbound: bool = False
+    required_cog: Optional[str] = None
+
+    def cog_loaded(self, session):
+        if self.required_cog and session.discord:
+            cogs = getattr(session.discord.bot, "cogs", None)
+            if isinstance(cogs, Mapping):
+                return self.required_cog in cogs
+        return True
 
     def definition(self, session):
-        if self.outbound and session.discord and session.discord.retrieved_data:
+        if not self.cog_loaded(session) or (self.outbound and session.discord and session.discord.retrieved_data):
             return None
         properties = self.available_properties(session, self.properties) if self.available_properties else self.properties
         if properties is None:
@@ -166,6 +175,9 @@ class ToolDispatcher:
             if tool.outbound and scope and scope.retrieved_data:
                 result.fail("TOOL_UNAVAILABLE", "External lookups are unavailable after retrieving Discord data.")
                 return result
+            if not tool.cog_loaded(self.session):
+                result.fail("TOOL_UNAVAILABLE", "The feature for this tool is unavailable.")
+                return result
 
             try:
                 arguments = tool.parse_arguments(call.arguments)
@@ -225,7 +237,8 @@ def image_delivery_properties(session, properties):
     native = session.native
     if not native or not native.settings.search_images or not native.remaining_search_images:
         return None
-    if not native.remaining_calls and not native.image_candidates:
+    can_search = native.remaining_calls and not (session.discord and session.discord.retrieved_data)
+    if not can_search and not native.image_candidates:
         return None
     return {"count": {**properties["count"], "maximum": min(MAX_SEARCH_IMAGES_PER_CALL, native.remaining_search_images)}}
 
@@ -320,7 +333,8 @@ async def configure_response(session, execution, reasoning_effort, verbosity, re
 
 TOOLS = (
     Tool("card", "Sends the image of a Magic: the Gathering card and its price to the channel",
-         {"query": {"type": "string", "description": "Name of the MtG card", "maxLength": 500}}, card, outbound=True),
+         {"query": {"type": "string", "description": "Name of the MtG card", "maxLength": 500}}, card,
+         outbound=True, required_cog="Query"),
     Tool("show_search_images", "Posts selected images from the latest relevant native image search, with links to their sources.",
          {"count": {"type": "integer", "description": "Number of search results requested for Discord delivery", "minimum": 1,
                     "maximum": MAX_SEARCH_IMAGES_PER_CALL}},
@@ -328,8 +342,8 @@ TOOLS = (
     Tool("remind", "Sets a reminder in this channel for the requesting user at the specified time",
          {"when": {"type": "string", "description": "Absolute or relative time, e.g. tomorrow at 4:20pm", "maxLength": 200},
           "message": {"type": "string", "description": "Message that will be sent with the reminder", "maxLength": 1900}},
-         remind, external_effect=True),
-    Tool("readme", "Retrieves Karn's documentation. Use when asked what Karn can do or how to use its commands, flags, and aliases.",
+         remind, external_effect=True, required_cog="Reminders"),
+    Tool("readme", "Retrieves Karn's README for general documentation and broader feature explanations.",
          {}, readme),
     Tool("configure_response", "Adjusts reasoning effort or verbosity for the next turn of the current invocation.",
          {"reasoning_effort": {"type": ["string", "null"], "enum": [*ADAPTIVE_REASONING_LEVELS, None],
