@@ -19,7 +19,7 @@ DEFAULT_VERBOSITY = "low"
 
 @dataclass(frozen=True)
 class AgentLimits:
-    max_requests: int = 8
+    max_requests: int = 16
     max_tool_calls: int = 20
     max_seconds: float = 240
     max_reasoning_effort: str = "high"

@@ -42,7 +42,7 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 - `SQL_PASSWORD` - Password for MariaDB account
 - `LEONARDO_TOKEN` - API Token from leonardo.ai
 - `LEONARDO_WEBHOOK` - Authorization Token that Leonardo will use for the webhook
-- `AGENT_MAX_REQUESTS` - Maximum OpenAI requests per prompt (default 8)
+- `AGENT_MAX_REQUESTS` - Maximum OpenAI requests per prompt (default 16)
 - `AGENT_MAX_TOOL_CALLS` - Maximum tool calls per prompt, including rejected calls (default 20)
 - `AGENT_MAX_SECONDS` - Time limit for context construction, model requests, and tool execution (default 240 seconds)
 - `AGENT_REASONING_EFFORT` - Default reasoning effort for conversation (default `low`)
@@ -59,7 +59,7 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 - `AGENT_DISCORD_AWARENESS`, `AGENT_DISCORD_SEARCH` - Enable Discord retrieval tools and their guild search capability (both default `true`).
 - `AGENT_MAX_DISCORD_REQUESTS`, `AGENT_MAX_DISCORD_MESSAGES` - Up to 40 logical Discord requests and 250 historical messages in tool results per invocation by default. Discord HTTP retries can occur within a request.
 - `AGENT_MAX_DISCORD_ATTACHMENTS`, `AGENT_MAX_DISCORD_ATTACHMENT_MIB`, `AGENT_MAX_DISCORD_ATTACHMENT_TOTAL_MIB` - Up to five historical attachment downloads and 25 MiB total by default. The 10 MiB per-file setting is additionally capped by the existing 8 MiB model input limit.
-- `AGENT_MAX_DISCORD_RESULT_KIB`, `AGENT_MAX_DISCORD_RESULT_TOTAL_KIB` - Serialized retrieval budgets (defaults 32 KiB per result and 64 KiB per invocation). The response token allowance accounts for returned text.
+- `AGENT_MAX_DISCORD_RESULT_KIB`, `AGENT_MAX_DISCORD_RESULT_TOTAL_KIB` - Serialized retrieval budgets (defaults 32 KiB per result and 128 KiB per invocation). The response token allowance accounts for returned text.
 
 ## Usage
 ### Standard Commands

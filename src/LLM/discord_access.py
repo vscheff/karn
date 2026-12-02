@@ -36,7 +36,7 @@ class DiscordReadSettings:
     attachment_bytes: int = 10 * MIB
     total_attachment_bytes: int = 25 * MIB
     result_bytes: int = 32 * 1024
-    total_result_bytes: int = 64 * 1024
+    total_result_bytes: int = 128 * 1024
 
     def __post_init__(self):
         if min(self.max_api_requests, self.max_messages, self.max_attachments,
