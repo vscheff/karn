@@ -116,7 +116,7 @@ class NativePromptTests(PromptTestCase):
         self.assertEqual({tool["name"] for tool in request["tools"] if tool["type"] == "function"},
                          {"card", "readme", "remind", "configure_response", "show_search_images"})
         self.assertEqual(request["model"], "gpt-6-luna")
-        self.assertEqual(request["max_tool_calls"], 10)
+        self.assertEqual(request["max_tool_calls"], 16)
         self.assertEqual(len(request["safety_identifier"]), 64)
         self.assertEqual(request["include"], ["web_search_call.results"])
         self.assertEqual(hosted["web_search"]["user_location"], {"type": "approximate"})
@@ -255,7 +255,7 @@ class NativePromptTests(PromptTestCase):
             await self.prompt()
 
         left, right = self.requests()
-        self.assertEqual((left["max_tool_calls"], right["max_tool_calls"]), (10, 8))
+        self.assertEqual((left["max_tool_calls"], right["max_tool_calls"]), (16, 14))
         self.assertEqual(right["reasoning"], {"effort": "medium"})
         self.assertEqual(right["previous_response_id"], "resp_1")
         self.assertNotIn("image_generation", {tool["type"] for tool in right["tools"]})
@@ -313,7 +313,7 @@ class NativePromptTests(PromptTestCase):
         self.assertEqual(next(tool["container"] for tool in first["tools"] if tool["type"] == "code_interpreter"),
                          {"type": "auto", "memory_limit": "1g", "file_ids": ["file-upload"]})
         self.assertEqual(next(tool["container"] for tool in second["tools"] if tool["type"] == "code_interpreter"), "cntr_native")
-        self.assertEqual((first["max_tool_calls"], second["max_tool_calls"]), (10, 9))
+        self.assertEqual((first["max_tool_calls"], second["max_tool_calls"]), (16, 15))
         self.assertEqual(self.sdk.files.create.await_args.kwargs["file"], ("current.csv", b"a,b\n1,2\n"))
         self.assertEqual(self.sdk.files.create.await_args.kwargs["expires_after"]["seconds"], 3600)
         for excluded in (historical, image, rejected, oversized):

@@ -50,7 +50,7 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 - `AGENT_MAX_REASONING_EFFORT` - Ceiling for adaptive reasoning increases (`low`, `medium`, or `high`, default `high`). An explicit starting effort still applies.
 - `AGENT_MAX_CONFIG_CHANGES` - Maximum successful adaptive configuration changes per prompt (default 2, set to 0 to disable)
 - `AGENT_WEB_SEARCH`, `AGENT_IMAGE_SEARCH`, `AGENT_IMAGE_GENERATION`, `AGENT_CODE_INTERPRETER` - Enable individual hosted tools (`true` by default). Image search requires web search.
-- `AGENT_MAX_NATIVE_TOOL_CALLS` - Shared OpenAI hosted tool allowance per invocation (default 10, set to 0 to disable hosted tools)
+- `AGENT_MAX_NATIVE_TOOL_CALLS` - Shared OpenAI hosted tool allowance per invocation (default 16, set to 0 to disable hosted tools)
 - `AGENT_MAX_GENERATED_IMAGES` - Generated image delivery limit and threshold for removing image generation from later requests (default 1)
 - `AGENT_MAX_SEARCH_IMAGES` - Maximum search image deliveries per invocation (default 3)
 - `AGENT_MAX_ARTIFACTS`, `AGENT_MAX_ARTIFACT_MIB` - Code Interpreter artifact retrieval limits (default 5 files and 25 MiB total, subject to Discord's per-file limit)

@@ -42,7 +42,7 @@ class NativeSettings:
     image_search: bool = True
     image_generation: bool = True
     code_interpreter: bool = True
-    max_calls: int = 10
+    max_calls: int = 16
     max_images: int = 1
     max_search_images: int = 3
     max_artifacts: int = 5
