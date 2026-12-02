@@ -410,6 +410,38 @@ class SelfDiscoveryTests(PromptTestCase):
         self.assertNotIn(FIND_FULL, logs.output[0])
         self.ctx.send.assert_awaited_once()
 
+    async def test_default_tool_budget_covers_terminal_documentation_audit(self):
+        terminal_commands = self.bot.get_cog("Terminal").get_commands()
+        help_calls = [call("get_command_help", dumps({"command": f"${command.name}"}), f"help_{command.name}")
+                      for command in terminal_commands]
+        list_arguments = {"query": None, "category": None, "command_type": None, "limit": None, "offset": None}
+        reply = "I compared the README to all terminal command help."
+        self.cog.agent_limits = AgentLimits()
+        self.sdk.responses.create.side_effect = [
+            response(call("readme", "{}", "readme"),
+                     call("list_commands", dumps(list_arguments | {"category": "Terminal"}), "terminal"),
+                     response_id="resp_readme"),
+            response(*help_calls[:11],
+                     call("list_commands", dumps(list_arguments | {"command_type": "terminal"}), "terminal_type"),
+                     call("list_commands", dumps(list_arguments | {"command_type": "pipeline"}), "pipelines"),
+                     response_id="resp_first_help"),
+            response(*help_calls[11:], response_id="resp_remaining_help"),
+            response(text=reply),
+        ]
+
+        await self.prompt()
+
+        self.ctx.send.assert_awaited_once_with(reply)
+        requests = self.sdk.responses.create.await_args_list
+        self.assertEqual(len(requests), 4)
+        results = {item["call_id"]: loads(item["output"]) for request in requests[1:] for item in request.kwargs["input"]}
+        for call_id, result in results.items():
+            self.assertTrue(result["success"], f"{call_id}: {result['error']}")
+        self.assertIn("### Terminal", results["readme"]["data"])
+        for command in terminal_commands:
+            with self.subTest(command=command.name):
+                self.assertEqual(results[f"help_{command.name}"]["data"]["help"], cleandoc(command.help))
+
     async def test_parallel_invocations_bind_settings_to_their_own_channels(self):
         # Distinct bot contexts share a live registry but have separate trusted origins.
         second_channel = SimpleNamespace(**(vars(self.channel) | {"id": 32, "name": "other"}))

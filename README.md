@@ -43,7 +43,7 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 - `LEONARDO_TOKEN` - API Token from leonardo.ai
 - `LEONARDO_WEBHOOK` - Authorization Token that Leonardo will use for the webhook
 - `AGENT_MAX_REQUESTS` - Maximum OpenAI requests per prompt (default 16)
-- `AGENT_MAX_TOOL_CALLS` - Maximum tool calls per prompt, including rejected calls (default 20)
+- `AGENT_MAX_TOOL_CALLS` - Maximum custom tool calls per prompt, including rejected calls (default 32)
 - `AGENT_MAX_SECONDS` - Time limit for context construction, model requests, and tool execution (default 240 seconds)
 - `AGENT_REASONING_EFFORT` - Default reasoning effort for conversation (default `low`)
 - `AGENT_VERBOSITY` - Default verbosity for conversation (default `low`)
