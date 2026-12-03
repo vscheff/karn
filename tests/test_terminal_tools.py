@@ -695,6 +695,36 @@ class TerminalToolTests(PromptTestCase):
         self.assertEqual(self.messages, [])
         self.assertEqual(self.ctx.send.await_args.args[0], reply)
 
+    async def test_name_addressed_overwrite_waits_for_confirmation_and_replaces_contents(self):
+        self.write_file("agenttest", "existing contents\n")
+        request = "Karn Overwrite agenttest with the text 'new content'."
+        self.ctx.message.content = self.ctx.message.clean_content = request
+        self.bot.get_context = AsyncMock(return_value=self.ctx)
+        self.sdk.responses.create.side_effect = [
+            response(call("execute_command", dumps({"command": "tee -o agenttest", "stdin": "new content"}), "overwrite"),
+                     response_id="resp_overwrite"),
+            response(text="Replaced the contents of agenttest."),
+        ]
+
+        invoke = asyncio.create_task(self.cog.send_reply(self.ctx.message))
+        self.addCleanup(invoke.cancel)
+        view, message, embed, _ = await asyncio.wait_for(self.pending.get(), timeout=2)
+        first = self.sdk.responses.create.await_args_list[0].kwargs
+        self.assertIn("use tee -o FILE with the replacement text in stdin", first["instructions"])
+        terminal = next(tool for tool in first["tools"] if tool.get("name") == "execute_command")
+        self.assertIn("tee -o FILE", terminal["parameters"]["properties"]["command"]["description"])
+        self.assertIn("tee -o agenttest", embed.description)
+        self.assertIn("Overwrite `agenttest`", embed.description)
+        self.assertEqual(self.read_file("agenttest"), "existing contents\n")
+
+        await self.decide(view, message)
+        await asyncio.wait_for(invoke, timeout=3)
+        result = loads(self.sdk.responses.create.await_args.kwargs["input"][0]["output"])
+        self.assertEqual(result["data"]["confirmation"], "approved")
+        self.assertEqual(result["data"]["effects"], [{"effect": "overwrite", "file": "agenttest"}])
+        self.assertEqual(self.read_file("agenttest"), "new content\n")
+        self.assertEqual(len(self.messages), 1)
+
     async def test_legacy_write_flag_is_accepted_and_duplicate_call_id_does_not_append_twice(self):
         self.ctx.message.content = self.ctx.message.clean_content = "$prompt -w Append to notes"
         self.write_file("notes", "original\n")

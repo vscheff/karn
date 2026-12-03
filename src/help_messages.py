@@ -486,8 +486,10 @@ Example: `tee parody_bands Jon Von Jovi`
 This command has the following flags:
 * **-b**: Inserts a blank line before the appeneded line of data (or just a blank line if no data is provided).
 \tExample: `$tee -n test Add a line before this data` or `$tee -n test`
-* **-o**: Overwrites all existing data in the file with the provided data.
+* **-o**: Place this flag before the filename to replace its contents.
 \tExample: `$tee -o test This line will be the only line in this file now`
+
+With `execute_command`, use `tee -o filename` and pass the replacement text in `stdin`. Replacing an existing file requires Discord confirmation.
 
 This command features pipeline support.'''
 

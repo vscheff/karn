@@ -351,7 +351,8 @@ def terminal_properties(session, properties):
 
 TERMINAL_TOOL = Tool(
     "execute_command", "Execute a reviewed virtual terminal command or pipeline in the current server.",
-    {"command": text("Terminal command or pipeline using virtual filenames", MAX_COMMAND_CHARS, required=True),
+    {"command": text("Terminal command or pipeline using virtual filenames. Use tee -o FILE with replacement text in stdin to overwrite.",
+                     MAX_COMMAND_CHARS, required=True),
      "stdin": text("Optional text input. Null uses the command's ordinary input", MAX_STDIN_CHARS)},
     execute_command, uses_session=True, available_properties=terminal_properties, deduplicate=False, required_cog="Terminal",
     verbatim_properties=("stdin",), resource_scoped_effects=True)
