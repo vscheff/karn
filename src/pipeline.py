@@ -11,7 +11,7 @@ from src.functions.find import find
 from src.functions.terminal import *
 from src.response_strings import NO_DM_SUPPORT
 from src.util_objects import TerminalResult as TR
-from src.virtual_files import MAX_OPERATION_FILES, virtual_name
+from src.virtual_files import MAX_OPERATION_FILES, VirtualFileError, virtual_name
 
 async def run_pipeline(ctx, pipeline):
     try:
@@ -137,13 +137,20 @@ PIPELINE_COMMANDS = {
 }
 
 
+def parse_removal_names(arguments):
+    try:
+        return tuple(virtual_name(name) for name in parse_arguments(arguments))
+    except VirtualFileError as error:
+        raise VirtualFileError(error.code, f"{error} Use a space-separated filename list, as in `rm file_one file_two`.") from error
+
+
 def remove_files(guild_id, arguments):
-    names = parse_arguments(arguments)
+    names = parse_removal_names(arguments)
     if not names or len(names) > MAX_OPERATION_FILES:
         return TR(stderr=f"Supply between 1 and {MAX_OPERATION_FILES} virtual filenames.", exit_code=1)
     confirmations = []
     for name in names:
-        result = rm(guild_id, virtual_name(name))
+        result = rm(guild_id, name)
         if not result.succeeded:
             return result
         confirmations.append(result.stdout)

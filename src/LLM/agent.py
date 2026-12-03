@@ -73,6 +73,10 @@ class Agent:
 
         discord = session.discord
         dispatcher = ToolDispatcher(session, self.client.sdk)
+        terminal = session.terminal
+        if terminal:
+            from src.LLM.terminal_tools import group_removal_calls, grouped_removal_results
+
         seen_call_ids = set()
         previous_response_id = None
 
@@ -128,13 +132,17 @@ class Agent:
             # Continuation needs space for every tool result in this response and one more model request.
             can_continue = (session.request_count < session.limits.max_requests
                             and len(session.tool_history) + len(turn.calls) <= session.limits.max_tool_calls)
-            for call in turn.calls:
+            groups = (group_removal_calls(session, turn.calls) if terminal and can_continue
+                      else ((call, ()) for call in turn.calls))
+            for call, grouped_calls in groups:
                 self.check_duration(session)
                 if len(session.tool_history) >= session.limits.max_tool_calls:
                     raise BudgetExceeded("tool_calls")
 
                 result = await dispatcher.execute(ctx, call, can_continue=can_continue)
                 results.append((call.call_id, result))
+                if grouped_calls:
+                    results.extend(grouped_removal_results(session, ctx.send, call, grouped_calls, result))
 
             input_items, previous_response_id = self.client.continuation(session, input_items, turn, results)
 

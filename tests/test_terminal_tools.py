@@ -20,11 +20,11 @@ from src.LLM.confirmation import ConfirmationLimits
 from src.LLM.discord_access import DiscordInvocation
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery
 from src.LLM.session import AgentLimits, AgentSession
-from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation
+from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation, group_removal_calls
 from src.LLM.tools import TOOLS, ToolCall, ToolDispatcher
 from src.pipeline import run_pipeline
 from src.response_strings import NO_DM_SUPPORT
-from src.virtual_files import MAX_AGENT_FILE_BYTES, FileApproval, PlannedFiles, VirtualFileError, stamp
+from src.virtual_files import MAX_AGENT_FILE_BYTES, MAX_OPERATION_FILES, FileApproval, PlannedFiles, VirtualFileError, stamp
 from tests.test_llm_agent import call, completion, response
 from tests.test_native_tools import search_call
 
@@ -324,6 +324,90 @@ class TerminalToolTests(PromptTestCase):
         self.assertEqual(self.state.confirmation_requests, 1)
         self.assertTrue(all(button.disabled for button in view.children))
         self.assertEqual(message.edit.await_args.kwargs["embed"].footer.text, "Operation completed.")
+
+    async def test_split_removals_after_invalid_filename_share_one_confirmation(self):
+        filenames = ("agentbatchone", "agentbatchtwo", "agentbatchthree")
+        for filename in filenames:
+            self.write_file(filename, filename)
+        request = "Karn Delete the files agentbatchone, agentbatchtwo, and agentbatchthree."
+        self.ctx.message.content = self.ctx.message.clean_content = request
+        self.bot.get_context = AsyncMock(return_value=self.ctx)
+        self.cog.agent_limits = AgentLimits(max_tool_calls=5)
+        self.sdk.responses.create.side_effect = [
+            response(call("get_command_help", dumps({"command": "rm"}), "help"), response_id="resp_help"),
+            response(call("execute_command", dumps({"command": "rm agentbatchone, agentbatchtwo, and agentbatchthree",
+                                                    "stdin": None}), "invalid"), response_id="resp_invalid"),
+            response(*(call("execute_command", dumps({"command": f"rm {name}", "stdin": None}), name)
+                       for name in filenames), response_id="resp_removals"),
+            response(text="Deleted all three files."),
+        ]
+
+        with self.assertLogs("discord.karn.agent", "INFO") as logs:
+            invoke = asyncio.create_task(self.cog.send_reply(self.ctx.message))
+            self.addCleanup(invoke.cancel)
+            view, message, embed, _ = await asyncio.wait_for(self.pending.get(), timeout=2)
+            self.assertIn("rm agentbatchone agentbatchtwo agentbatchthree", embed.description)
+            self.assertIn("Files deleted: **3**", embed.description)
+            for filename in filenames:
+                self.assertIn(f"Delete `{filename}`", embed.description)
+                self.assertTrue(self.exists(filename))
+            await self.decide(view, message)
+            await asyncio.wait_for(invoke, timeout=3)
+
+        self.assertEqual(len(self.messages), 1)
+        self.assertFalse(any(self.exists(filename) for filename in filenames))
+        self.assertIn("tool_calls=5 tool_executions=3", logs.output[0])
+        _, second, third, fourth = [item.kwargs for item in self.sdk.responses.create.await_args_list]
+        self.assertIn("rm file_one file_two file_three", loads(second["input"][0]["output"])["data"]["help"])
+        error = loads(third["input"][0]["output"])["error"]
+        self.assertEqual(error["code"], "INVALID_FILENAME")
+        self.assertIn("space-separated filename list", error["message"])
+        outputs = {item["call_id"]: loads(item["output"]) for item in fourth["input"]}
+        self.assertEqual(tuple(outputs), filenames)
+        self.assertEqual(outputs[filenames[0]]["data"]["effects"],
+                         [{"effect": "delete", "file": name} for name in filenames])
+        for filename in filenames[1:]:
+            self.assertEqual(outputs[filename]["data"]["batch_call_id"], filenames[0])
+            self.assertEqual(outputs[filename]["data"]["confirmation"], "approved")
+            self.assertNotIn("effects", outputs[filename]["data"])
+
+    async def test_cancelling_grouped_removals_blocks_later_individual_retries(self):
+        for filename in ("first", "second"):
+            self.write_file(filename, filename)
+        self.sdk.responses.create.side_effect = [
+            response(call("execute_command", dumps({"command": "rm first", "stdin": None}), "first"),
+                     call("execute_command", dumps({"command": "rm second", "stdin": None}), "second"),
+                     response_id="resp_grouped"),
+            response(call("execute_command", dumps({"command": "rm second", "stdin": None}), "retry"),
+                     response_id="resp_retry"),
+            response(text="Deletion cancelled."),
+        ]
+        invoke = asyncio.create_task(self.prompt())
+        self.addCleanup(invoke.cancel)
+        view, message, embed, _ = await asyncio.wait_for(self.pending.get(), timeout=2)
+        self.assertIn("Files deleted: **2**", embed.description)
+        await self.decide(view, message, "Cancel")
+        await asyncio.wait_for(invoke, timeout=3)
+
+        self.assertEqual(len(self.messages), 1)
+        self.assertTrue(self.exists("first"))
+        self.assertTrue(self.exists("second"))
+        _, second, third = [item.kwargs for item in self.sdk.responses.create.await_args_list]
+        self.assertEqual([loads(item["output"])["error"]["code"] for item in second["input"]],
+                         ["USER_DENIED_OPERATION", "USER_DENIED_OPERATION"])
+        self.assertEqual(loads(third["input"][0]["output"])["error"]["code"], "OPERATION_PREVIOUSLY_DENIED")
+
+    def test_removal_groups_preserve_intervening_commands_and_file_limit(self):
+        commands = [f"rm file_{index}" for index in range(MAX_OPERATION_FILES + 1)] + ["ls", "rm last_a", "rm last_b"]
+        calls = [ToolCall(str(index), TERMINAL_TOOL.name, dumps({"command": command, "stdin": None}))
+                 for index, command in enumerate(commands)]
+        groups = list(group_removal_calls(self.session, calls))
+
+        self.assertEqual([loads(call.arguments)["command"] for call, _ in groups],
+                         ["rm " + " ".join(f"file_{index}" for index in range(MAX_OPERATION_FILES)),
+                          f"rm file_{MAX_OPERATION_FILES}", "ls", "rm last_a last_b"])
+        self.assertEqual([call.call_id for call in calls],
+                         [member.call_id for call, grouped in groups for member in (call, *grouped)])
 
     async def test_cancel_and_expiration_block_alternate_destructive_effects(self):
         self.write_file("notes", "original")

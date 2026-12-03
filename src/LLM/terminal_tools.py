@@ -1,7 +1,7 @@
 from asyncio import CancelledError
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from json import dumps
 from re import error as RegexError
 from time import monotonic, time
@@ -15,12 +15,12 @@ from src.LLM.context import get_token_len
 from src.LLM.discord_access import DiscordReadError, THREAD_TYPES
 from src.LLM.discord_tools import text
 from src.LLM.self_commands import AVAILABLE, route_status
-from src.LLM.tools import Tool
-from src.pipeline import AGENT_DIRECT_OPERATIONS, PIPELINE_COMMANDS, parse_arguments, run_stages, shell_operators, split_command, \
-                         split_pipeline, terminal_policy
+from src.LLM.tools import Tool, ToolExecution, ToolResult
+from src.pipeline import AGENT_DIRECT_OPERATIONS, PIPELINE_COMMANDS, parse_arguments, parse_removal_names, run_stages, \
+                         shell_operators, split_command, split_pipeline, terminal_policy
 from src.util_objects import TerminalResult as TR
-from src.virtual_files import MAX_AGENT_FILE_BYTES, MAX_OPERATION_SECONDS, FileApproval, PlannedFiles, VirtualFileError, \
-                              changed_files, guild_file_lock, use_planned_files, virtual_name
+from src.virtual_files import MAX_AGENT_FILE_BYTES, MAX_OPERATION_FILES, MAX_OPERATION_SECONDS, FileApproval, PlannedFiles, \
+                              VirtualFileError, changed_files, guild_file_lock, use_planned_files, virtual_name
 
 
 MAX_COMMAND_CHARS = 1400
@@ -355,3 +355,65 @@ TERMINAL_TOOL = Tool(
      "stdin": text("Optional text input. Null uses the command's ordinary input", MAX_STDIN_CHARS)},
     execute_command, uses_session=True, available_properties=terminal_properties, deduplicate=False, required_cog="Terminal",
     verbatim_properties=("stdin",), resource_scoped_effects=True)
+
+
+def _removal_names(scope, call):
+    if call.name != TERMINAL_TOOL.name:
+        return ()
+    try:
+        arguments = TERMINAL_TOOL.parse_arguments(call.arguments)
+        if split_command(arguments["command"])[0] != "rm":
+            return ()
+        operation = parse_operation(scope, **arguments)
+        name, raw_names = operation.stages[0]
+        if name != "rm":
+            return ()
+        names = parse_removal_names(raw_names)
+        return names if len(names) <= MAX_OPERATION_FILES else ()
+    except (ValueError, VirtualFileError):
+        return ()
+
+
+def _combine_removals(calls, filenames):
+    first = calls[0]
+    if len(calls) == 1:
+        return first, ()
+    command = "rm " + " ".join(filenames)
+    return replace(first, arguments=dumps({"command": command, "stdin": None})), calls[1:]
+
+
+def group_removal_calls(session, calls):
+    """Group consecutive standalone removals without reordering the model's calls."""
+    if (len(calls) < 2 or not terminal_available(session)
+            or not any(tool is TERMINAL_TOOL for tool in session.tools)):
+        yield from ((call, ()) for call in calls)
+        return
+
+    pending, filenames = [], []
+    for call in calls:
+        names = _removal_names(session.discord, call)
+        if pending and (not names or len(filenames) + len(names) > MAX_OPERATION_FILES):
+            yield _combine_removals(pending, filenames)
+            pending, filenames = [], []
+        if names:
+            pending.append(call)
+            filenames.extend(names)
+        else:
+            yield call, ()
+    if pending:
+        yield _combine_removals(pending, filenames)
+
+
+def grouped_removal_results(session, send, batch, calls, result):
+    """Acknowledge every original call while reporting file effects only once."""
+    data = {"batch_call_id": batch.call_id}
+    if isinstance(result.data, dict):
+        data.update((key, result.data[key]) for key in ("exit_code", "confirmation") if key in result.data)
+    acknowledgment = ToolResult(success=result.success, data=data, error=result.error)
+    encoded = acknowledgment.to_json()
+    session.terminal.result_bytes += len(calls) * len(encoded)
+    session.terminal.result_tokens += len(calls) * get_token_len({"output": encoded})
+    for call in calls:
+        session.tool_history.append(ToolExecution(call.name, send, result=acknowledgment,
+                                                  terminal={"commands": ["rm"], "grouped": True}))
+        yield call.call_id, acknowledgment

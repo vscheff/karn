@@ -392,7 +392,11 @@ This command has the following flags:
 * **-h**: Used to specify a hat other than the channel's default hat.
 \tExample: `$remove -h movies 3`'''
 
-RM_FULL = "Removes a text file from your server's directory"
+RM_FULL = \
+'''Use `$rm filename` to remove a text file from your server's directory.
+
+In Karn's `execute_command` tool, a standalone `rm` can take up to eight virtual filenames separated by spaces.
+`rm file_one file_two file_three` asks the requester to confirm all three files together.'''
 
 ROLL_FULL = \
 '''Rolls any number of n-sided dice in the classic "xDn" format.

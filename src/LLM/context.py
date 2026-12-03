@@ -178,6 +178,9 @@ The terminal tool supports spaced <, >, and >> operators and a final tee stage. 
 before consequential changes. Only change files when the triggering request calls for it.
 Create or append files and copy or rename files to unused names directly. Discord buttons authorize destructive effects
 for one validated plan.
+When asked to delete several files, submit all their names in one standalone rm command with stdin set to null.
+Use a space-separated list such as rm file_one file_two file_three, with up to eight files per confirmation.
+If rm reports INVALID_FILENAME, correct the list and retry the full group in one command.
 Respect declined, expired, invalidated, or uncertain operations and never try a substitute mutation to get around them.
 Inspect the exit code and completed effects before reporting success. Verify copies with plain diff SOURCE DESTINATION.
 An exit code of 0 means the contents compare equal. Read back files to verify other writes when asked.

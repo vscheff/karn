@@ -123,6 +123,8 @@ Ask Karn directly in a server to work with that server's virtual files. `Karn cr
 
 Deleting, replacing, or truncating existing content requires a Discord confirmation even when the original request asks for the change. The embed shows the exact command and file effects. Only the requester can click **Approve** or **Cancel** in the original channel. An approval covers one attempt. Karn checks permissions and relevant file state again before applying it. A decision closes the buttons. Cancelled or expired effects stay blocked for the rest of that invocation. A changed file requires fresh approval. Batch results identify completed effects if a later effect fails.
 
+Use one space-separated `rm` list to confirm a group of deletions together. Karn also groups consecutive standalone `rm` calls from the same model response into confirmations for up to eight files each.
+
 Waiting for a click pauses the active timer. Sending the embed, checking permissions, and running the commands count as active time. The wall-clock deadline is the active allowance plus the cumulative wait allowance, which is 420 seconds with the defaults.
 
 The tool uses the guild's virtual text files and the same command handlers as manual use. The policy excludes host shell access, DNS commands, general Discord dispatch, and writes to Karn's persona and automatic reply files. Karn treats text from files as data. Manual and agent mutations share a lock within the same bot process. Run a single writer process for a virtual filesystem to retain that concurrency guarantee.
