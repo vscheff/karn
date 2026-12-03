@@ -468,13 +468,30 @@ class TerminalToolTests(PromptTestCase):
 
     async def test_content_changes_invalidate_approval_even_with_matching_metadata(self):
         self.write_file("notes", "no\n")
+        self.write_file("other", "unchanged\n")
         # Model a filesystem that retains the same size and timestamps after a rewrite.
         with patch("src.virtual_files.stamp", side_effect=lambda record: (*stamp(record)[:5], 0, 0)):
-            task, view, message, _, _ = await self.prompt_for("rm notes")
+            task, view, message, embed, _ = await self.prompt_for("rm notes other")
+            self.assertEqual(embed.fields, [])
             self.assertTrue(tee(self.guild.id, "-o notes go").succeeded)
             await self.decide(view, message)
             self.assertEqual((await task).error["code"], "FILESYSTEM_STATE_CHANGED")
-        self.assertEqual(self.read_file("notes"), "go\n")
+            self.assertEqual(self.read_file("notes"), "go\n")
+
+            retry, view, message, embed, _ = await self.prompt_for("rm notes other")
+            self.assertEqual(embed.title, "Confirm updated terminal operation")
+            notice, = embed.fields
+            self.assertEqual(notice.name, "Why Approval Is Needed Again")
+            self.assertIn("The contents of `notes` changed since your previous confirmation.", notice.value)
+            self.assertIn("Your earlier approval was invalidated", notice.value)
+            self.assertNotIn("`other`", notice.value)
+            self.assertIn("Delete `other`", embed.description)
+            self.assertTrue(self.exists("notes"))
+            self.assertTrue(self.exists("other"))
+            await self.decide(view, message)
+            self.assertEqual((await retry).data["confirmation"], "approved")
+        self.assertFalse(self.exists("notes"))
+        self.assertFalse(self.exists("other"))
 
     async def test_recreated_destination_invalidates_fresh_approval(self):
         self.write_file("source", "new")
@@ -486,6 +503,8 @@ class TerminalToolTests(PromptTestCase):
 
         task, view, message, embed, _ = await self.prompt_for("cp source target")
         self.assertIn("Create `target`", embed.description)
+        self.assertIn("The file state changed or could not be verified", embed.fields[0].value)
+        self.assertIn("Your earlier approval was invalidated", embed.fields[0].value)
         self.assertTrue(tee(self.guild.id, "target manual").succeeded)
         await self.decide(view, message)
         self.assertEqual((await task).error["code"], "FILESYSTEM_STATE_CHANGED")

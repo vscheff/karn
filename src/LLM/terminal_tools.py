@@ -51,7 +51,8 @@ class TerminalInvocation:
     result_tokens: int = 0
     denied: set = field(default_factory=set, repr=False)
     uncertain: set = field(default_factory=set, repr=False)
-    invalidated: set = field(default_factory=set, repr=False)
+    # Map invalidated resources to filenames whose contents differed at revalidation.
+    invalidated: dict = field(default_factory=dict, repr=False)
     outcomes: Counter = field(default_factory=Counter)
 
     def summary(self):
@@ -176,7 +177,7 @@ def displayed_argument(value):
     return value.encode("unicode_escape").decode("ascii").replace('`', r"\x60")
 
 
-def confirmation_embed(command, effects, user_id, seconds, stdin):
+def confirmation_embed(command, effects, user_id, seconds, stdin, *, previous_changes=None):
     displayed = displayed_argument(command)
     description = f"Requested by <@{user_id}>\nExpires <t:{int(time() + seconds)}:R>\n\n```text\n{displayed}\n```"
     if stdin is not None:
@@ -193,7 +194,20 @@ def confirmation_embed(command, effects, user_id, seconds, stdin):
     description += f"\nFiles deleted: **{deleted}**. Files overwritten or truncated: **{replaced}**.\n" + '\n'.join(labels)
     if len(description) > 4096:
         raise VirtualFileError("UNSUPPORTED_OPERATION", "This operation is too large to show in one confirmation. Use a smaller batch.")
-    return Embed(title="Confirm destructive terminal operation", description=description, color=0xB53837)
+    if previous_changes is None:
+        return Embed(title="Confirm destructive terminal operation", description=description, color=0xB53837)
+
+    embed = Embed(title="Confirm updated terminal operation", description=description, color=0xB53837)
+    reason = "The file state changed or could not be verified after your previous confirmation."
+    review = (" Your earlier approval was invalidated to prevent unintended data loss. "
+              "Review the updated operation and approve it again.")
+    if previous_changes:
+        names = ', '.join(f"`{displayed_argument(name)}`" for name in sorted(previous_changes))
+        specific_reason = f"The contents of {names} changed since your previous confirmation."
+        if len(specific_reason) + len(review) <= 1024:
+            reason = specific_reason
+    embed.add_field(name="Why Approval Is Needed Again", value=reason + review, inline=False)
+    return embed
 
 
 def append_output(data, state, result):
@@ -237,6 +251,7 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
     authority = (session.invocation_id, session.user_id, session.guild_id, session.channel_id)
     view = None
     outcome = "not_required"
+    changed_contents = ()
     try:
         origin = await authorize(session)
         operation = parse_operation(scope, command, stdin)
@@ -265,12 +280,17 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
                     or state.write_bytes + byte_count > MAX_INVOCATION_WRITE_BYTES):
                 raise VirtualFileError("EXECUTION_LIMIT_EXCEEDED", "The invocation's mutation allowance has been used.")
 
-            if destructive or targets & state.invalidated:
+            invalidated_targets = targets.intersection(state.invalidated)
+            if destructive or invalidated_targets:
                 seconds = min(state.confirmations.timeout, session.remaining_confirmation_wait, session.remaining_lifetime)
                 if seconds <= 0 or state.confirmation_requests >= state.confirmations.max_requests:
                     raise VirtualFileError("CONFIRMATION_LIMIT_EXCEEDED", "The invocation's confirmation allowance has been used.")
                 signature = files.signature()
-                embed = confirmation_embed(command, effects, session.user_id, seconds, stdin)
+                previous_changes = None
+                if invalidated_targets:
+                    previous_changes = {name for target in invalidated_targets for name in state.invalidated[target]}
+                embed = confirmation_embed(command, effects, session.user_id, seconds, stdin,
+                                           previous_changes=previous_changes)
                 view = ConfirmationView(user_id=session.user_id, guild_id=session.guild_id, channel_id=session.channel_id, seconds=seconds)
                 state.confirmation_requests += 1
                 outcome = await view.ask(session, execution.send_to_discord, embed)
@@ -290,6 +310,8 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
                     except (VirtualFileError, OSError, ValueError) as error:
                         raise changed_files() from error
                     if revised != operation or not current_result.succeeded or current.signature() != signature:
+                        changed_contents = tuple(name for name, contents in files.contents.items()
+                                                 if name in current.contents and current.contents[name] != contents)
                         raise changed_files()
                     approval = FileApproval(current, authority)
                     applied, failed, error_type = current.commit(allow_writes=True, authority=authority, approval=approval)
@@ -325,7 +347,7 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
         raise
     except (VirtualFileError, DiscordReadError) as error:
         if outcome == "approved":
-            state.invalidated.update(targets)
+            state.invalidated.update(dict.fromkeys(targets, changed_contents))
             outcome = "invalidated"
             state.outcomes[outcome] += 1
             result.data = {"confirmation": outcome}
