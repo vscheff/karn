@@ -149,7 +149,7 @@ class TerminalToolTests(PromptTestCase):
 
         command = self.bot.get_command("grep")
         await command.callback(command.cog, self.ctx,
-                               arguments=r"--files ./notes rules notes guide -- Play  \bMinecraft\b")
+                               arguments=r'--files ./notes rules notes guide -- "Play  \bMinecraft\b"')
         self.ctx.send.assert_awaited_once_with("```text\nnotes:Play  Minecraft\nrules:Play  Minecraft\n```")
 
         result = await run_pipeline(self.ctx, r"$find -name notes | grep --files-from-stdin -l \bMinecraft\b")
@@ -168,7 +168,7 @@ class TerminalToolTests(PromptTestCase):
             contents = "Minecraft\nMinecraft again\n" if index in (0, 28) else "Minecrafting\n"
             self.write_file(f"file_{index}", contents)
 
-        result = await self.execute(r"find | grep --files-from-stdin -l \bMinecraft\b")
+        result = await self.execute(r"$find | grep --files-from-stdin -l '\bMinecraft\b'")
         self.assertTrue(result.success, result.to_json())
         self.assertEqual(result.data["exit_code"], 0, result.to_json())
         self.assertCountEqual(result.data["stdout"].splitlines(), ["file_0", "file_28"])
@@ -178,6 +178,20 @@ class TerminalToolTests(PromptTestCase):
 
         missing = await self.execute(r"find -name absent | grep --files-from-stdin -l \bMinecraft\b")
         self.assertEqual(missing.data["exit_code"], 3)
+
+    async def test_grep_quoted_patterns_preserve_spaces_and_literal_quotes(self):
+        self.write_file("notes", "Play  Minecraft\nPlay Minecraft\nPlay  Minecrafting\nJava\n'Java'\n'Bedrock'\n")
+        for command, expected in (
+            (r"grep notes 'Play  \bMinecraft\b'", "Play  Minecraft\n"),
+            (r'cat notes | grep "Play  \bMinecraft\b"', "Play  Minecraft\n"),
+            ("grep notes \"'Java'\"", "'Java'\n"),
+            ("grep notes 'Java'|'Bedrock'", "'Java'\n'Bedrock'\n"),
+        ):
+            with self.subTest(command=command):
+                result = await self.execute(command)
+                self.assertTrue(result.success, result.to_json())
+                self.assertEqual(result.data["exit_code"], 0, result.to_json())
+                self.assertEqual(result.data["stdout"], expected)
 
     async def test_grep_file_lists_reject_paths_and_report_incomplete_searches(self):
         self.write_file("notes", "Minecraft")

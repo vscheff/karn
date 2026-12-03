@@ -1,5 +1,5 @@
 from itertools import groupby
-from re import error as RegexError, finditer, search
+from re import DOTALL, error as RegexError, finditer, fullmatch, search
 from time import monotonic
 
 import regex
@@ -169,17 +169,20 @@ def grep(guild_id, arguments, stdin=None):
     if parts and parts[0] in ("--files", "--files-from-stdin"):
         return _grep_file_list(guild_id, parts[0], parts[1] if len(parts) > 1 else "", stdin)
 
-    _, args = get_flags(arguments)
-
-    if len(args) < 2:
-        if stdin and args:
+    if stdin and (pattern := _quoted_grep_pattern(arguments or "")) is not None:
+        filename = None
+    elif len(parts) == 2 and not parts[0].startswith("-") and (pattern := _quoted_grep_pattern(parts[1])) is not None:
+        filename = parts[0]
+    else:
+        _, args = get_flags(arguments)
+        if len(args) >= 2:
+            filename = args[0]
+            pattern = ' '.join(args[1:])
+        elif stdin and args:
             filename = None
             pattern = args[0]
         else:
             return TR(stderr=GREP_USAGE, exit_code=1)
-    else:
-        filename = args[0]
-        pattern = ' '.join(args[1:])
 
     response = get_lines_from_file(guild_id, filename, join=False, stdin=stdin)
     
@@ -195,6 +198,12 @@ def grep(guild_id, arguments, stdin=None):
         return TR(stdout=output, formatted_output=f"```text\n{output}\n```", exit_code=0)
 
     return TR(stderr=f"No matches found in `{'stdin' if stdin else filename}`", exit_code=3)
+
+
+def _quoted_grep_pattern(pattern):
+    # Recognize one complete quoted argument and keep its regex escapes verbatim.
+    quoted = fullmatch(r"'(?:[^'\\]|\\.)*'" r'|"(?:[^"\\]|\\.)*"', pattern.strip(), DOTALL)
+    return quoted[0][1:-1] if quoted else None
 
 
 def _grep_file_list(guild_id, mode, arguments, stdin):
@@ -240,6 +249,9 @@ def _grep_file_list(guild_id, mode, arguments, stdin):
 
 
 def _grep_named_files(files, filenames, pattern, names_only):
+    quoted = _quoted_grep_pattern(pattern)
+    if quoted is not None:
+        pattern = quoted
     try:
         expression = files.pattern(pattern)
     except (RegexError, regex.error, OverflowError, RecursionError) as error:
