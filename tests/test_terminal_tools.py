@@ -22,6 +22,8 @@ from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery
 from src.LLM.session import AgentLimits, AgentSession
 from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation
 from src.LLM.tools import TOOLS, ToolCall, ToolDispatcher
+from src.pipeline import run_pipeline
+from src.response_strings import NO_DM_SUPPORT
 from src.virtual_files import MAX_AGENT_FILE_BYTES, FileApproval, PlannedFiles, VirtualFileError, stamp
 from tests.test_llm_agent import call, completion, response
 from tests.test_native_tools import search_call
@@ -140,6 +142,59 @@ class TerminalToolTests(PromptTestCase):
         self.assertEqual(difference.side_effect, "none")
         self.ctx.send.assert_not_awaited()
 
+    async def test_grep_explicit_filenames_and_discord_pipeline(self):
+        self.write_file("notes", "Play  Minecraft\n")
+        self.write_file("rules", "Play  Minecraft")
+        self.write_file("guide", "Play Minecraft\n")
+
+        command = self.bot.get_command("grep")
+        await command.callback(command.cog, self.ctx,
+                               arguments=r"--files ./notes rules notes guide -- Play  \bMinecraft\b")
+        self.ctx.send.assert_awaited_once_with("```text\nnotes:Play  Minecraft\nrules:Play  Minecraft\n```")
+
+        result = await run_pipeline(self.ctx, r"$find -name notes | grep --files-from-stdin -l \bMinecraft\b")
+        self.assertTrue(result.succeeded)
+        self.assertEqual(result.stdout, "notes")
+
+        dm = SimpleNamespace(guild=None)
+        result = await run_pipeline(dm, "$echo notes | grep --files-from-stdin -l Minecraft")
+        self.assertEqual(result.stderr, NO_DM_SUPPORT)
+        result = await run_pipeline(dm, "$echo Minecraft | grep Minecraft")
+        self.assertEqual(result.stdout, "Minecraft")
+
+    async def test_find_and_grep_search_29_files_in_one_terminal_call(self):
+        self.reset(writes=False)
+        for index in range(29):
+            contents = "Minecraft\nMinecraft again\n" if index in (0, 28) else "Minecrafting\n"
+            self.write_file(f"file_{index}", contents)
+
+        result = await self.execute(r"find | grep --files-from-stdin -l \bMinecraft\b")
+        self.assertTrue(result.success, result.to_json())
+        self.assertEqual(result.data["exit_code"], 0, result.to_json())
+        self.assertCountEqual(result.data["stdout"].splitlines(), ["file_0", "file_28"])
+        self.assertEqual(result.side_effect, "none")
+        self.assertEqual(len(self.session.tool_history), 1)
+        self.assertEqual(self.session.tool_history[0].terminal["commands"], ["find", "grep"])
+
+        missing = await self.execute(r"find -name absent | grep --files-from-stdin -l \bMinecraft\b")
+        self.assertEqual(missing.data["exit_code"], 3)
+
+    async def test_grep_file_lists_reject_paths_and_report_incomplete_searches(self):
+        self.write_file("notes", "Minecraft")
+        self.write_file("rules", "Minecraft")
+        (self.other_files / "secret.txt").write_text("Minecraft")
+        invalid = await self.execute("grep --files-from-stdin -l Minecraft", "notes\n./../23/secret")
+        self.assertEqual(invalid.data["exit_code"], 1)
+        self.assertEqual(invalid.data["stdout"], "")
+
+        missing = await self.execute("grep --files -l notes secret -- Minecraft")
+        self.assertEqual(missing.error["code"], "RESOURCE_UNAVAILABLE")
+        self.assertIn("`secret` after checking 1 of 2 files", missing.error["message"])
+        with patch("src.virtual_files.MAX_AGENT_READ_BYTES", len("Minecraft")):
+            limited = await self.execute("grep --files -l notes rules -- Minecraft")
+        self.assertEqual(limited.error["code"], "EXECUTION_LIMIT_EXCEEDED")
+        self.assertIn("`rules` after checking 1 of 2 files", limited.error["message"])
+
     async def test_safe_writes_preserve_input_and_repeat_append(self):
         self.assertTrue((await self.execute("tee notes", "  leading ")).success)
         self.assertEqual(self.read_file("notes"), "  leading \n")
@@ -205,12 +260,14 @@ class TerminalToolTests(PromptTestCase):
         foreign = self.other_files / "secret.txt"
         foreign.write_text("other guild only")
         link(foreign, self.guild_files / "alias.txt")
-        for command in ("cat alias", "head ../23/secret", "cat < ../23/secret", "rm alias", "tee CON data"):
+        for command in ("cat alias", "head ../23/secret", "cat < ../23/secret", "rm alias", "tee CON data",
+                        "grep --files -l alias -- other"):
             with self.subTest(command=command):
                 result = await self.execute(command)
                 self.assertFalse(result.success)
                 self.assertNotIn("other guild only", result.to_json())
                 self.assertNotIn(str(self.root), result.to_json())
+        self.assertEqual((await self.execute("find")).data["stdout"], "")
         self.assertTrue(foreign.exists())
         self.assertNotIn("alias", (await self.execute("ls")).data["stdout"])
         self.ctx.send.assert_not_awaited()

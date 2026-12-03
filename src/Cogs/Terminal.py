@@ -111,7 +111,7 @@ class Terminal(Cog):
 
     @guild_only()
     @hybrid_command(help=hlp.GREP_FULL,
-                    brief="Search a file")
+                    brief="Search file contents")
     async def grep(self, ctx, *, arguments: str):
         result = grep(ctx.guild.id, arguments)
 
@@ -120,9 +120,7 @@ class Terminal(Cog):
     @grep.error
     async def grep_error(self, ctx, error):
         if isinstance(error, errors.MissingRequiredArgument):
-            await ctx.send("You must include a filename and search pattern with this command.\n"
-                           "Example: `$grep dracula [Hh]im`\n\n"
-                           "Please use `$help grep` for more information.")
+            await ctx.send(f"{GREP_USAGE}\n\nUse `$help grep` for examples.")
             error.handled = True
 
     @guild_only()

@@ -1,16 +1,22 @@
 from itertools import groupby
-from re import finditer, search
+from re import error as RegexError, finditer, search
+from time import monotonic
+
+import regex
 
 from src.global_vars import FILE_ROOT_DIR
+from src.response_strings import NO_DM_SUPPORT
 from src.utils import get_flags, get_lines_from_file
 from src.util_objects import TerminalResult as TR
-from src.virtual_files import PlannedFiles, VirtualFileError, guild_file_lock, terminal_files
+from src.virtual_files import MAX_OPERATION_SECONDS, PlannedFiles, VirtualFileError, guild_file_lock, terminal_files, virtual_name
 
 
 DEFAULT_LINE_COUNT = 10
 DEFAULT_NUMBER_FORMAT = "rn"
 DEFAULT_NUMBER_WIDTH = 6
 DEFAULT_NUMBER_SEP = ' '
+GREP_USAGE = ("Use `$grep <filename> <pattern>`, `$grep --files [-l] <filenames...> -- <pattern>`, "
+              "or `$find | grep --files-from-stdin [-l] <pattern>`.")
 
 
 def cat(guild_id, arguments, stdin=None):
@@ -159,14 +165,18 @@ def nl(guild_id, arguments, stdin=None):
     return TR(stdout=output, formatted_output=f"```text\n{output}\n```", exit_code=0)
 
 def grep(guild_id, arguments, stdin=None):
-    flags, args = get_flags(arguments)
+    parts = (arguments or "").split(maxsplit=1)
+    if parts and parts[0] in ("--files", "--files-from-stdin"):
+        return _grep_file_list(guild_id, parts[0], parts[1] if len(parts) > 1 else "", stdin)
+
+    _, args = get_flags(arguments)
 
     if len(args) < 2:
         if stdin and args:
             filename = None
             pattern = args[0]
         else:
-            return TR(stderr="usage: `$grep [filename] <pattern>`", exit_code=1)
+            return TR(stderr=GREP_USAGE, exit_code=1)
     else:
         filename = args[0]
         pattern = ' '.join(args[1:])
@@ -185,6 +195,80 @@ def grep(guild_id, arguments, stdin=None):
         return TR(stdout=output, formatted_output=f"```text\n{output}\n```", exit_code=0)
 
     return TR(stderr=f"No matches found in `{'stdin' if stdin else filename}`", exit_code=3)
+
+
+def _grep_file_list(guild_id, mode, arguments, stdin):
+    if guild_id is None:
+        return TR(stderr=NO_DM_SUPPORT, exit_code=1)
+
+    option = arguments.split(maxsplit=1)
+    names_only = option[:1] == ["-l"]
+    if names_only:
+        arguments = option[1] if len(option) > 1 else ""
+
+    if mode == "--files":
+        delimiter = search(r"\s+--(?=\s|$)", arguments)
+        if delimiter is None:
+            return TR(stderr=GREP_USAGE, exit_code=1)
+        filenames = arguments[:delimiter.start()].split()
+        pattern = arguments[delimiter.end():].lstrip()
+    elif stdin is not None:
+        filenames = [line.strip() for line in stdin.splitlines() if line.strip()]
+        pattern = arguments
+    else:
+        return TR(stderr=GREP_USAGE, exit_code=1)
+
+    if not pattern.strip():
+        return TR(stderr=GREP_USAGE, exit_code=1)
+    try:
+        filenames = list(dict.fromkeys(virtual_name(name.removeprefix("./")) for name in filenames))
+    except VirtualFileError:
+        return TR(stderr="Use one virtual filename per entry, such as `notes` or `./notes`.", exit_code=1)
+    if not filenames:
+        return TR(stderr="No virtual files were supplied.", exit_code=3)
+
+    files = terminal_files(guild_id, FILE_ROOT_DIR)
+    if isinstance(files, PlannedFiles):
+        return _grep_named_files(files, filenames, pattern, names_only)
+
+    try:
+        with guild_file_lock(guild_id):
+            files = PlannedFiles(guild_id, root=FILE_ROOT_DIR, deadline=monotonic() + MAX_OPERATION_SECONDS)
+            return _grep_named_files(files, filenames, pattern, names_only)
+    except VirtualFileError as error:
+        return TR(stderr=str(error), exit_code=2)
+
+
+def _grep_named_files(files, filenames, pattern, names_only):
+    try:
+        expression = files.pattern(pattern)
+    except (RegexError, regex.error, OverflowError, RecursionError) as error:
+        raise VirtualFileError("INVALID_COMMAND", "Invalid regular expression.") from error
+
+    matches = []
+    for checked, filename in enumerate(filenames):
+        stopped = f"Search stopped at `{filename}` after checking {checked} of {len(filenames)} files."
+        try:
+            lines = files.read_lines(filename)
+            if names_only:
+                if any(expression.search(line) for line in lines):
+                    matches.append(filename)
+            else:
+                matching_lines = [line.rstrip('\n') for line in lines if expression.search(line)]
+                matches.extend(f"{filename}:{line}" for line in matching_lines)
+        except VirtualFileError as error:
+            raise VirtualFileError(error.code, f"{stopped} {error}") from error
+        except (TimeoutError, RecursionError) as error:
+            raise VirtualFileError("EXECUTION_LIMIT_EXCEEDED", f"{stopped} Pattern matching exceeded terminal limits.") from error
+        except (OSError, UnicodeError) as error:
+            raise VirtualFileError("RESOURCE_UNAVAILABLE", f"{stopped} The file could not be read.") from error
+
+    if not matches:
+        return TR(stderr=f"No matches found in {len(filenames)} files.", exit_code=3)
+
+    output = '\n'.join(matches)
+    return TR(stdout=output, formatted_output=f"```text\n{output}\n```")
+
 
 # Used by $head and $tail
 def get_lines(guild_id, filename, reverse=False, stdin=None):

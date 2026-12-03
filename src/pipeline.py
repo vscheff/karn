@@ -115,12 +115,6 @@ def pipe_find(guild_id, raw_arguments, *, stdin):
     return find(guild_id, raw_arguments)
 
 
-def pipe_grep(guild_id, raw_arguments, *, stdin):
-    if not raw_arguments:
-        return TR(stderr="usage: `grep [filename] <pattern>`", exit_code=1)
-    return grep(guild_id, raw_arguments, stdin=stdin)
-
-
 def pipe_ls(guild_id, _raw_arguments, *, stdin):
     return ls(guild_id, stdin=stdin)
 
@@ -131,7 +125,7 @@ PIPELINE_COMMANDS = {
     "dig": PipelineCommand(pipe_dig, "allowed", accepts_stdin=False),
     "echo": PipelineCommand(pipe_echo, "allowed", accepts_stdin=False, agent_effect="read"),
     "find": PipelineCommand(pipe_find, "guild_only", accepts_stdin=False, agent_effect="read"),
-    "grep": PipelineCommand(pipe_grep, "stdin_only", agent_effect="read"),
+    "grep": PipelineCommand(grep, "stdin_only", agent_effect="read"),
     "head": PipelineCommand(partial(get_lines, reverse=False), "stdin_only", agent_effect="read"),
     "ls": PipelineCommand(pipe_ls, "guild_only", accepts_stdin=False, agent_effect="read"),
     "nl": PipelineCommand(nl, "stdin_only", agent_effect="read"),

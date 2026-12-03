@@ -19,14 +19,13 @@ from src.LLM.tools import Tool
 from src.pipeline import AGENT_DIRECT_OPERATIONS, PIPELINE_COMMANDS, parse_arguments, run_stages, shell_operators, split_command, \
                          split_pipeline, terminal_policy
 from src.util_objects import TerminalResult as TR
-from src.virtual_files import MAX_AGENT_FILE_BYTES, FileApproval, PlannedFiles, VirtualFileError, \
+from src.virtual_files import MAX_AGENT_FILE_BYTES, MAX_OPERATION_SECONDS, FileApproval, PlannedFiles, VirtualFileError, \
                               changed_files, guild_file_lock, use_planned_files, virtual_name
 
 
 MAX_COMMAND_CHARS = 1400
 MAX_STDIN_CHARS = 8000
 MAX_STAGES = 8
-MAX_OPERATION_SECONDS = 3
 MIN_MUTATION_SECONDS = 1
 MAX_INVOCATION_MUTATIONS = 24
 MAX_INVOCATION_WRITE_BYTES = 768 * 1024

@@ -234,10 +234,14 @@ This command has the following flags:
 \tExample: `$generate -v a white horse`'''
 
 GREP_FULL = \
-'''Return lines from a file in your server's directory that match a given pattern string.
-Example: `grep parody_bands Von`
+r'''Search your server's virtual files for a regular expression.
 
-This command features pipeline support.'''
+* `$grep parody_bands Von` searches one file. A plain pipeline such as `$cat parody_bands | grep Von` searches the incoming text.
+* `$grep --files notes rules -- \bMinecraft\b` searches the named files. Put the regular expression after `--`.
+* `$find | grep --files-from-stdin -l \bMinecraft\b` searches the files listed by `find`. Supply one virtual filename per line in this mode.
+
+Both file-list forms accept bare filenames and `./name` entries. They prefix matching lines with the filename. Add `-l` immediately after the file-list option to return only matching filenames, one per line.
+File-list searches use the terminal's read and time limits. Use a smaller list or a `find` filter if a search reaches a limit.'''
 
 HEAD_FULL = \
 '''Returns the first {line_count} lines of a given file.

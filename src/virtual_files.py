@@ -24,6 +24,7 @@ MAX_AGENT_FILE_BYTES = 192 * 1024
 MAX_AGENT_READ_BYTES = 512 * 1024
 MAX_AGENT_LINES = 2500
 MAX_AGENT_DIRECTORY_ENTRIES = 1000
+MAX_OPERATION_SECONDS = 3
 MAX_OPERATION_FILES = 8
 MAX_FILENAME = 80
 _LOCKS = tuple(RLock() for _ in range(64))
@@ -289,7 +290,8 @@ class PlannedFiles(GuildFiles):
                 name = entry.name[:-4]
                 try:
                     virtual_name(name)
-                    record = entry.stat(follow_symlinks=False)
+                    # Windows DirEntry.stat() does not populate the link count.
+                    record = os.lstat(entry.path)
                 except (FileNotFoundError, VirtualFileError):
                     continue
                 if is_regular(record):
