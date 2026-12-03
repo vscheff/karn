@@ -331,6 +331,7 @@ class AI(Cog):
 
         self.reply_chance = 1
         prompt_text = trigger.content if inp_prompt is None else inp_prompt
+        # Accept the old -w option so existing prompts still parse.
         flags, _ = get_flags(prompt_text, make_dic=True, no_args=['c', 'w'])
         if flags is None:
             if prompted:
@@ -351,17 +352,11 @@ class AI(Cog):
         discovery = None if chat_completion or not prompted else SelfDiscovery(self.build_metadata, self.read_channel_settings)
         terminal = None
         if not chat_completion and prompted and discord.guild_id is not None and not trigger.author.bot:
-            words = prompt_text.split(None, 2)
-            if inp_prompt is None and words:
-                names = (self.prompt.name, *self.prompt.aliases)
-                prefix = getattr(ctx, "prefix", None) or '$'
-                if words[0].casefold() in {f"{prefix}{name}".casefold() for name in names}:
-                    words = words[1:]
             reserved = tuple(name.removesuffix(".txt") for name in (
                 RUDE_MESSAGES_FILENAME, RUDE_RESPONSE_FILENAME, NICE_MESSAGES_FILENAME, NICE_RESPONSE_FILENAME,
                 AI_DESCRIPTOR_FILENAME,
             ))
-            terminal = TerminalInvocation(self.confirmation_limits, allow_writes=words[:1] == ['-w'], reserved_files=reserved)
+            terminal = TerminalInvocation(self.confirmation_limits, reserved_files=reserved)
         tools = () if chat_completion else TOOLS + (DISCORD_TOOLS if discord.enabled else ()) + (SELF_TOOLS if discovery else ())
         if terminal:
             tools += (TERMINAL_TOOL,)

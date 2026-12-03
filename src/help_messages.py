@@ -357,9 +357,8 @@ This command has the following flags:
 \tExample: `$prompt -c What is the answer to Life, the Universe, and Everything?`
 * **-f**: Generate a response in the style of an input file.
 \tExample: `$prompt -f dracula`
-* **-w**: Authorize non-destructive edits to virtual files in this server. Put this option first.
-\tExample: `$prompt -w Copy notes to a new file named notes_backup`
-\tOperations that overwrite or delete files still require approval using Discord buttons.'''
+
+In server Responses prompts, ask for virtual file changes in plain language. Destructive changes require the requester's Discord confirmation.'''
 
 PURGE_FULL = \
 '''Delete all messages in a channel older than a given number of days.

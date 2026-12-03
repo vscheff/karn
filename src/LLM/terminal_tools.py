@@ -43,7 +43,6 @@ class EmptyStdin(str):
 @dataclass
 class TerminalInvocation:
     confirmations: ConfirmationLimits
-    allow_writes: bool = False
     reserved_files: tuple = ()
     confirmation_requests: int = 0
     mutation_attempts: int = 0
@@ -266,7 +265,6 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
                     or state.write_bytes + byte_count > MAX_INVOCATION_WRITE_BYTES):
                 raise VirtualFileError("EXECUTION_LIMIT_EXCEEDED", "The invocation's mutation allowance has been used.")
 
-            approval = None
             if destructive or targets & state.invalidated:
                 seconds = min(state.confirmations.timeout, session.remaining_confirmation_wait, session.remaining_lifetime)
                 if seconds <= 0 or state.confirmation_requests >= state.confirmations.max_requests:
@@ -296,9 +294,7 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
                     approval = FileApproval(current, authority)
                     applied, failed, error_type = current.commit(allow_writes=True, authority=authority, approval=approval)
             else:
-                if not state.allow_writes:
-                    raise VirtualFileError("WRITE_PERMISSION_REQUIRED", "Start a prompt with -w to authorize non-destructive file writes.")
-                applied, failed, error_type = files.commit(allow_writes=state.allow_writes, authority=authority)
+                applied, failed, error_type = files.commit(allow_writes=True, authority=authority)
 
             state.mutation_attempts += len(applied) + bool(failed)
             state.write_bytes += sum(len(effect.content) for effect in applied if effect.content is not None)
