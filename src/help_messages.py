@@ -69,8 +69,8 @@ This command has the following flags:
 \tExample: `$comic -l`'''
 
 CP_FULL = \
-'''Copies a file in your server's directory.
-Example: `$cp original_file copied_file
+'''Copies a file in your server's directory byte for byte.
+Use `$cp original_file copied_file` to create a copy.
 
 This command has the following flags:
 * **-n**: Prevents the command from overwriting an existing file.
@@ -476,7 +476,7 @@ This command has the following flags
 This command features pipeline support.'''
 
 TEE_FULL = \
-'''Writes user input into a given text file from your server's directory. By default, this command appends the data to the end of the given file.
+'''Writes text to a file in your server's directory. This command adds a newline to its input, including piped text. It appends to the file by default.
 Example: `tee parody_bands Jon Von Jovi`
 
 This command has the following flags:
