@@ -89,17 +89,27 @@ class MemoryStore:
             row = await cursor.fetchone()
         return MemoryRecord(**row) if row else None
 
-    async def listing(self, audiences, terms, limit, offset):
+    async def listing(self, audiences, terms, limit, offset, *, ranked=False, include_recent=False):
         if not audiences:
             return []
         where, args = visibility(audiences)
+        order = "updated_at DESC, id DESC"
+        patterns = []
         for term in terms:
-            where += " AND content LIKE %s ESCAPE '!'"
             pattern = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-            args.append(f"%{pattern}%")
+            patterns.append(f"%{pattern}%")
+        if patterns:
+            matches = ["(content LIKE %s ESCAPE '!')"] * len(patterns)
+            if not (ranked and include_recent):
+                joiner = " OR " if ranked else " AND "
+                where += f" AND ({joiner.join(matches)})"
+                args.extend(patterns)
+            if ranked:
+                order = f"({' + '.join(matches)}) DESC, {order}"
+                args.extend(patterns)
         async with self.cursor() as (_, cursor):
             await cursor.execute(f"SELECT {FIELDS} FROM Memories WHERE {ACTIVE} AND {where} "
-                                 "ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s",
+                                 f"ORDER BY {order} LIMIT %s OFFSET %s",
                                  (*args, limit + 1, offset))
             return [MemoryRecord(**row) for row in await cursor.fetchall()]
 

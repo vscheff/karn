@@ -20,6 +20,9 @@ MAX_OFFSET = sum(STORAGE_LIMITS.values())
 MAX_ID = (1 << 64) - 1
 MAX_REVISION = (1 << 32) - 1
 GUILD_SOURCES = frozenset((ChannelType.text, ChannelType.news))
+SEARCH_FILLER = frozenset({
+    "a", "about", "an", "are", "do", "for", "have", "is", "my", "of", "remember", "the", "what", "which", "you",
+})
 
 # Obvious credentials are rejected. This check cannot classify confidential natural language.
 SECRET = re.compile(
@@ -104,10 +107,13 @@ def is_private_personal(scope, disclosure):
     return scope == "user" and disclosure == "private"
 
 
-def search_terms(query):
+def search_terms(query, *, ranked=False):
     if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY or "\0" in query:
         raise MemoryOperationError("INVALID_ARGUMENT", f"Supply search text of up to {MAX_QUERY} characters.")
     terms = query.split()
+    if ranked:
+        words = (term.strip('.,;:!?()[]{}"').lower() for term in terms)
+        terms = list(dict.fromkeys(word for word in words if word and word not in SEARCH_FILLER)) or terms
     if len(terms) > 10:
         raise MemoryOperationError("INVALID_ARGUMENT", "Use up to ten search terms.")
     return terms
@@ -285,15 +291,17 @@ class MemoryService:
             raise missing_memory()
         return row
 
-    async def listing(self, access, *, scope=None, limit=None, offset=None, query=None):
+    async def listing(self, access, *, scope=None, limit=None, offset=None, query=None, ranked=False,
+                      include_recent=False):
         scope = scope_filter(scope)
         limit = DEFAULT_PAGE if limit is None else limit
         offset = 0 if offset is None else offset
         if (type(limit) is not int or not 1 <= limit <= MAX_PAGE
                 or type(offset) is not int or not 0 <= offset <= MAX_OFFSET):
             raise MemoryOperationError("INVALID_ARGUMENT", f"Use a limit of 1–{MAX_PAGE} and an offset of 0–{MAX_OFFSET}.")
-        terms = search_terms(query) if query is not None else ()
-        return await self.store.listing(access.audiences(scope), terms, limit, offset)
+        terms = search_terms(query, ranked=ranked) if query is not None else ()
+        return await self.store.listing(access.audiences(scope), terms, limit, offset, ranked=ranked,
+                                        include_recent=include_recent)
 
     async def prepare(self, access, action, *, value=None, expected_revision=None, scope=None, content=None,
                       disclosure=None, expires_at=None, clear_expiration=False, direct=False, prior=None):

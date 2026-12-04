@@ -37,11 +37,15 @@ class ScratchStore:
         row = self.rows.get(row_id)
         return row if row and any(audience.allows(row) for audience in audiences) else None
 
-    async def listing(self, audiences, terms, limit, offset):
-        rows = [row for row in self.rows.values() if any(audience.allows(row) for audience in audiences)
-                and all(term.casefold() in row.content.casefold() for term in terms)]
-        rows.sort(key=lambda row: (row.updated_at, row.id), reverse=True)
-        return rows[offset:offset + limit + 1]
+    async def listing(self, audiences, terms, limit, offset, *, ranked=False, include_recent=False):
+        rows = [(row, sum(term.casefold() in row.content.casefold() for term in terms))
+                for row in self.rows.values() if any(audience.allows(row) for audience in audiences)]
+        if ranked and terms:
+            rows = [(row, matches) for row, matches in rows if matches or include_recent]
+        else:
+            rows = [(row, matches) for row, matches in rows if matches == len(terms)]
+        rows.sort(key=lambda item: (item[1], item[0].updated_at, item[0].id), reverse=True)
+        return [row for row, _ in rows[offset:offset + limit + 1]]
 
     async def create(self, access, plan):
         if self.fail:
@@ -286,6 +290,54 @@ class MemoryToolTests(PromptTestCase):
         stranger = self.context_for(self.message(SimpleNamespace(id=23, bot=False, display_name="Sam"), question.content))
         result = await self.invoke_tool(stranger, self.session(stranger), "search_memories", query)
         self.assertEqual(result.data["memories"], [])
+
+    async def test_separate_preferences_are_saved_and_discoverable_in_a_topic_question(self):
+        python = "I prefer Python for personal programming projects"
+        postgres = "I prefer PostgreSQL for new database projects"
+        dark_mode = "I prefer dark-mode interfaces."
+        self.ctx.message.content = self.ctx.message.clean_content = (
+            f"Karn Remember that {python}, that {postgres}, and that {dark_mode}"
+        )
+        self.sdk.responses.create.side_effect = [
+            response(call("save_memory", dumps(self.save_arguments(f"{python}.")), "python"),
+                     call("save_memory", dumps(self.save_arguments(f"{postgres.lower()}.")), "postgres"),
+                     call("save_memory", dumps(self.save_arguments(dark_mode)), "dark-mode"),
+                     response_id="save-preferences"),
+            response(text="I'll remember those preferences."),
+        ]
+        with patch("src.Cogs.AI.send_tts_if_in_vc", new_callable=AsyncMock):
+            await self.cog.make_llm_request(self.ctx)
+        saved = [loads(item["output"]) for item in self.sdk.responses.create.await_args.kwargs["input"]]
+        self.assertEqual([item["side_effect"] for item in saved], ["completed"] * 3)
+        self.assertEqual([row.content for row in self.store.rows.values()], [python, postgres, dark_mode])
+        self.assertEqual(len({item["data"]["memory_id"] for item in saved}), 3)
+
+        await self.record(self.dm_context("$memory add"), "Private programming preference", disclosure="private")
+        stranger = SimpleNamespace(id=23, bot=False, display_name="Sam")
+        await self.record(self.dm_context("$memory add", author=stranger), "Someone else's programming preferences")
+        other_channel = copy(self.channel)
+        other_channel.id = 32
+        self.channels[other_channel.id] = other_channel
+        self.guild.channels.append(other_channel)
+        question = self.message(self.author, "Karn What do you remember about my programming preferences?", message_id=42)
+        question.channel = other_channel
+        ctx = self.context_for(question)
+        query = {"query": "programming preferences", "scope": "user", "limit": None, "offset": None}
+        self.sdk.responses.create.side_effect = [
+            response(call("search_memories", dumps(query), "search"), response_id="find-preferences"),
+            response(text="You prefer Python for personal projects and PostgreSQL for new databases."),
+        ]
+        await self.cog.make_llm_request(ctx)
+        found = loads(self.sdk.responses.create.await_args.kwargs["input"][0]["output"])["data"]
+        self.assertEqual([item["content"] for item in found["memories"]], [python, dark_mode, postgres])
+        self.assertTrue(found["may_include_recent_candidates"])
+
+        ctx.message.content = "Karn Forget my dark-mode preference."
+        deleted = await self.invoke_tool(ctx, self.session(ctx), "delete_memory",
+                                         {"memory_id": saved[2]["data"]["memory_id"], "expected_revision": 1})
+        self.assertTrue(deleted.success)
+        self.assertNotIn(int(saved[2]["data"]["memory_id"]), self.store.rows)
+        self.assertEqual([row.content for row in self.store.rows.values()][:2], [python, postgres])
 
     async def test_plain_dm_without_recipient_metadata_lists_and_recalls_private_memories(self):
         await self.conventional(self.ctx, "add --disclosure private -- I enjoy longer board games.")

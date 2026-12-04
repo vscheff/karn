@@ -153,6 +153,27 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(replacement["memory_id"], first_id)
             self.assertEqual(await self.sql("SELECT id FROM Memories WHERE id = %s", (int(first_id),)), [])
 
+    async def test_ranked_recall_prefers_keyword_overlap_and_pages_only_visible_memories(self):
+        await self.store.initialize()
+        python = "I prefer Python for personal programming projects"
+        go = "I use Go for work programming"
+        postgres = "I prefer PostgreSQL for new database projects"
+        for content in (python, go, postgres):
+            await self.save(self.guild, content)
+        await self.save(self.dm, "My private Python programming preferences", disclosure="private")
+        await self.save(self.other, "Someone else's Python programming preferences")
+
+        query = "What do you remember about my Python programming preferences?"
+        self.assertFalse(await self.service.listing(self.foreign_guild, scope="user", query="programming preferences"))
+        ranked = await self.service.listing(self.foreign_guild, scope="user", query=query, ranked=True)
+        self.assertEqual([row.content for row in ranked], [python, go])
+        first = await self.service.listing(self.foreign_guild, scope="user", query=query, ranked=True,
+                                           include_recent=True, limit=1)
+        tail = await self.service.listing(self.foreign_guild, scope="user", query=query, ranked=True,
+                                          include_recent=True, limit=2, offset=1)
+        self.assertEqual([row.content for row in first], [python, go])
+        self.assertEqual([row.content for row in tail], [go, postgres])
+
     async def test_revision_edits_deletion_and_atomic_concurrency(self):
         await self.store.initialize()
         saved, _ = await self.save(self.dm, "Favorite tool is Ruby.",

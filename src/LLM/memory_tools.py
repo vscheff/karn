@@ -41,6 +41,9 @@ CONVERSATION_AUDIENCE = re.compile(r"\bfor (?:this|the|our) (?:whole |entire )?(
 PRIVATE_REQUEST = re.compile(r"\b(?:privately|DM[- ]only|only in (?:our |a )?DMs?|between us)\b", re.I)
 PRIVATE_SUFFIX = re.compile(
     r"\b(?:as a private memory|only in (?:our |a )?DMs?|keep (?:it|this|that) (?:just )?between us)[.!?]?\s*$", re.I)
+RECALL_OVERVIEW = re.compile(
+    r"\b(?:what|which)\b[^.!?\n]*\b(?:(?:do )?you (?:remember|recall)|(?:have|did) you (?:saved?|stored?|remember(?:ed)?))\b",
+    re.I)
 DISCLOSURE_REQUEST = re.compile(
     r"^(?:make|mark|set|change|update|edit)\b.*\bmemor(?:y|ies)(?:\s+#?\d+)?\s+"
     r"(?:(?:disclosure|visibility)\s+)?(?:to\s+|as\s+)?(?:be\s+)?(private|public|guild-restricted)\b", re.I)
@@ -52,6 +55,7 @@ class MemoryInvocation:
     prompt: str = field(repr=False)
     intents: frozenset = frozenset()
     requested_audiences: frozenset = frozenset()
+    recall_overview: bool = False
     personal_revisions: dict = field(default_factory=dict, repr=False)
     mutations: int = 0
     result_bytes: int = 0
@@ -89,7 +93,8 @@ class MemoryInvocation:
         if "save" in intents and PRIVATE_SUFFIX.search(request_text):
             audiences.add(AUDIENCES["private"])
         source_text = body if intents & {"save", "update"} else unquoted
-        return cls(service, source_text, frozenset(intents), frozenset(audiences))
+        return cls(service, source_text, frozenset(intents), frozenset(audiences),
+                   recall_overview=bool(RECALL_OVERVIEW.search(request_text)))
 
     def summary(self):
         return {"mutations": self.mutations, "result_bytes": self.result_bytes, "restricted": self.restricted,
@@ -171,7 +176,10 @@ async def read_memories(session, execution, *, can_continue, scope=None, limit=N
             rows = [row]
             metrics.update(scope=row.scope, memory_id=str(row.id))
         else:
-            rows = await state.service.listing(access, scope=scope, limit=limit, offset=offset, query=query)
+            ranked = query is not None
+            include_recent = ranked and scope == "user" and state.recall_overview
+            rows = await state.service.listing(access, scope=scope, limit=limit, offset=offset, query=query,
+                                               ranked=ranked, include_recent=include_recent)
             await check_memory_results(destination, rows)
             page_size = DEFAULT_PAGE if limit is None else limit
             results = []
@@ -187,6 +195,8 @@ async def read_memories(session, execution, *, can_continue, scope=None, limit=N
             has_more = len(rows) > len(results)
             data = {"memories": results, "returned_count": len(results), "has_more": has_more,
                     "truncated": truncated, "next_offset": (offset or 0) + len(results) if has_more else None}
+            if include_recent:
+                data["may_include_recent_candidates"] = True
             rows = rows[:len(results)]
         finish_read(session, data, rows)
         metrics["count"] = len(rows)
@@ -209,6 +219,17 @@ def allows_mutation(state, action, arguments):
             and state.personal_revisions.get(arguments["value"]) == arguments["expected_revision"])
 
 
+def source_excerpt(prompt, content, *, personal_save):
+    if content in prompt:
+        return content
+    # A standalone fact may have been separated by a comma in the original sentence.
+    if personal_save and (phrase := content.rstrip(".,;").rstrip()):
+        match = re.search(rf"(?<!\w){re.escape(phrase)}(?=$|[\s.,;:!?)\]])", prompt, re.I)
+        if match:
+            return match.group()
+    return None
+
+
 async def mutate_memory(session, execution, action, *, can_continue, **arguments):
     result, state = execution.result, session.memory
     if not available(session):
@@ -228,9 +249,14 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
         automatic_edit = action == "update" and action not in state.intents
         if arguments.get("content") is not None:
             content = memory_text(arguments["content"])
-            arguments["direct"] = content in state.prompt.replace("\r\n", "\n").replace("\r", "\n")
-            if not arguments["direct"] and (action == "save" or automatic_edit or session.discord.retrieved_data or state.read_content):
-                raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Use exact text from the triggering message for this memory.")
+            prompt = state.prompt.replace("\r\n", "\n").replace("\r", "\n")
+            personal_save = action == "save" and (arguments["scope"], arguments["disclosure"]) in PERSONAL_AUDIENCES
+            excerpt = source_excerpt(prompt, content, personal_save=personal_save)
+            arguments["direct"] = excerpt is not None
+            if excerpt is not None:
+                arguments["content"] = excerpt
+            elif action == "save" or automatic_edit or session.discord.retrieved_data or state.read_content:
+                raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Copy the fact's original words from the triggering message.")
         plan = await prepare_memory(state.service, session.discord, action, **arguments)
         metrics["scope"] = plan.scope
         if plan.before:
@@ -282,13 +308,14 @@ def tool(name, description, schema, handler, *, action=None):
 
 
 MEMORY_TOOLS = (
-    tool("search_memories", "Search accessible persistent memories using case-insensitive keywords.",
-         {"query": text("Words to match", MAX_QUERY, required=True), **PAGE}, read_memories),
+    tool("search_memories", "Rank accessible memories by keyword overlap. Broad questions about personal memories can also return recent candidates. Check relevance before using them.",
+         {"query": text("Distinctive keywords about the requested topic", MAX_QUERY, required=True), **PAGE}, read_memories),
     tool("list_memories", "List accessible persistent memories in update order.", PAGE, read_memories),
     tool("get_memory", "Read one accessible memory and its current revision.", {"memory_id": IDENTIFIER},
          lambda session, execution, memory_id, *, can_continue: read_memories(session, execution, value=memory_id, can_continue=can_continue)),
-    tool("save_memory", "Save a durable detail for the requester across their conversations, or for an audience they request.",
-         {"content": {**CONTENT, "type": "string"}, "scope": text("Memory scope", 10, required=True, choices=SCOPES),
+    tool("save_memory", "Save one independently manageable fact, preference, or decision. Call once for each separate fact the user supplies.",
+         {"content": text("Original wording of one fact from the triggering message", MAX_CONTENT, required=True),
+          "scope": text("Memory scope", 10, required=True, choices=SCOPES),
           "disclosure": DISCLOSURE, "expires_at": EXPIRATION}, partial(mutate_memory, action="save"), action="save"),
     tool("update_memory", "Correct one accessible memory at its current revision, including a clear correction to a personal detail just retrieved.",
          {"memory_id": IDENTIFIER, "expected_revision": REVISION, "content": CONTENT, "disclosure": DISCLOSURE,
