@@ -539,6 +539,90 @@ class MemoryToolTests(PromptTestCase):
         self.cog.agent.client.compose_memory.assert_not_awaited()
         self.assertFalse(self.store.rows)
 
+    async def test_guild_save_scope_survives_prompt_options_addresses_and_typographic_hyphens(self):
+        evidence = "this is BDUB's server."
+        prompt = f"Save a guild-wide memory that {evidence}"
+        variants = (prompt, f"Karn: {prompt}", f"<@!{self.bot_user.id}>: {prompt}", f"$prompt -w {prompt}",
+                    f"$prompt -w Karn: {prompt}", prompt.replace("guild-wide", "guild\u2011wide"),
+                    prompt.replace("guild-wide", "guildwide"),
+                    f"Karn create a guild-wide memory stating that {evidence}")
+        for text in variants:
+            with self.subTest(prompt=text):
+                self.ctx.message.content = text
+                session = self.session(self.ctx)
+                save = next(tool for tool in session.tools if tool.name == "save_memory").definition(session)
+                self.assertEqual(save["parameters"]["properties"]["scope"]["enum"], ["guild"])
+                self.assertEqual(session.memory.summary()["requested_audiences"], [("guild", "guild")])
+                refused = await self.invoke_tool(self.ctx, session, "save_memory", self.save_arguments(evidence))
+                self.assertEqual(refused.error["code"], "MEMORY_INTENT_REQUIRED")
+        self.cog.agent.client.compose_memory.assert_not_awaited()
+        self.assertFalse(self.store.rows)
+
+    async def test_slash_prompt_guild_save_rejects_personal_fallback_and_saves_the_guild_row(self):
+        self.ctx.message.content = self.ctx.message.clean_content = ""
+        self.ctx.interaction = SimpleNamespace(id=self.ctx.message.id)
+        self.members[self.author.id].guild_permissions = Permissions(manage_guild=True)
+        evidence = "this is BDUB's server."
+        stored = "This server belongs to BDUB."
+        self.sdk.responses.create.side_effect = [
+            response(call("save_memory", dumps(self.save_arguments(evidence)), "personal"), response_id="first"),
+            response(call("save_memory", dumps(self.save_arguments(evidence, scope="guild")), "guild"), response_id="second"),
+            response(text=dumps({"content": stored}), response_id="draft"),
+            response(text="I saved that for the server."),
+        ]
+        with patch.object(self.cog.agent.client, "compose_memory", self.compose_memory), \
+                patch("src.Cogs.AI.send_tts_if_in_vc", new_callable=AsyncMock):
+            await self.prompt(inp_prompt=f"-w Save a guild\u2011wide memory that {evidence}")
+        first, retry, drafted, continued = [item.kwargs for item in self.sdk.responses.create.await_args_list]
+        definition = next(tool for tool in first["tools"] if tool.get("name") == "save_memory")
+        self.assertEqual(definition["parameters"]["properties"]["scope"]["enum"], ["guild"])
+        rejected = loads(retry["input"][0]["output"])
+        self.assertEqual((rejected["error"]["code"], rejected["side_effect"]), ("MEMORY_INTENT_REQUIRED", "none"))
+        self.assertEqual(loads(drafted["input"]), {"scope": "guild", "evidence": evidence})
+        saved = loads(continued["input"][0]["output"])
+        self.assertEqual(saved["side_effect"], "completed")
+        row, = self.store.rows.values()
+        self.assertEqual((row.scope, row.owner_id, row.content), ("guild", self.guild.id, stored))
+
+    async def test_create_a_global_memory_checks_ownership_and_requires_a_dm(self):
+        evidence = "the user Example, known as Test User, is your creator."
+        prompt = f"Karn create a global memory stating that {evidence}"
+        self.ctx.message.content = prompt
+        self.bot.owner_id = self.author.id
+        state = self.session(self.ctx)
+        save = next(tool for tool in state.tools if tool.name == "save_memory").definition(state)
+        self.assertEqual(save["parameters"]["properties"]["scope"]["enum"], ["global"])
+        self.assertEqual(state.memory.requested_audiences, {("global", "public")})
+        personal = await self.invoke_tool(self.ctx, state, "save_memory", self.save_arguments(evidence))
+        self.assertEqual(personal.error["code"], "MEMORY_INTENT_REQUIRED")
+
+        arguments = self.save_arguments(evidence, scope="global")
+        in_server = await self.invoke_tool(self.ctx, state, "save_memory", arguments)
+        self.assertEqual(in_server.error, {"code": "PERMISSION_DENIED",
+                                           "message": "Supply global memory text in a DM with Karn."})
+        self.assertEqual(state.discord.discord_requests["memory_owner"], 1)
+        other = self.dm_context(prompt, author=SimpleNamespace(id=22, bot=False, display_name="Other"))
+        nonowner = await self.invoke_tool(other, self.session(other), "save_memory", arguments)
+        self.assertEqual(nonowner.error, {"code": "PERMISSION_DENIED",
+                                          "message": "Global memories are managed by the application owner."})
+        self.cog.agent.client.compose_memory.assert_not_awaited()
+        self.assertFalse(self.store.rows)
+
+        dm = self.dm_context(prompt)
+        stored = "Karn was created by Example, also known as Test User."
+        self.sdk.responses.create.side_effect = [
+            response(call("save_memory", dumps(arguments), "global"), response_id="save"),
+            response(text=dumps({"content": stored}), response_id="draft"),
+            response(text="I saved that as a global memory."),
+        ]
+        with patch.object(self.cog.agent.client, "compose_memory", self.compose_memory):
+            await self.cog.make_llm_request(dm)
+        saved = loads(self.sdk.responses.create.await_args.kwargs["input"][0]["output"])
+        self.assertEqual(saved["side_effect"], "completed")
+        row, = self.store.rows.values()
+        self.assertEqual((row.scope, row.disclosure, row.owner_id, row.source_guild_id, row.content),
+                         ("global", "public", 0, None, stored))
+
     async def test_guild_convention_terms_need_to_describe_the_requested_audience(self):
         self.ctx.message.content = "Karn Could you record this as a server-wide rule: We play on Sundays."
         self.assertEqual(self.session(self.ctx).memory.requested_audiences, {("guild", "guild")})
@@ -548,6 +632,7 @@ class MemoryToolTests(PromptTestCase):
             "Remember server-wide outages are more disruptive.",
             "Remember my plan to propose Sundays as a guild-wide convention.",
             'Explain the phrase "Remember as a guild-wide convention that we play on Sundays."',
+            "> Save a guild\u2011wide memory that we play on Sundays.",
         )
         for prompt in ordinary:
             with self.subTest(prompt=prompt):

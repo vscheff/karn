@@ -17,8 +17,9 @@ from src.memory import DEFAULT_DISCLOSURE, DEFAULT_PAGE, DISCLOSURES, MAX_CONTEN
 MAX_MUTATIONS = 10
 MAX_RESULT_BYTES = 20 * 1024
 MAX_INVOCATION_BYTES = 64 * 1024
+SAVE_VERBS = "save|store|add|create|record|put|keep|share"
 INTENTS = (
-    ("save", re.compile(r"^(?:remember\b|(?:save|store|add|record|put|keep|share)\b.*\bmemor(?:y|ies)\b)", re.I)),
+    ("save", re.compile(rf"^(?:remember\b|(?:{SAVE_VERBS})\b.*\bmemor(?:y|ies)\b)", re.I)),
     ("update", re.compile(r"^(?:update|edit|correct|change|revise|make|mark|set)\b.*\bmemor(?:y|ies)\b", re.I)),
     ("delete", re.compile(r"^(?:forget\b|stop remembering\b|(?:delete|remove)\b.*\bmemor(?:y|ies)\b)", re.I)),
 )
@@ -36,12 +37,13 @@ AUDIENCES = {
 }
 PERSONAL_AUDIENCES = {AUDIENCES["private"], AUDIENCES["public"]}
 SCOPE_REQUEST = re.compile(
-    r"(?:^(?:save|store|add|record|put|keep|share)\s+|\b(?:as|in|to)\s+)(?:(?:a|the|our|this)\s+)?"
+    rf"(?:^(?:{SAVE_VERBS})\s+|\b(?:as|in|to)\s+)(?:(?:a|the|our|this)\s+)?"
     r"(private|public|guild-restricted|channel|thread|guild|server|global) memor(?:y|ies)\b", re.I)
 GUILD_SAVE_REQUEST = re.compile(
-    r"^(?:remember|save|store|add|record|put|keep|share)\s+(?:(?:this|that|it)\s+)?(?:"
-    r"(?:as\s+)?(?:(?:a|the|our|this)\s+)?(?:guild|server)(?:[- ]wide)?\s+(?:conventions?|rules?|polic(?:y|ies)|memor(?:y|ies))"
-    r"|(?:guild|server)[- ]wide"
+    rf"^(?:remember|{SAVE_VERBS})\s+(?:(?:this|that|it)\s+)?(?:"
+    r"(?:as\s+)?(?:(?:a|the|our|this)\s+)?(?:guild|server)(?:[-\u2010-\u2015\s]?wide)?"
+    r"\s+(?:conventions?|rules?|polic(?:y|ies)|memor(?:y|ies))"
+    r"|(?:guild|server)[-\u2010-\u2015\s]?wide"
     r"|for\s+(?:everyone\s+(?:in|on)\s+)?(?:this|the|our)\s+(?:(?:whole|entire)\s+)?(?:guild|server))\b", re.I)
 CONVERSATION_AUDIENCE = re.compile(r"\bfor (?:this|the|our) (?:whole |entire )?(channel|thread|guild|server)\s*[.!?]?$", re.I)
 PRIVATE_REQUEST = re.compile(r"\b(?:privately|DM[- ]only|only in (?:our |a )?DMs?|between us)\b", re.I)
@@ -79,7 +81,9 @@ class MemoryInvocation:
         words = body.split(None, 1)
         if prefix and words and words[0].casefold() in {f"{prefix}{name}".casefold() for name in aliases}:
             body = words[1] if len(words) > 1 else ""
-        body = re.sub(rf"^(?:<@!?{bot_id}>|Karn\b)[,\s]+", "", body, count=1, flags=re.I)
+        # Strip the legacy prompt option and the address before interpreting the request.
+        body = re.sub(rf"^(?:-w\s+)*(?:(?:<@!?{bot_id}>|Karn\b)[,:\s]+)?(?:-w\s+)*", "", body,
+                      count=1, flags=re.I)
         intents, audiences = set(), set()
         # The separator keeps words on opposite sides of a quote from matching one excerpt.
         unquoted = QUOTED_TEXT.sub("\0", body)
@@ -87,7 +91,8 @@ class MemoryInvocation:
         for clause in re.split(r"(?<=[.!?;])\s+|\n+", request_text):
             request = REQUEST_PREFIX.sub("", clause.lstrip(), count=1)
             # Separate an explicit audience label from the fact being supplied.
-            header = re.split(r"\s+that(?!\s+(?:as|for|in)\b)\s+|:\s+|\s+--\s+", request, maxsplit=1, flags=re.I)[0]
+            header = re.split(r"\s+(?:(?:stating|saying)\s+)?that(?!\s+(?:as|for|in)\b)\s+|:\s+|\s+--\s+",
+                              request, maxsplit=1, flags=re.I)[0]
             guild_save = GUILD_SAVE_REQUEST.fullmatch(header.rstrip(" ,.!?"))
             action = "save" if guild_save else next((action for action, pattern in INTENTS if pattern.match(request)), None)
             if action:
@@ -108,6 +113,7 @@ class MemoryInvocation:
 
     def summary(self):
         return {"mutations": self.mutations, "result_bytes": self.result_bytes, "restricted": self.restricted,
+                "requested_audiences": sorted(self.requested_audiences),
                 "outcomes": dict(self.outcomes)}
 
 
