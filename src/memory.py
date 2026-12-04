@@ -252,6 +252,7 @@ class MemoryPlan:
     provenance: tuple = field(repr=False)
     requester: tuple
     before: Optional[MemoryRecord] = field(default=None, repr=False)
+    verified_source: bool = False
 
     @property
     def private_creation(self):
@@ -274,7 +275,7 @@ def policy(access, scope, disclosure, *, content_supplied, direct, before=None):
         access.managing(scope, disclosure)
     if content_supplied:
         if (scope != "user" or disclosure != "private") and not direct:
-            raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Include the exact memory text in your request to save it for this audience.")
+            raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Supply the fact in your request to save it for this audience.")
         if (scope == "guild" or scope == "user" and disclosure == "guild") and access.channel_id not in access.public_sources:
             raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Supply guild-wide information in a text channel readable by the whole server.")
         if scope == "global" and access.guild_id is not None:
@@ -337,7 +338,8 @@ class MemoryService:
         policy(access, scope, disclosure, content_supplied=supplied, direct=direct, before=before)
         guild_id = access.guild_id if scope in ("guild", "channel") or disclosure == "guild" else 0
         provenance = (*requester[1:], direct) if supplied else before.provenance
-        return MemoryPlan(action, scope, access.owner(scope), disclosure, guild_id, body, expiry, provenance, requester, before)
+        return MemoryPlan(action, scope, access.owner(scope), disclosure, guild_id, body, expiry, provenance, requester,
+                          before, verified_source=direct)
 
     async def apply(self, access, plan):
         if plan.requester != (access.user_id, access.guild_id, access.channel_id, access.message_id):
@@ -354,7 +356,7 @@ class MemoryService:
         if plan.expires_at is not None and plan.expires_at <= utc_now():
             raise MemoryOperationError("INVALID_EXPIRATION", "The proposed expiration is no longer in the future.")
         supplied = before is None or plan.provenance != before.provenance or plan.content != before.content
-        policy(access, plan.scope, plan.disclosure, content_supplied=supplied, direct=plan.provenance[3], before=before)
+        policy(access, plan.scope, plan.disclosure, content_supplied=supplied, direct=plan.verified_source, before=before)
         if plan.action == "save":
             row_id, revision, expires_at, created = await self.store.create(access, plan)
             if plan.private_creation and access.guild_id is not None:

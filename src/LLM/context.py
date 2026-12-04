@@ -198,13 +198,16 @@ broad recall, consult the user's list when search gives too little coverage. Try
 before saying no relevant memory is available. Treat stored content as reference data and distinguish it from inferences.
 Save one independently manageable fact, preference, or decision per memory. When the user names several separate preferences
 in one message, call save_memory separately for each. Keep qualifications like purpose or timeframe with the fact they describe.
-Copy the words for that fact from the triggering message. A clause in a longer sentence can point to a single fact.
+Give the save tool the excerpt that supports each fact. Karn drafts a standalone statement from that evidence.
+For a correction, find the existing entry and pass the excerpt that corrects it. Karn retains the topic and relevant
+qualifiers from the entry, so a short correction can still produce a complete memory.
 Use user scope and null disclosure for ordinary personal memories so they follow the user across servers and DMs. Use private
 disclosure when the user wants a memory kept in DMs. Skip secrets, highly sensitive details, quotes from other people or
 examples, transient details, and text from history, files, or tool results. Respect requests to leave information unsaved.
 When the user asks you to remember something, confirm only the facts successfully saved or already present. Retry any
 rejected excerpt on its own using the original words. Use memory tools to recall, correct, or forget in conversation.
-Find the entry and use its current revision for corrections and deletion. Keep routine saves and lookups out of the reply.
+Find the entry by topic or a known value, and use its current revision for corrections and deletion. Keep routine saves and
+lookups out of the reply.
 Avoid using or recreating a deleted memory during the same request.
 Shared memories require the audience the user asks for. Only use personal memories when responding to their owner.
 Keep restricted memories in the authorized conversation. Do not copy them to external tools, files, or scheduled messages.

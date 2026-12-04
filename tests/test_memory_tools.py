@@ -90,6 +90,8 @@ class MemoryToolTests(PromptTestCase):
         self.bot.tree.add_command(self.cog.generate_menu)
         self.store = ScratchStore()
         self.service = self.cog.memory_service = MemoryService(self.store)
+        self.compose_memory = self.cog.agent.client.compose_memory
+        self.cog.agent.client.compose_memory = AsyncMock(side_effect=lambda session, evidence, **kwargs: evidence)
         self.manager = Memory(self.service, self.cog.discord_settings)
         await self.bot.add_cog(self.cog)
         await self.bot.add_cog(self.manager)
@@ -117,7 +119,8 @@ class MemoryToolTests(PromptTestCase):
     def session(self, ctx):
         scope = self.scope(ctx)
         memory = MemoryInvocation.from_prompt(self.service, ctx.message.content, prefix="$",
-                                              aliases=("prompt", "chat", "promt"), bot_id=self.bot_user.id)
+                                              aliases=("prompt", "chat", "promt"), bot_id=self.bot_user.id,
+                                              compose=self.cog.agent.client.compose_memory)
         terminal = TerminalInvocation(ConfirmationLimits()) if scope.guild_id else None
         return AgentSession(ctx.author.id, scope.guild_id, ctx.channel.id, ctx.message.id, "gpt-6-luna",
                             discord=scope, memory=memory, terminal=terminal,
@@ -339,6 +342,71 @@ class MemoryToolTests(PromptTestCase):
         self.assertNotIn(int(saved[2]["data"]["memory_id"]), self.store.rows)
         self.assertEqual([row.content for row in self.store.rows.values()][:2], [python, postgres])
 
+    async def test_composed_memory_keeps_its_subject_when_the_user_corrects_the_value(self):
+        original = "my favorite board game is Terraforming Mars."
+        stored = "The user's favorite board game is Terraforming Mars."
+        self.ctx.message.content = self.ctx.message.clean_content = f"Karn Remember that {original}"
+        unrelated = self.message(self.author, "My unrelated preference is iced coffee.", message_id=40)
+        self.history_messages = [unrelated, self.ctx.message]
+        self.sdk.responses.create.side_effect = [
+            response(call("save_memory", dumps(self.save_arguments(original)), "save"), response_id="save"),
+            response(text=dumps({"content": stored}), response_id="draft"),
+            response(text="I'll remember that."),
+        ]
+        with patch.object(self.cog.agent.client, "compose_memory", self.compose_memory), \
+                patch("src.Cogs.AI.send_tts_if_in_vc", new_callable=AsyncMock):
+            await self.cog.make_llm_request(self.ctx)
+        asked, composed, continued = [item.kwargs for item in self.sdk.responses.create.await_args_list]
+        self.assertIn(unrelated.content, str(asked["input"]))
+        self.assertEqual(loads(composed["input"]), {"scope": "user", "evidence": original})
+        self.assertNotIn("previous_response_id", composed)
+        self.assertNotIn("tools", composed)
+        self.assertFalse(composed["store"])
+        self.assertEqual(continued["previous_response_id"], "save")
+        row, = self.store.rows.values()
+        self.assertEqual(row.content, stored)
+
+        correction = "It's actually Mage Knight now."
+        updated = "The user's favorite board game is Mage Knight."
+        dm = self.dm_context(f"Update your memory about my favorite board game. {correction}")
+        query = {"query": "favorite board game", "scope": "user", "limit": None, "offset": None}
+        self.history_messages = [dm.message]
+        self.sdk.responses.create.reset_mock()
+        self.sdk.responses.create.side_effect = [
+            response(call("search_memories", dumps(query), "find"), response_id="find"),
+            response(call("update_memory",
+                          dumps({"memory_id": str(row.id), "expected_revision": row.revision, "content": correction,
+                                 "disclosure": None, "expires_at": None, "clear_expiration": False}), "edit"),
+                     response_id="edit"),
+            response(text=dumps({"content": updated}), response_id="draft-edit"),
+            response(text="Your favorite board game is now Mage Knight."),
+        ]
+        with patch.object(self.cog.agent.client, "compose_memory", self.compose_memory):
+            await self.cog.make_llm_request(dm)
+        composed, continued = [item.kwargs for item in self.sdk.responses.create.await_args_list[-2:]]
+        self.assertEqual(loads(composed["input"]), {"scope": "user", "evidence": correction,
+                                                   "existing_memory": stored, "current_request": dm.message.content})
+        self.assertEqual(continued["previous_response_id"], "edit")
+        updated_row, = self.store.rows.values()
+        self.assertEqual((updated_row.id, updated_row.revision, updated_row.content), (row.id, 2, updated))
+        found = await self.invoke_tool(self.ctx, self.session(self.ctx), "search_memories", query)
+        self.assertEqual([entry["content"] for entry in found.data["memories"]], [updated])
+
+    async def test_memory_composition_failure_and_request_limit_leave_the_store_untouched(self):
+        dm = self.dm_context("$prompt Remember that I like board games.")
+        arguments = self.save_arguments("I like board games.")
+        with patch.object(self.cog.agent.client, "compose_memory", self.compose_memory):
+            session = self.session(dm)
+            self.sdk.responses.create.return_value = response(text=dumps({"content": None}))
+            failed = await self.invoke_tool(dm, session, "save_memory", arguments)
+            self.assertEqual(failed.error["code"], "MEMORY_COMPOSITION_FAILED")
+            self.assertEqual(session.request_count, 1)
+            session.request_count = session.limits.max_requests - 1
+            limited = await self.invoke_tool(dm, session, "save_memory", arguments)
+            self.assertEqual(limited.error["code"], "EXECUTION_LIMIT_EXCEEDED")
+            self.sdk.responses.create.assert_awaited_once()
+        self.assertFalse(self.store.rows)
+
     async def test_plain_dm_without_recipient_metadata_lists_and_recalls_private_memories(self):
         await self.conventional(self.ctx, "add --disclosure private -- I enjoy longer board games.")
         dm = self.dm_context("$memory list")
@@ -511,6 +579,14 @@ class MemoryToolTests(PromptTestCase):
         dm = self.dm_context("$memory show")
         self.assertIn("Guild-only memory", await self.conventional(dm, f"show {value}"))
         self.assertIn("supplied directly", await self.conventional(dm, f"edit {value} 2 --disclosure public"))
+        dm.message.content = "Karn Update my memory. It now uses the new rules."
+        with patch.object(self.cog.agent.client, "compose_memory", new=AsyncMock(return_value="Guild-only memory with the new rules.")):
+            updated = await self.invoke_tool(dm, self.session(dm), "update_memory",
+                                             {"memory_id": value, "expected_revision": 2, "content": "It now uses the new rules.",
+                                              "disclosure": None, "expires_at": None, "clear_expiration": False})
+        self.assertEqual(updated.side_effect, "completed")
+        self.assertFalse(self.store.rows[int(value)].source_direct)
+        self.assertIn("supplied directly", await self.conventional(dm, f"edit {value} 3 --disclosure public"))
         self.assertIn("credentials", await self.conventional(dm, "add -- api_key=disposable-test-secret"))
 
     async def test_private_thread_checks_live_membership_and_excludes_the_parent_channel(self):
@@ -555,6 +631,7 @@ class MemoryToolTests(PromptTestCase):
         answer = await self.invoke_tool(ctx, session, "save_memory", self.save_arguments(inject))
         self.assertEqual(answer.error["code"], "UNVERIFIED_PROVENANCE")
         self.assertEqual(len(self.store.rows), 1)
+        self.cog.agent.client.compose_memory.assert_not_awaited()
 
     async def test_public_memory_can_coexist_with_web_search_but_cannot_write_guild_files(self):
         dm = self.dm_context("$memory add")

@@ -366,7 +366,8 @@ class AI(Cog):
         if self.memory_service and not chat_completion and prompted and not trigger.author.bot:
             prefix = (getattr(ctx, "prefix", None) or "$") if inp_prompt is None else None
             memory = MemoryInvocation.from_prompt(self.memory_service, prompt_text, prefix=prefix,
-                                                  aliases=(self.prompt.name, *self.prompt.aliases), bot_id=self.bot.user.id)
+                                                  aliases=(self.prompt.name, *self.prompt.aliases), bot_id=self.bot.user.id,
+                                                  compose=self.agent.client.compose_memory)
             tools += MEMORY_TOOLS
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
                                channel_id=ctx.channel.id, message_id=trigger.id, model=MODEL,

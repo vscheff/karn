@@ -1,8 +1,9 @@
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from json import dumps
 import re
+from typing import Awaitable, Callable
 
 from src.LLM.context import get_token_len
 from src.LLM.discord_access import DiscordReadError
@@ -53,6 +54,7 @@ DISCLOSURE_REQUEST = re.compile(
 class MemoryInvocation:
     service: object = field(repr=False)
     prompt: str = field(repr=False)
+    compose: Callable[..., Awaitable[str]] = field(repr=False)
     intents: frozenset = frozenset()
     requested_audiences: frozenset = frozenset()
     recall_overview: bool = False
@@ -67,7 +69,7 @@ class MemoryInvocation:
     outcomes: Counter = field(default_factory=Counter)
 
     @classmethod
-    def from_prompt(cls, service, text, *, prefix, aliases, bot_id):
+    def from_prompt(cls, service, text, *, prefix, aliases, bot_id, compose):
         body = text.strip()
         words = body.split(None, 1)
         if prefix and words and words[0].casefold() in {f"{prefix}{name}".casefold() for name in aliases}:
@@ -93,7 +95,7 @@ class MemoryInvocation:
         if "save" in intents and PRIVATE_SUFFIX.search(request_text):
             audiences.add(AUDIENCES["private"])
         source_text = body if intents & {"save", "update"} else unquoted
-        return cls(service, source_text, frozenset(intents), frozenset(audiences),
+        return cls(service, source_text, compose, frozenset(intents), frozenset(audiences),
                    recall_overview=bool(RECALL_OVERVIEW.search(request_text)))
 
     def summary(self):
@@ -252,11 +254,9 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
             prompt = state.prompt.replace("\r\n", "\n").replace("\r", "\n")
             personal_save = action == "save" and (arguments["scope"], arguments["disclosure"]) in PERSONAL_AUDIENCES
             excerpt = source_excerpt(prompt, content, personal_save=personal_save)
-            arguments["direct"] = excerpt is not None
-            if excerpt is not None:
-                arguments["content"] = excerpt
-            elif action == "save" or automatic_edit or session.discord.retrieved_data or state.read_content:
-                raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Copy the fact's original words from the triggering message.")
+            if excerpt is None:
+                raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Supply the supporting excerpt from the triggering message.")
+            arguments.update(content=excerpt, direct=True)
         plan = await prepare_memory(state.service, session.discord, action, **arguments)
         metrics["scope"] = plan.scope
         if plan.before:
@@ -265,6 +265,19 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
                 raise MemoryOperationError("MEMORY_INTENT_REQUIRED", "Ask directly to edit a shared memory.")
             if plan.disclosure != plan.before.disclosure and (plan.scope, plan.disclosure) not in state.requested_audiences:
                 raise MemoryOperationError("MEMORY_INTENT_REQUIRED", "Ask directly for the intended disclosure of this memory.")
+
+        if arguments.get("content") is not None:
+            before = plan.before
+            if before:
+                await check_memory_results(session.discord, (before,))
+            body = await state.compose(session, plan.content, scope=plan.scope,
+                                       existing=before.content if before else None,
+                                       request=prompt.replace("\0", " ") if before else None)
+            provenance = plan.provenance
+            if before and (before.source_guild_id is not None or not before.source_direct):
+                # A revision can carry forward information from the earlier audience.
+                provenance = (*provenance[:3], False)
+            plan = replace(plan, content=memory_text(body), provenance=provenance)
 
         access = await memory_access(session.discord, write=True, global_write=plan.scope == "global")
         if session.remaining_seconds < 1:
@@ -293,7 +306,7 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
 SCOPE = text("Memory scope, or null to search all accessible scopes", 10, choices=SCOPES)
 DISCLOSURE = text("Use null for the default or existing audience. For user memories, public follows the requester across conversations and private is DM-only.",
                   10, choices=DISCLOSURES)
-CONTENT = text("Exact text supplied by the requester in the current message", MAX_CONTENT)
+CONTENT = text("Supporting excerpt from the current message. Karn drafts the standalone stored memory from it.", MAX_CONTENT)
 EXPIRATION = text("Future ISO 8601 timestamp with a time zone, or null to leave expiration alone", 40)
 IDENTIFIER = text("Stable memory ID", 20, required=True)
 REVISION = {"type": "integer", "description": "Revision most recently retrieved for this memory",
@@ -314,7 +327,7 @@ MEMORY_TOOLS = (
     tool("get_memory", "Read one accessible memory and its current revision.", {"memory_id": IDENTIFIER},
          lambda session, execution, memory_id, *, can_continue: read_memories(session, execution, value=memory_id, can_continue=can_continue)),
     tool("save_memory", "Save one independently manageable fact, preference, or decision. Call once for each separate fact the user supplies.",
-         {"content": text("Original wording of one fact from the triggering message", MAX_CONTENT, required=True),
+         {"content": {**CONTENT, "type": "string"},
           "scope": text("Memory scope", 10, required=True, choices=SCOPES),
           "disclosure": DISCLOSURE, "expires_at": EXPIRATION}, partial(mutate_memory, action="save"), action="save"),
     tool("update_memory", "Correct one accessible memory at its current revision, including a clear correction to a personal detail just retrieved.",
