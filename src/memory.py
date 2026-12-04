@@ -173,8 +173,8 @@ class MemoryAccess:
         elif scope == "guild":
             if not self.manage_guild:
                 raise denied("You need Manage Server to manage guild memories.")
-        elif not self.application_owner:
-            raise denied("Global memories are managed by the application owner.")
+        elif self.guild_id is not None or not self.application_owner:
+            raise denied("Global memories are managed by the application owner in a DM with Karn.")
 
 
 def public_source(scope, channel):
@@ -183,6 +183,10 @@ def public_source(scope, channel):
             and scope.globally_readable(channel, history=True)
     except (AttributeError, TypeError):
         return False
+
+
+def can_write_in_channel(channel, permissions):
+    return permissions.send_messages_in_threads if channel.type in THREAD_TYPES else permissions.send_messages
 
 
 async def memory_access(scope, *, write=False, global_write=False):
@@ -202,13 +206,11 @@ async def memory_access(scope, *, write=False, global_write=False):
         raise unavailable()
     member = principals[1]
     permissions = channel.permissions_for(member)
-    if write and not (permissions.send_messages_in_threads if channel.type in THREAD_TYPES else permissions.send_messages):
+    if write and not can_write_in_channel(channel, permissions):
         raise denied("You cannot manage memories in this conversation.")
-    owner = await scope.request("memory_owner", scope.bot.is_owner, member) if global_write else False
     sources = tuple(sorted(source.id for source in guild.channels if public_source(scope, source)))
     return MemoryAccess(scope.user_id, guild.id, channel.id, scope.trigger_id, sources,
-                        permissions.manage_channels, getattr(getattr(member, "guild_permissions", None), "manage_guild", False),
-                        owner)
+                        permissions.manage_channels, getattr(getattr(member, "guild_permissions", None), "manage_guild", False))
 
 
 @dataclass(frozen=True)
@@ -252,34 +254,29 @@ class MemoryPlan:
     provenance: tuple = field(repr=False)
     requester: tuple
     before: Optional[MemoryRecord] = field(default=None, repr=False)
-    verified_source: bool = False
 
     @property
     def private_creation(self):
         return self.action == "save" and is_private_personal(self.scope, self.disclosure)
 
 
-def policy(access, scope, disclosure, *, content_supplied, direct, before=None):
+def policy(access, scope, disclosure, *, content_supplied, before=None):
     if disclosure not in DISCLOSURES or disclosure not in (("private", "guild", "public") if scope == "user"
                                                             else (DEFAULT_DISCLOSURE[scope],)):
         raise MemoryOperationError("INVALID_DISCLOSURE", "That disclosure policy is unavailable for this memory scope.")
     if scope == "user" and before and disclosure != before.disclosure:
         if disclosure == "guild":
             raise MemoryOperationError("INVALID_DISCLOSURE", "Create a guild-restricted memory in its server to choose that policy.")
-        if disclosure == "public" and (before.source_guild_id is not None or not before.source_direct):
-            raise MemoryOperationError("INVALID_DISCLOSURE", "Public personal memories need text supplied directly by their owner in a DM.")
+        if disclosure == "public" and (access.guild_id is not None or before.source_guild_id is not None):
+            raise MemoryOperationError("INVALID_DISCLOSURE", "Change a DM-origin personal memory to public in a DM with Karn.")
     narrowing_in_guild = (before and scope == "user" and before.disclosure in ("guild", "public")
                           and disclosure == "private" and not content_supplied)
-    direct_private_creation = before is None and direct and is_private_personal(scope, disclosure)
-    if not narrowing_in_guild and not direct_private_creation:
+    private_creation = before is None and is_private_personal(scope, disclosure)
+    if not narrowing_in_guild and not private_creation:
         access.managing(scope, disclosure)
-    if content_supplied:
-        if (scope != "user" or disclosure != "private") and not direct:
-            raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Supply the fact in your request to save it for this audience.")
-        if (scope == "guild" or scope == "user" and disclosure == "guild") and access.channel_id not in access.public_sources:
-            raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Supply guild-wide information in a text channel readable by the whole server.")
-        if scope == "global" and access.guild_id is not None:
-            raise denied("Supply global memory text in a DM with Karn.")
+    if (content_supplied and (scope == "guild" or scope == "user" and disclosure == "guild")
+            and access.channel_id not in access.public_sources):
+        raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Supply guild-wide information in a text channel readable by the whole server.")
 
 
 class MemoryService:
@@ -292,8 +289,7 @@ class MemoryService:
             raise missing_memory()
         return row
 
-    async def listing(self, access, *, scope=None, limit=None, offset=None, query=None, ranked=False,
-                      include_recent=False):
+    async def listing(self, access, *, scope=None, limit=None, offset=None, query=None, ranked=False):
         scope = scope_filter(scope)
         limit = DEFAULT_PAGE if limit is None else limit
         offset = 0 if offset is None else offset
@@ -301,8 +297,7 @@ class MemoryService:
                 or type(offset) is not int or not 0 <= offset <= MAX_OFFSET):
             raise MemoryOperationError("INVALID_ARGUMENT", f"Use a limit of 1–{MAX_PAGE} and an offset of 0–{MAX_OFFSET}.")
         terms = search_terms(query, ranked=ranked) if query is not None else ()
-        return await self.store.listing(access.audiences(scope), terms, limit, offset, ranked=ranked,
-                                        include_recent=include_recent)
+        return await self.store.listing(access.audiences(scope), terms, limit, offset, ranked=ranked)
 
     async def prepare(self, access, action, *, value=None, expected_revision=None, scope=None, content=None,
                       disclosure=None, expires_at=None, clear_expiration=False, direct=False, prior=None):
@@ -335,11 +330,11 @@ class MemoryService:
         body = memory_text(content) if supplied else before.content
         expiry = (expiration(expires_at) if expires_at is not None else
                   before.expires_at if before and not clear_expiration else None)
-        policy(access, scope, disclosure, content_supplied=supplied, direct=direct, before=before)
+        policy(access, scope, disclosure, content_supplied=supplied, before=before)
         guild_id = access.guild_id if scope in ("guild", "channel") or disclosure == "guild" else 0
+        # Preserve the stored marker for raw command input. Access decisions use the Discord context.
         provenance = (*requester[1:], direct) if supplied else before.provenance
-        return MemoryPlan(action, scope, access.owner(scope), disclosure, guild_id, body, expiry, provenance, requester,
-                          before, verified_source=direct)
+        return MemoryPlan(action, scope, access.owner(scope), disclosure, guild_id, body, expiry, provenance, requester, before)
 
     async def apply(self, access, plan):
         if plan.requester != (access.user_id, access.guild_id, access.channel_id, access.message_id):
@@ -356,7 +351,7 @@ class MemoryService:
         if plan.expires_at is not None and plan.expires_at <= utc_now():
             raise MemoryOperationError("INVALID_EXPIRATION", "The proposed expiration is no longer in the future.")
         supplied = before is None or plan.provenance != before.provenance or plan.content != before.content
-        policy(access, plan.scope, plan.disclosure, content_supplied=supplied, direct=plan.verified_source, before=before)
+        policy(access, plan.scope, plan.disclosure, content_supplied=supplied, before=before)
         if plan.action == "save":
             row_id, revision, expires_at, created = await self.store.create(access, plan)
             if plan.private_creation and access.guild_id is not None:
@@ -379,6 +374,6 @@ async def prepare_memory(service, destination, action, **arguments):
     access = await memory_access(destination, write=True)
     before = None if action == "save" else await service.get(access, arguments["value"])
     target = arguments.get("scope") if before is None else before.scope
-    if target == "global":
+    if target == "global" and access.guild_id is None:
         access = await memory_access(destination, write=True, global_write=True)
     return await service.prepare(access, action, prior=before, **arguments)

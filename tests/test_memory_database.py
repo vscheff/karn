@@ -96,7 +96,7 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row.content, row.source_guild_id), (draft, origin.guild_id))
         with self.assertRaisesRegex(MemoryOperationError, "unavailable"):
             await self.service.get(origin, str(row.id))
-        with self.assertRaisesRegex(MemoryOperationError, "supplied directly"):
+        with self.assertRaisesRegex(MemoryOperationError, "DM-origin"):
             await self.service.prepare(self.dm, "update", value=str(row.id), expected_revision=row.revision,
                                        disclosure="public")
 
@@ -167,12 +167,10 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.service.listing(self.foreign_guild, scope="user", query="programming preferences"))
         ranked = await self.service.listing(self.foreign_guild, scope="user", query=query, ranked=True)
         self.assertEqual([row.content for row in ranked], [python, go])
-        first = await self.service.listing(self.foreign_guild, scope="user", query=query, ranked=True,
-                                           include_recent=True, limit=1)
-        tail = await self.service.listing(self.foreign_guild, scope="user", query=query, ranked=True,
-                                          include_recent=True, limit=2, offset=1)
-        self.assertEqual([row.content for row in first], [python, go])
-        self.assertEqual([row.content for row in tail], [go, postgres])
+        first = await self.service.listing(self.foreign_guild, scope="user", limit=1)
+        tail = await self.service.listing(self.foreign_guild, scope="user", limit=2, offset=1)
+        self.assertEqual([row.content for row in first], [postgres, go])
+        self.assertEqual([row.content for row in tail], [go, python])
 
     async def test_revision_edits_deletion_and_atomic_concurrency(self):
         await self.store.initialize()

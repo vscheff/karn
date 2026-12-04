@@ -89,7 +89,7 @@ class MemoryStore:
             row = await cursor.fetchone()
         return MemoryRecord(**row) if row else None
 
-    async def listing(self, audiences, terms, limit, offset, *, ranked=False, include_recent=False):
+    async def listing(self, audiences, terms, limit, offset, *, ranked=False):
         if not audiences:
             return []
         where, args = visibility(audiences)
@@ -100,10 +100,9 @@ class MemoryStore:
             patterns.append(f"%{pattern}%")
         if patterns:
             matches = ["(content LIKE %s ESCAPE '!')"] * len(patterns)
-            if not (ranked and include_recent):
-                joiner = " OR " if ranked else " AND "
-                where += f" AND ({joiner.join(matches)})"
-                args.extend(patterns)
+            joiner = " OR " if ranked else " AND "
+            where += f" AND ({joiner.join(matches)})"
+            args.extend(patterns)
             if ranked:
                 order = f"({' + '.join(matches)}) DESC, {order}"
                 args.extend(patterns)
