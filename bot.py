@@ -1,6 +1,7 @@
 # Main starting file for Karn
 # This file creates the Bot object, loads the cogs, and starts the event loop
 
+from asyncio import Lock
 import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
@@ -40,6 +41,7 @@ bot = commands.Bot(command_prefix='$',
                    help_command=CustomHelpCommand(),
                    intents=intents,
                    activity=activity)
+ready_lock = Lock()
 
 # Add brief help text for the help command
 next(filter(lambda x: x.name == "help", bot.commands)).brief = "Shows this message"
@@ -56,9 +58,10 @@ except InterfaceError:
 async def on_ready():
     # Only add cogs if no cogs are currently present on the bot
     # This prevents the recurring CommandRegistrationError exception
-    if not bot.cogs:
-        await add_cogs(bot, sql_connection)
-        change_activity.start()
+    async with ready_lock:
+        if not bot.cogs:
+            await add_cogs(bot, sql_connection)
+            change_activity.start()
 
     print(f"\n{bot.user} is connected to the following guild(s):\n")
     
@@ -87,6 +90,12 @@ async def on_message(msg):
         return
 
     if msg.content[0] == bot.command_prefix:
+        command, *arguments = msg.content.split(None, 1)
+        if command.casefold() == f"{bot.command_prefix}memory":
+            if arguments == ["--help"]:
+                msg.content = "$help memory"
+            return await bot.process_commands(msg)
+
         if "--help" in msg.content:
             msg.content = f"$help {msg.content.split()[0][1:]}"
 
@@ -110,6 +119,10 @@ async def on_command_error(ctx, error):
 
     if isinstance(error, commands.NoPrivateMessage):
         return await ctx.send(NO_DM_SUPPORT)
+
+    if getattr(ctx.command, "qualified_name", None) == "memory":
+        getLogger("discord.karn.memory").warning("Memory command failed with %s", type(error).__name__)
+        return await ctx.send("This memory request could not be completed.")
 
     if isinstance(error, commands.CommandNotFound):
         if ctx.guild and f"{(cmd := ctx.message.content.lstrip('$').lower())}.txt" in listdir(f"{FILE_ROOT_DIR}/{ctx.guild.id}"):

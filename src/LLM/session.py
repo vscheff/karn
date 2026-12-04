@@ -11,6 +11,7 @@ from src.LLM.discord_access import DiscordInvocation
 from src.LLM.native_tools import NativeInvocation
 
 if TYPE_CHECKING:
+    from src.LLM.memory_tools import MemoryInvocation
     from src.LLM.self_tools import SelfDiscovery
     from src.LLM.terminal_tools import TerminalInvocation
 
@@ -76,6 +77,7 @@ class AgentSession:
     discord: Optional[DiscordInvocation] = None
     self_discovery: Optional["SelfDiscovery"] = None
     terminal: Optional["TerminalInvocation"] = None
+    memory: Optional["MemoryInvocation"] = None
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)
@@ -95,6 +97,7 @@ class AgentSession:
         if self.chat_completion:
             self.self_discovery = None
             self.terminal = None
+            self.memory = None
         if self.chat_completion or not self.supports_model_settings:
             self.native = None
         if self.supports_model_settings:
@@ -121,13 +124,23 @@ class AgentSession:
 
     @property
     def remaining_lifetime(self):
-        allowance = self.terminal.confirmations.max_wait if self.terminal else 0
+        allowance = self.confirmation_limits.max_wait if self.confirmation_limits else 0
         return max(0, self.limits.max_seconds + allowance - (monotonic() - self.started_at))
 
     @property
     def remaining_confirmation_wait(self):
-        allowance = self.terminal.confirmations.max_wait if self.terminal else 0
+        allowance = self.confirmation_limits.max_wait if self.confirmation_limits else 0
         return max(0, allowance - self.confirmation_wait)
+
+    @property
+    def confirmation_limits(self):
+        return self.terminal.confirmations if self.terminal else None
+
+    def confirmation_seconds(self):
+        limits = self.confirmation_limits
+        if limits is None or self.terminal.confirmation_requests >= limits.max_requests:
+            return 0
+        return min(limits.timeout, self.remaining_confirmation_wait, self.remaining_lifetime)
 
     @contextmanager
     def pause_for_confirmation(self):

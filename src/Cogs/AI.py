@@ -25,6 +25,7 @@ from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOK
                             build_context, build_context_from_file, get_token_len
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordReadSettings
 from src.LLM.discord_tools import DISCORD_TOOLS
+from src.LLM.memory_tools import MEMORY_TOOLS, MemoryInvocation
 from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
@@ -63,9 +64,10 @@ class AI(Cog):
     # param          bot - our client
     # param         conn - connection to the SQL database
     #  attr reply_chance - chance the bot will respond to a message unprompted [%]
-    def __init__(self, bot: Bot, conn):
+    def __init__(self, bot: Bot, conn, memory_service=None):
         self.bot = bot
         self.conn = conn
+        self.memory_service = memory_service
         self.reply_chance = 1
         self.agent = Agent(OpenAIClient())
         self.agent_limits = AgentLimits.from_env()
@@ -360,12 +362,19 @@ class AI(Cog):
         tools = () if chat_completion else TOOLS + (DISCORD_TOOLS if discord.enabled else ()) + (SELF_TOOLS if discovery else ())
         if terminal:
             tools += (TERMINAL_TOOL,)
+        memory = None
+        if self.memory_service and not chat_completion and prompted and not trigger.author.bot:
+            prefix = (getattr(ctx, "prefix", None) or "$") if inp_prompt is None else None
+            memory = MemoryInvocation.from_prompt(self.memory_service, prompt_text, prefix=prefix,
+                                                  aliases=(self.prompt.name, *self.prompt.aliases), bot_id=self.bot.user.id)
+            tools += MEMORY_TOOLS
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
                                channel_id=ctx.channel.id, message_id=trigger.id, model=MODEL,
                                chat_completion=chat_completion, tools=tools,
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
-                               limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery, terminal=terminal)
+                               limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery, terminal=terminal,
+                               memory=memory)
 
         async def initial_context():
             if file_context:

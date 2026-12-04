@@ -270,6 +270,8 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
 
         applied, failed = [], None
         if effects:
+            if session.memory and session.memory.read_content:
+                raise VirtualFileError("MEMORY_OUTPUT_RESTRICTED", "File writes are unavailable after reading persistent memories in this invocation.")
             write_allowance(session)
             if targets & state.denied:
                 raise VirtualFileError("OPERATION_PREVIOUSLY_DENIED", "A previous confirmation closed without approval for these files.")
@@ -282,8 +284,8 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
 
             invalidated_targets = targets.intersection(state.invalidated)
             if destructive or invalidated_targets:
-                seconds = min(state.confirmations.timeout, session.remaining_confirmation_wait, session.remaining_lifetime)
-                if seconds <= 0 or state.confirmation_requests >= state.confirmations.max_requests:
+                seconds = session.confirmation_seconds()
+                if seconds <= 0:
                     raise VirtualFileError("CONFIRMATION_LIMIT_EXCEEDED", "The invocation's confirmation allowance has been used.")
                 signature = files.signature()
                 previous_changes = None

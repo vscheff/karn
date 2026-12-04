@@ -97,7 +97,8 @@ class Agent:
                 discord_tokens = discord.result_tokens if discord else 0
                 discovery_tokens = session.self_discovery.result_tokens if session.self_discovery else 0
                 terminal_tokens = session.terminal.result_tokens if session.terminal else 0
-                max_output_tokens = get_output_token_limit(input_tokens + discord_tokens + discovery_tokens + terminal_tokens)
+                memory_tokens = session.memory.result_tokens if session.memory else 0
+                max_output_tokens = get_output_token_limit(input_tokens + discord_tokens + discovery_tokens + terminal_tokens + memory_tokens)
                 turn = await self.client.request(session, input_items, max_output_tokens, previous_response_id)
 
             if discord:
@@ -115,9 +116,10 @@ class Agent:
                 return
             if not turn.calls:
                 delivered = bool(session.native and session.native.delivered) or any(tool.result.delivered for tool in session.tool_history)
+                memory_write = session.memory and session.memory.completed_write
                 unresolved = any(tool.result.delivery_uncertain or tool.result.side_effect == "uncertain"
                                  or (tool.result.error and not tool.result.delivered) for tool in session.tool_history)
-                session.status = "completed" if session.reply.strip() or (delivered and not unresolved) else "blank_response"
+                session.status = "completed" if session.reply.strip() or ((delivered or memory_write) and not unresolved) else "blank_response"
                 return
 
             call_ids = [call.call_id for call in turn.calls]
@@ -172,6 +174,8 @@ class Agent:
                 details["configuration"] = tool.configuration
             if tool.terminal is not None:
                 details["terminal"] = tool.terminal
+            if tool.memory is not None:
+                details["memory"] = tool.memory
             if isinstance(tool.result.data, dict) and tool.result.data.get("truncated") is True:
                 details["truncated"] = True
             tools.append(details)
@@ -180,7 +184,7 @@ class Agent:
         logger.log(level, "Agent %s user=%s guild=%s channel=%s message=%s model=%s api=%s status=%s detail=%s "
                           "seconds=%.3f requests=%d tool_calls=%d tool_executions=%d input_tokens=%d output_tokens=%d "
                           "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s native=%s "
-                          "discord=%s terminal=%s active_seconds=%.3f confirmation_wait=%.3f",
+                          "discord=%s terminal=%s memory=%s active_seconds=%.3f confirmation_wait=%.3f",
                    session.invocation_id, session.user_id, session.guild_id, session.channel_id, session.message_id,
                    session.model, "chat_completions" if session.chat_completion else "responses", session.status,
                    session.detail, session.duration, session.request_count, len(tools),
@@ -188,4 +192,5 @@ class Agent:
                    session.usage.cached, session.usage.reasoning, session.config_changes, session.reasoning_effort,
                    session.verbosity, tools, session.native.summary() if session.native else None,
                    session.discord.summary() if session.discord else None,
-                   session.terminal.summary() if session.terminal else None, session.active_seconds, session.confirmation_wait)
+                   session.terminal.summary() if session.terminal else None,
+                   session.memory.summary() if session.memory else None, session.active_seconds, session.confirmation_wait)

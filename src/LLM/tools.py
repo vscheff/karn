@@ -66,6 +66,7 @@ class ToolExecution:
     error_type: Optional[str] = None
     configuration: Optional[dict] = None
     terminal: Optional[dict] = None
+    memory: Optional[dict] = None
     sdk: object = field(default=None, repr=False)
 
     async def send(self, *args, **kwargs):
@@ -89,6 +90,10 @@ class Tool:
     required_cog: Optional[str] = None
     verbatim_properties: tuple = ()
     resource_scoped_effects: bool = False
+    persists_conversation: bool = False
+
+    def blocked_after_memory(self, session):
+        return bool(self.persists_conversation and session.memory and session.memory.read_content)
 
     def cog_loaded(self, session):
         if self.required_cog and session.discord:
@@ -98,7 +103,8 @@ class Tool:
         return True
 
     def definition(self, session):
-        if not self.cog_loaded(session) or (self.outbound and session.discord and session.discord.retrieved_data):
+        if (not self.cog_loaded(session) or self.blocked_after_memory(session)
+                or (self.outbound and session.discord and session.discord.retrieved_data)):
             return None
         properties = self.available_properties(session, self.properties) if self.available_properties else self.properties
         if properties is None:
@@ -175,6 +181,9 @@ class ToolDispatcher:
         try:
             if tool is None:
                 result.fail("UNKNOWN_TOOL", "This tool is unavailable in this invocation.")
+                return result
+            if tool.blocked_after_memory(self.session):
+                result.fail("MEMORY_OUTPUT_RESTRICTED", "That persistent action is unavailable after reading memories in this invocation.")
                 return result
             if tool.outbound and scope and scope.retrieved_data:
                 result.fail("TOOL_UNAVAILABLE", "External lookups are unavailable after retrieving Discord data.")
@@ -346,7 +355,7 @@ TOOLS = (
     Tool("remind", "Sets a reminder in this channel for the requesting user at the specified time",
          {"when": {"type": "string", "description": "Absolute or relative time, e.g. tomorrow at 4:20pm", "maxLength": 200},
           "message": {"type": "string", "description": "Message that will be sent with the reminder", "maxLength": 1900}},
-         remind, external_effect=True, required_cog="Reminders"),
+         remind, external_effect=True, required_cog="Reminders", persists_conversation=True),
     Tool("readme", "Retrieves Karn's README for general documentation and broader feature explanations.",
          {}, readme),
     Tool("configure_response", "Adjusts reasoning effort or verbosity for the next turn of the current invocation.",

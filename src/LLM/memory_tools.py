@@ -1,0 +1,285 @@
+from collections import Counter
+from dataclasses import dataclass, field
+from functools import partial
+from json import dumps
+import re
+
+from src.LLM.context import get_token_len
+from src.LLM.discord_access import DiscordReadError
+from src.LLM.discord_tools import boolean, integer, text
+from src.LLM.tools import Tool
+from src.memory import DEFAULT_DISCLOSURE, DEFAULT_PAGE, DISCLOSURES, MAX_CONTENT, MAX_OFFSET, MAX_PAGE, MAX_QUERY, \
+                       MAX_REVISION, SCOPES, MemoryOperationError, check_memory_results, is_private_personal, \
+                       memory_access, memory_text, prepare_memory
+
+
+MAX_MUTATIONS = 10
+MAX_RESULT_BYTES = 20 * 1024
+MAX_INVOCATION_BYTES = 64 * 1024
+INTENTS = (
+    ("save", re.compile(r"^(?:remember\b|(?:save|store|add|record|put|keep|share)\b.*\bmemor(?:y|ies)\b)", re.I)),
+    ("update", re.compile(r"^(?:update|edit|correct|change|revise|make|mark|set)\b.*\bmemor(?:y|ies)\b", re.I)),
+    ("delete", re.compile(r"^(?:forget\b|stop remembering\b|(?:delete|remove)\b.*\bmemor(?:y|ies)\b)", re.I)),
+)
+REQUEST_PREFIX = re.compile(r"^(?:(?:actually|also|by the way)[,\s]+)*(?:(?:can|could|would|will) you\s+)?(?:please\s+)?", re.I)
+QUOTED_TEXT = re.compile(r'```[\s\S]*?(?:```|\Z)|`[^`\r\n]+`|"[^"\r\n]*"|“[^”]*”|(?m:^[ \t]*>[^\n]*)')
+AUDIENCES = {
+    "private": ("user", "private"),
+    "public": ("user", "public"),
+    "guild-restricted": ("user", "guild"),
+    "channel": ("channel", "channel"),
+    "thread": ("channel", "channel"),
+    "guild": ("guild", "guild"),
+    "server": ("guild", "guild"),
+    "global": ("global", "public"),
+}
+SCOPE_REQUEST = re.compile(
+    r"(?:^(?:save|store|add|record|put|keep|share)\s+|\b(?:as|in|to)\s+)(?:(?:a|the|our|this)\s+)?"
+    r"(private|public|guild-restricted|channel|thread|guild|server|global) memor(?:y|ies)\b", re.I)
+CONVERSATION_AUDIENCE = re.compile(r"\bfor (?:this|the|our) (?:whole |entire )?(channel|thread|guild|server)\s*[.!?]?$", re.I)
+DISCLOSURE_REQUEST = re.compile(
+    r"^(?:make|mark|set|change|update|edit)\b.*\bmemor(?:y|ies)(?:\s+#?\d+)?\s+"
+    r"(?:(?:disclosure|visibility)\s+)?(?:to\s+|as\s+)?(?:be\s+)?(private|public|guild-restricted)\b", re.I)
+
+
+@dataclass
+class MemoryInvocation:
+    service: object = field(repr=False)
+    prompt: str = field(repr=False)
+    intents: frozenset = frozenset()
+    requested_audiences: frozenset = frozenset()
+    private_revisions: dict = field(default_factory=dict, repr=False)
+    mutations: int = 0
+    result_bytes: int = 0
+    result_tokens: int = 0
+    read_content: bool = False
+    restricted: bool = False
+    write_uncertain: bool = False
+    completed_write: bool = False
+    outcomes: Counter = field(default_factory=Counter)
+
+    @classmethod
+    def from_prompt(cls, service, text, *, prefix, aliases, bot_id):
+        body = text.strip()
+        words = body.split(None, 1)
+        if prefix and words and words[0].casefold() in {f"{prefix}{name}".casefold() for name in aliases}:
+            body = words[1] if len(words) > 1 else ""
+        body = re.sub(rf"^(?:<@!?{bot_id}>|Karn\b)[,\s]+", "", body, count=1, flags=re.I)
+        intents, audiences = set(), set()
+        request_text = QUOTED_TEXT.sub(" ", body)
+        for clause in re.split(r"(?<=[.!?;])\s+|\n+", request_text):
+            request = REQUEST_PREFIX.sub("", clause.lstrip(), count=1)
+            action = next((action for action, pattern in INTENTS if pattern.match(request)), None)
+            if action:
+                intents.add(action)
+            if action in ("save", "update"):
+                # Separate an explicit audience label from the memory text being supplied.
+                header = re.split(r"\s+that(?!\s+(?:as|for|in)\b)\s+|:\s+|\s+--\s+", request, maxsplit=1, flags=re.I)[0]
+                names = (SCOPE_REQUEST.findall(header) + CONVERSATION_AUDIENCE.findall(header)
+                         if action == "save" else DISCLOSURE_REQUEST.findall(header))
+                audiences.update(AUDIENCES[name.lower()] for name in names)
+        return cls(service, body, frozenset(intents), frozenset(audiences))
+
+    def summary(self):
+        return {"mutations": self.mutations, "result_bytes": self.result_bytes, "restricted": self.restricted,
+                "outcomes": dict(self.outcomes)}
+
+
+def available(session):
+    scope = session.discord
+    return bool(session.memory and scope and scope.prompted and not session.chat_completion
+                and (scope.user_id, scope.guild_id, scope.origin.id, scope.trigger_id) ==
+                    (session.user_id, session.guild_id, session.channel_id, session.message_id)
+                and scope.authorized(scope.cached_channel(scope.origin.id), check_private_members=False))
+
+
+def properties(session, schema, *, action=None):
+    if not available(session):
+        return None
+    state = session.memory
+    if not action:
+        return schema
+    if state.write_uncertain or state.mutations >= MAX_MUTATIONS:
+        return None
+    if action == "save":
+        if "delete" in state.intents and "save" not in state.intents:
+            return None
+        if "save" in state.intents and state.requested_audiences - {("user", "private")}:
+            return schema
+        # The handler also checks scope and disclosure if a call ignores this schema.
+        return {**schema, "scope": {**schema["scope"], "enum": ["user"]},
+                "disclosure": {**schema["disclosure"], "enum": ["private", None]}}
+    if action == "update" and state.private_revisions and "delete" not in state.intents:
+        return schema
+    return schema if action in state.intents else None
+
+
+def finish_read(session, data, rows):
+    state, scope = session.memory, session.discord
+    encoded = dumps(data)
+    state.result_bytes += len(encoded) + 220
+    state.result_tokens += get_token_len({"output": encoded})
+    if rows:
+        state.read_content = True
+        state.restricted |= any(row.disclosure != "public" for row in rows)
+        scope.used = True
+        scope.retrieved_data |= state.restricted
+        scope.note_channel(scope.cached_channel(scope.origin.id))
+        for row in rows:
+            if is_private_personal(row.scope, row.disclosure):
+                state.private_revisions[str(row.id)] = row.revision
+            elif row.disclosure == "guild":
+                scope.note_channel(scope.cached_channel(row.source_channel_id), history=True, public_audience=True)
+
+
+def result_room(state):
+    room = min(MAX_RESULT_BYTES, MAX_INVOCATION_BYTES - state.result_bytes) - 768
+    if room <= 0:
+        raise MemoryOperationError("MEMORY_RESULT_LIMIT", "The invocation's memory retrieval allowance has been used.")
+    return room
+
+
+async def read_memories(session, execution, *, can_continue, scope=None, limit=None, offset=None, query=None,
+                        value=None):
+    if not available(session):
+        return execution.result.fail("MEMORY_UNAVAILABLE", "Memories are unavailable in this conversation.")
+    state, destination = session.memory, session.discord
+    metrics = execution.memory = {"scope": scope}
+    try:
+        room = result_room(state)
+        access = await memory_access(destination)
+        if value is not None:
+            row = await state.service.get(access, value)
+            await check_memory_results(destination, (row,))
+            data = row.summary(include_content=True)
+            if len(dumps(data)) > room:
+                raise MemoryOperationError("MEMORY_RESULT_LIMIT", "This memory exceeds the remaining retrieval allowance.")
+            rows = [row]
+            metrics.update(scope=row.scope, memory_id=str(row.id))
+        else:
+            rows = await state.service.listing(access, scope=scope, limit=limit, offset=offset, query=query)
+            await check_memory_results(destination, rows)
+            page_size = DEFAULT_PAGE if limit is None else limit
+            results = []
+            for row in rows[:page_size]:
+                summary = row.summary(include_content=True)
+                room -= len(dumps(summary)) + 2
+                if room < 0:
+                    break
+                results.append(summary)
+            if rows and not results:
+                raise MemoryOperationError("MEMORY_RESULT_LIMIT", "No matching memory fits the remaining retrieval allowance.")
+            truncated = len(results) < min(len(rows), page_size)
+            has_more = len(rows) > len(results)
+            data = {"memories": results, "returned_count": len(results), "has_more": has_more,
+                    "truncated": truncated, "next_offset": (offset or 0) + len(results) if has_more else None}
+            rows = rows[:len(results)]
+        finish_read(session, data, rows)
+        metrics["count"] = len(rows)
+        execution.result.data = data
+    except (MemoryOperationError, DiscordReadError) as error:
+        state.outcomes[error.code] += 1
+        execution.result.fail(error.code, str(error))
+
+
+def allows_mutation(state, action, arguments):
+    if action == "save":
+        scope = arguments["scope"]
+        disclosure = arguments["disclosure"] or DEFAULT_DISCLOSURE.get(scope)
+        if is_private_personal(scope, disclosure):
+            return "delete" not in state.intents or "save" in state.intents
+        return "save" in state.intents and (scope, disclosure) in state.requested_audiences
+    if action in state.intents:
+        return True
+    return (action == "update" and "delete" not in state.intents and arguments.get("content") is not None
+            and not any(arguments.get(key) for key in ("disclosure", "expires_at", "clear_expiration"))
+            and state.private_revisions.get(arguments["value"]) == arguments["expected_revision"])
+
+
+async def mutate_memory(session, execution, action, *, can_continue, **arguments):
+    result, state = execution.result, session.memory
+    if not available(session):
+        return result.fail("MEMORY_UNAVAILABLE", "Memories are unavailable in this conversation.")
+    if state.write_uncertain:
+        return result.fail("MEMORY_WRITE_CLOSED", "A previous memory write could not be verified.")
+    if not can_continue or state.mutations >= MAX_MUTATIONS or session.remaining_seconds < 1:
+        return result.fail("EXECUTION_LIMIT_EXCEEDED", "The invocation cannot continue with another memory change.")
+    if not allows_mutation(state, action, arguments):
+        return result.fail("MEMORY_INTENT_REQUIRED", "This change needs a direct request or a correction to a private memory just retrieved.")
+    metrics = execution.memory = {"operation": action, "scope": arguments.get("scope")}
+    try:
+        private_save = action == "save" and is_private_personal(arguments.get("scope"), arguments.get("disclosure"))
+        automatic_edit = action == "update" and action not in state.intents
+        if arguments.get("content") is not None:
+            content = memory_text(arguments["content"])
+            arguments["direct"] = content in state.prompt.replace("\r\n", "\n").replace("\r", "\n")
+            if not arguments["direct"] and (private_save or automatic_edit or session.discord.retrieved_data or state.read_content):
+                raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Use exact text from the triggering message for this memory.")
+        plan = await prepare_memory(state.service, session.discord, action, **arguments)
+        metrics["scope"] = plan.scope
+        if plan.before:
+            metrics["memory_id"] = str(plan.before.id)
+            if automatic_edit and not is_private_personal(plan.before.scope, plan.before.disclosure):
+                raise MemoryOperationError("MEMORY_INTENT_REQUIRED", "Ask directly to edit a shared memory.")
+            if plan.disclosure != plan.before.disclosure and (plan.scope, plan.disclosure) not in state.requested_audiences:
+                raise MemoryOperationError("MEMORY_INTENT_REQUIRED", "Ask directly for the intended disclosure of this memory.")
+
+        access = await memory_access(session.discord, write=True, global_write=plan.scope == "global")
+        if session.remaining_seconds < 1:
+            raise MemoryOperationError("EXECUTION_LIMIT_EXCEEDED", "The invocation has too little active time to save the change.")
+        result.side_effect = "uncertain"
+        try:
+            data, changed = await state.service.apply(access, plan)
+        except (MemoryOperationError, DiscordReadError) as error:
+            result.side_effect = "uncertain" if getattr(error, "uncertain", False) else "none"
+            raise
+        result.side_effect = "completed" if changed else "none"
+        result.data = data
+        if "memory_id" in data:
+            metrics["memory_id"] = data["memory_id"]
+        state.mutations += changed
+        state.outcomes["applied" if changed else "unchanged"] += 1
+        state.completed_write = True
+    except (MemoryOperationError, DiscordReadError) as error:
+        state.outcomes[error.code] += 1
+        result.fail(error.code, str(error))
+    finally:
+        if result.side_effect == "uncertain":
+            state.write_uncertain = True
+
+
+SCOPE = text("Memory scope, or null to search all accessible scopes", 10, choices=SCOPES)
+DISCLOSURE = text("Disclosure policy, or null to use the current or default policy", 10, choices=DISCLOSURES)
+CONTENT = text("Exact text supplied by the requester in the current message", MAX_CONTENT)
+EXPIRATION = text("Future ISO 8601 timestamp with a time zone, or null to leave expiration alone", 40)
+IDENTIFIER = text("Stable memory ID", 20, required=True)
+REVISION = {"type": "integer", "description": "Revision most recently retrieved for this memory",
+            "minimum": 1, "maximum": MAX_REVISION}
+PAGE = {"scope": SCOPE, "limit": integer("Page size, or null for the default", MAX_PAGE),
+        "offset": integer("Offset, or null for the first page", MAX_OFFSET, minimum=0)}
+
+
+def tool(name, description, schema, handler, *, action=None):
+    return Tool(name, description, schema, handler, uses_session=True, deduplicate=False,
+                available_properties=partial(properties, action=action))
+
+
+MEMORY_TOOLS = (
+    tool("search_memories", "Search accessible persistent memories using case-insensitive keywords.",
+         {"query": text("Words to match", MAX_QUERY, required=True), **PAGE}, read_memories),
+    tool("list_memories", "List accessible persistent memories in update order.", PAGE, read_memories),
+    tool("get_memory", "Read one accessible memory and its current revision.", {"memory_id": IDENTIFIER},
+         lambda session, execution, memory_id, *, can_continue: read_memories(session, execution, value=memory_id, can_continue=can_continue)),
+    tool("save_memory", "Silently save a durable personal detail, or save a shared memory for the audience the user requested.",
+         {"content": {**CONTENT, "type": "string"}, "scope": text("Memory scope", 10, required=True, choices=SCOPES),
+          "disclosure": DISCLOSURE, "expires_at": EXPIRATION}, partial(mutate_memory, action="save"), action="save"),
+    tool("update_memory", "Correct one accessible memory at its current revision, including a clear correction to a private detail just retrieved.",
+         {"memory_id": IDENTIFIER, "expected_revision": REVISION, "content": CONTENT, "disclosure": DISCLOSURE,
+          "expires_at": EXPIRATION, "clear_expiration": boolean("True to remove expiration; otherwise keep it unless a timestamp was supplied")},
+         lambda session, execution, memory_id, **arguments: mutate_memory(session, execution, "update", value=memory_id, **arguments),
+         action="update"),
+    tool("delete_memory", "Delete one accessible memory at its current revision when the user asks to forget it.",
+         {"memory_id": IDENTIFIER, "expected_revision": REVISION},
+         lambda session, execution, memory_id, **arguments: mutate_memory(session, execution, "delete", value=memory_id, **arguments),
+         action="delete"),
+)

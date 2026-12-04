@@ -72,6 +72,7 @@ class DiscordInvocation:
     prompted: bool
     # Only populated from authorized reads in this invocation.
     sources: dict = field(default_factory=dict, repr=False)
+    public_audience_sources: set = field(default_factory=set, repr=False)
     archives: dict = field(default_factory=dict, repr=False)
     private_members: set = field(default_factory=set, repr=False)
     pending_interpreter_files: list = field(default_factory=list, repr=False)
@@ -290,8 +291,10 @@ class DiscordInvocation:
             raise DiscordReadError("UNSUPPORTED_CHANNEL_TYPE", "This channel does not have a message timeline.")
         return channel
 
-    def note_channel(self, channel, *, history=False):
+    def note_channel(self, channel, *, history=False, public_audience=False):
         self.sources[channel.id] = history or self.sources.get(channel.id, False)
+        if public_audience:
+            self.public_audience_sources.add(channel.id)
 
     def recheck_channel(self, channel, *, history=False):
         current = self.current_channel(channel.id)
@@ -307,7 +310,9 @@ class DiscordInvocation:
                 await self.fetch_archive(channel_id)
         await self.verify_origin()
         for channel_id, history in self.sources.items():
-            if not self.authorized(self.current_channel(channel_id), history=history):
+            channel = self.current_channel(channel_id)
+            if (not self.authorized(channel, history=history)
+                    or (channel_id in self.public_audience_sources and not self.globally_readable(channel, history=history))):
                 raise unavailable()
 
     def summary(self):

@@ -1,0 +1,182 @@
+from contextlib import asynccontextmanager, suppress
+from hashlib import sha256
+from pathlib import Path
+
+from mysql.connector import Error
+from mysql.connector.aio import connect
+from mysql.connector.errorcode import ER_DUP_ENTRY, ER_NO_SUCH_TABLE
+
+from src.memory import MemoryOperationError, MemoryRecord, STORAGE_LIMITS, changed_memory
+from src.sql import SQL_CONN_PARAMS
+
+
+MIGRATION = Path(__file__).resolve().parents[1] / "setup" / "migrations" / "001_memories.sql"
+FIELDS = ("id, scope, owner_id, disclosure, guild_id, content, source_guild_id, source_channel_id, "
+          "source_message_id, source_direct, created_at, updated_at, expires_at, revision")
+ACTIVE = "(expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
+
+
+async def connect_memory():
+    # Karn's database is local, including installs without TLS configured on MariaDB.
+    return await connect(**SQL_CONN_PARAMS, autocommit=True, charset="utf8mb4",
+                         connection_timeout=4, read_timeout=4, write_timeout=4,
+                         ssl_disabled=SQL_CONN_PARAMS["host"] in ("localhost", "127.0.0.1", "::1"))
+
+
+def fingerprint(content):
+    return sha256(content.encode("utf-8")).digest()
+
+
+def visibility(audiences):
+    clauses, args = [], []
+    for audience in audiences:
+        clause = "(scope = %s AND owner_id = %s AND disclosure = %s AND guild_id = %s"
+        args.extend((audience.scope, audience.owner_id, audience.disclosure, audience.guild_id))
+        if audience.sources is not None:
+            placeholders = ", ".join(["%s"] * len(audience.sources))
+            clause += f" AND source_channel_id IN ({placeholders})"
+            args.extend(audience.sources)
+        clauses.append(clause + ")")
+    return "(" + " OR ".join(clauses or ["0"]) + ")", args
+
+
+def unavailable():
+    return MemoryOperationError("MEMORY_UNAVAILABLE", "Persistent memory storage could not complete this request.")
+
+
+def write_uncertain():
+    return MemoryOperationError("MEMORY_WRITE_UNCERTAIN", "The database could not confirm the change. Check the current memory before retrying.",
+                       uncertain=True)
+
+
+def duplicate():
+    return MemoryOperationError("MEMORY_DUPLICATE", "That content already exists with the selected scope and disclosure.")
+
+
+class MemoryStore:
+    def __init__(self, connection_factory=connect_memory, *, namespace=SQL_CONN_PARAMS["database"]):
+        self.connect = connection_factory
+        self.namespace = namespace
+
+    @asynccontextmanager
+    async def cursor(self):
+        conn = None
+        try:
+            conn = await self.connect()
+            async with await conn.cursor(buffered=True, dictionary=True) as cursor:
+                yield conn, cursor
+        except (Error, OSError):
+            raise unavailable() from None
+        finally:
+            if conn is not None:
+                with suppress(Error, OSError):
+                    await conn.close()
+
+    async def initialize(self):
+        async with self.cursor() as (_, cursor):
+            try:
+                await cursor.execute("SELECT id FROM Memories LIMIT 0")
+            except Error as error:
+                if error.errno != ER_NO_SUCH_TABLE:
+                    raise
+                await cursor.execute(MIGRATION.read_text(encoding="utf-8"))
+
+    async def get(self, audiences, row_id):
+        where, args = visibility(audiences)
+        async with self.cursor() as (_, cursor):
+            await cursor.execute(f"SELECT {FIELDS} FROM Memories WHERE {ACTIVE} AND {where} AND id = %s",
+                                 (*args, row_id))
+            row = await cursor.fetchone()
+        return MemoryRecord(**row) if row else None
+
+    async def listing(self, audiences, terms, limit, offset):
+        if not audiences:
+            return []
+        where, args = visibility(audiences)
+        for term in terms:
+            where += " AND content LIKE %s ESCAPE '!'"
+            pattern = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            args.append(f"%{pattern}%")
+        async with self.cursor() as (_, cursor):
+            await cursor.execute(f"SELECT {FIELDS} FROM Memories WHERE {ACTIVE} AND {where} "
+                                 "ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s",
+                                 (*args, limit + 1, offset))
+            return [MemoryRecord(**row) for row in await cursor.fetchall()]
+
+    async def create(self, access, plan):
+        digest = fingerprint(plan.content)
+        lock_scope = f"{self.namespace}:{plan.scope}:{plan.owner_id}"
+        lock_key = "karn-memory:" + fingerprint(lock_scope).hex()[:48]
+        async with self.cursor() as (conn, cursor):
+            # The lock spans the quota check and commit across all cooperating Karn processes.
+            # Closing this dedicated connection releases it, including after rollback or cancellation.
+            await cursor.execute("SELECT GET_LOCK(%s, 2) AS acquired", (lock_key,))
+            if (await cursor.fetchone())["acquired"] != 1:
+                raise MemoryOperationError("MEMORY_BUSY", "This memory scope is busy. Try again shortly.")
+            await conn.start_transaction(isolation_level="READ COMMITTED")
+            await cursor.execute("DELETE FROM Memories WHERE scope = %s AND owner_id = %s AND expires_at <= UTC_TIMESTAMP(6)",
+                                 (plan.scope, plan.owner_id))
+            await cursor.execute(f"SELECT {FIELDS} FROM Memories WHERE scope = %s AND owner_id = %s "
+                                 "AND disclosure = %s AND guild_id = %s AND fingerprint = %s",
+                                 (plan.scope, plan.owner_id, plan.disclosure, plan.guild_id, digest))
+            if row := await cursor.fetchone():
+                existing = MemoryRecord(**row)
+                owner_private_save = plan.private_creation and existing.owner_id == access.user_id
+                if existing.content != plan.content or not (access.allows(existing) or owner_private_save):
+                    raise unavailable()
+                return existing.id, existing.revision, existing.expires_at, False
+            await cursor.execute("SELECT COUNT(*) AS quantity FROM Memories WHERE scope = %s AND owner_id = %s",
+                                 (plan.scope, plan.owner_id))
+            if (await cursor.fetchone())["quantity"] >= STORAGE_LIMITS[plan.scope]:
+                raise MemoryOperationError("MEMORY_LIMIT_REACHED", "This memory scope is full. Remove an entry or wait for it to expire.")
+            try:
+                await cursor.execute("INSERT INTO Memories (scope, owner_id, disclosure, guild_id, content, fingerprint, "
+                                     "source_guild_id, source_channel_id, source_message_id, source_direct, "
+                                     "created_by, updated_by, created_at, updated_at, expires_at) "
+                                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                                     "UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), %s)",
+                                     (plan.scope, plan.owner_id, plan.disclosure, plan.guild_id, plan.content, digest,
+                                      *plan.provenance, access.user_id, access.user_id, plan.expires_at))
+            except Error as error:
+                if error.errno == ER_DUP_ENTRY:
+                    raise duplicate() from None
+                raise
+            row_id = cursor.lastrowid
+            try:
+                await conn.commit()
+            except (Error, OSError):
+                raise write_uncertain() from None
+        return row_id, 1, plan.expires_at, True
+
+    async def update(self, plan):
+        before = plan.before
+        if (plan.content, plan.disclosure, plan.expires_at, plan.provenance) == (before.content, before.disclosure,
+                                                                              before.expires_at, before.provenance):
+            return False
+        async with self.cursor() as (_, cursor):
+            try:
+                await cursor.execute("UPDATE Memories SET disclosure = %s, guild_id = %s, content = %s, fingerprint = %s, "
+                                     "source_guild_id = %s, source_channel_id = %s, source_message_id = %s, source_direct = %s, "
+                                     "updated_by = %s, updated_at = UTC_TIMESTAMP(6), expires_at = %s, revision = revision + 1 "
+                                     f"WHERE id = %s AND revision = %s AND {ACTIVE}",
+                                     (plan.disclosure, plan.guild_id, plan.content, fingerprint(plan.content), *plan.provenance,
+                                      plan.requester[0], plan.expires_at, before.id, before.revision))
+            except Error as error:
+                if error.errno == ER_DUP_ENTRY:
+                    raise duplicate() from None
+                raise write_uncertain() from None
+            except OSError:
+                raise write_uncertain() from None
+            if cursor.rowcount != 1:
+                raise changed_memory()
+        return True
+
+    async def delete(self, plan):
+        async with self.cursor() as (_, cursor):
+            try:
+                await cursor.execute(f"DELETE FROM Memories WHERE id = %s AND revision = %s AND {ACTIVE}",
+                                     (plan.before.id, plan.before.revision))
+            except (Error, OSError):
+                raise write_uncertain() from None
+            if cursor.rowcount != 1:
+                raise changed_memory()

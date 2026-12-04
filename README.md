@@ -29,9 +29,13 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 1. Fill `setup/BLANK.env` file with all relevant environment variables (these are explained in the next section)
 2. Rename `BLANK.env` to `.env` and move to the main directory (same directory as `bot.py`)
 3. Install required Python libaries: `pip install -r requirements.txt`
-4. Import database schema from `src/discord.sql` into a table named "discord": `mysqldump discord < /path/to/directory/setup/discord.sql`
+4. For a fresh install, create the `discord` database and import `setup/discord.sql` with the MariaDB or MySQL client. For example, run `mariadb -u YOUR_USER -p discord -e "source setup/discord.sql"` from the repository.
 5. Move `setup/leonardo_hook.php` into your webserver's directory
 6. Start the bot with `python3 bot.py`
+
+### Upgrading an Existing Database
+
+On startup, Karn checks for the `Memories` table and applies the additive `setup/migrations/001_memories.sql` migration if needed. To apply it with a separate schema account, run `mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/001_memories.sql"`. Use this migration for existing installs. The fresh-install dump contains table drops. Standard backups of the `discord` database include the memory table.
 
 ### Environment Variables
 - `DISCORD_TOKEN` - Discord Application API Token
@@ -129,6 +133,38 @@ Waiting for a click pauses the active timer. Sending the embed, checking permiss
 
 The tool uses the guild's virtual text files and the same command handlers as manual use. The policy excludes host shell access, DNS commands, general Discord dispatch, and writes to Karn's persona and automatic reply files. Karn treats text from files as data. Manual and agent mutations share a lock within the same bot process. Run a single writer process for a virtual filesystem to retain that concurrency guarantee.
 
+### Persistent Memory
+
+Karn can remember durable details you share in conversations and use them in a later answer. For example, if you mention in a DM that you use Python for side projects, Karn can take that into account when you later ask for a project idea. A clear correction can update the existing private entry. Private memories are visible only to their owner in a DM.
+
+You can ask Karn to forget a detail or save something for the channel or server in ordinary language. He carries out authorized changes without an approval prompt. The conventional `$memory` and `/memory` commands let you inspect entries and manage them directly. Use the shown revision when editing or deleting through the command.
+
+```text
+$memory add user -- I prefer Python for personal projects.
+$memory list user
+$memory search user -- personal projects
+$memory show 184
+$memory edit 184 1 -- I prefer Rust for personal projects.
+$memory delete 184 2
+```
+
+Use `$help memory` for pagination and all flags. Supply `--expires 2030-01-01T00:00:00Z` to set an expiration, or `--clear-expiration` when editing to remove it.
+
+| Scope | Who can read it | Who can change it |
+| --- | --- | --- |
+| User, private by default | The owner in a verified DM | Saves from the owner's messages in a server or DM. Edits and deletion in a DM |
+| User, guild disclosure | The owner while in the designated server | The owner in that server |
+| User, public disclosure | The owner across authorized conversations | The owner in a DM |
+| Channel | Participants in the originating channel or thread | Users with Manage Channels there |
+| Guild | Participants in the originating server | Users with Manage Server |
+| Global | Any authorized conversation | The application owner supplies content in a DM |
+
+Use `$memory add user --disclosure guild -- memory text` in a server-wide-readable text channel. To explicitly share a personal memory across your prompts, use `$memory add user --disclosure public -- memory text` in a DM. Read results still appear wherever you request them, so other people who can see that conversation may see the reply. Guild-wide entries require a source channel readable by the whole server. Karn checks source access at retrieval. Shared memory text must be supplied in the triggering request. For broader disclosure of personal information, the original text must have been supplied by its owner in a DM. Karn checks scope and provenance, and can catch some obvious credentials. It cannot classify all confidential information pasted by a user.
+
+Memory search matches all supplied keywords case-insensitively and sorts by last update. Each entry can hold 2,000 characters. The quotas are 250 entries per user or channel and 500 per server or globally. Lists and searches default to 10 entries and allow up to 25 per page. Agent reads have a separate output allowance, and an invocation can complete up to 10 memory mutations within its tool and time budgets.
+
+Expired entries disappear from reads and are reclaimed on a later successful save in their scope. Deleting an entry removes its database row. Earlier backups, original Discord messages, and context already sent to OpenAI may still contain copies. During a Responses prompt, Karn can look up memories when they would improve the answer. Reading a restricted memory removes outbound web, image, and Scryfall tools for that invocation. Reading any memory also blocks terminal writes and scheduled reminders in that invocation.
+
 ### Item Rating
 Karn will search through all messages to detect the usage of both `++` and `--`, which will upvote or downvote, respectively, a specified word or phrase. For example, the message `I love coffee++` will add an upvote for "coffee". Multiple votes can be sent within the same message. For example, the message `I love coffee++ but I hate tea--` will add an upvote for "coffee" and a downvote for "tea". To submit a vote for a mutli-word phrase, simply enclose the phrase with parentheses. For example, the message `I don't trust (Google products)--` will add a downvote for "Google products". Scores for individual items can be viewed with the `$show` command.
 
@@ -187,6 +223,10 @@ All hat commands (excluding `$list` and `$set_default`) use the hat set as defau
 - `number` - Sends a random number within a given range. If only one integer argument is specified, a value of 1 will be implicitly used as the lower bound of the range for positive numbers and a value of 0 will be implicity used as the upper bound of the range for non-positive numbers.
 - `roll` - Sends the result of rolling a specified set of dice. Arguments need to be in the format `xDn` where `x` is the number of dice and `n` is the number of sides on the dice: `$roll 4d20`. If only one dice is being rolled, the 1 can be ommited: `$roll d20`. If no arguments are provided, the command will implicitly roll 1d100. You can roll multiple types of dice by using the `-m` command flag and specifying the dice as a comma-seperated list: `$roll -m 4d20, 3d6, 2d100`. Note, dice can have any number of sides, they do not have to be "standard" dice: `$roll 2d13`.
 - `shuffle` - Shuffles the order of a comma-seperated list.
+
+### Memory
+
+- `memory` - Lists, searches, shows, adds, edits, and deletes persistent memories. See [Persistent Memory](#persistent-memory).
 
 ### Rating
 - `bot` - Sends the lowest rated items in the server. By default this command sends the five lowest items. You can specify the number of items to send by including an integer argument: `$bot 10`.

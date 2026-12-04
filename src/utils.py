@@ -129,7 +129,7 @@ def get_lines_from_file(guild_id, filename, join=False, stdin=None):
     return TR(stdout=''.join(lines) if join else lines, exit_code=0)
 
 def get_readme():
-    with open("README.md", 'r') as infile:
+    with open("README.md", 'r', encoding="utf-8") as infile:
         return infile.read()
 
 def get_supported_filetype(images, randomize=True):

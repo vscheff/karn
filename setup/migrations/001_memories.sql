@@ -1,0 +1,23 @@
+CREATE TABLE IF NOT EXISTS `Memories` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `scope` ENUM('user', 'channel', 'guild', 'global') NOT NULL,
+  `owner_id` BIGINT UNSIGNED NOT NULL,
+  `disclosure` ENUM('private', 'channel', 'guild', 'public') NOT NULL,
+  `guild_id` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  `content` VARCHAR(2000) NOT NULL,
+  `fingerprint` BINARY(32) NOT NULL,
+  `source_guild_id` BIGINT UNSIGNED DEFAULT NULL,
+  `source_channel_id` BIGINT UNSIGNED NOT NULL,
+  `source_message_id` BIGINT UNSIGNED NOT NULL,
+  `source_direct` BOOLEAN NOT NULL,
+  `created_by` BIGINT UNSIGNED NOT NULL,
+  `updated_by` BIGINT UNSIGNED NOT NULL,
+  `created_at` DATETIME(6) NOT NULL,
+  `updated_at` DATETIME(6) NOT NULL,
+  `expires_at` DATETIME(6) DEFAULT NULL,
+  `revision` INT UNSIGNED NOT NULL DEFAULT 1,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `memory_identity` (`scope`, `owner_id`, `disclosure`, `guild_id`, `fingerprint`),
+  KEY `memory_audience` (`scope`, `owner_id`, `disclosure`, `guild_id`, `updated_at`, `id`),
+  KEY `memory_expiration` (`scope`, `owner_id`, `expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
