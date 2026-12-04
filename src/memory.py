@@ -10,7 +10,7 @@ from src.LLM.discord_access import MESSAGE_TYPES, THREAD_TYPES, unavailable
 
 SCOPES = ("user", "channel", "guild", "global")
 DISCLOSURES = ("private", "channel", "guild", "public")
-DEFAULT_DISCLOSURE = dict(zip(SCOPES, DISCLOSURES))
+DEFAULT_DISCLOSURE = {"user": "public", "channel": "channel", "guild": "guild", "global": "public"}
 STORAGE_LIMITS = {"user": 250, "channel": 250, "guild": 500, "global": 500}
 MAX_CONTENT = 2000
 MAX_QUERY = 200
@@ -37,7 +37,7 @@ class MemoryOperationError(Exception):
 
 
 def missing_memory():
-    return MemoryOperationError("MEMORY_NOT_FOUND", "This memory is unavailable in the current conversation. Use a DM to manage personal memories.")
+    return MemoryOperationError("MEMORY_NOT_FOUND", "This memory is unavailable in the current conversation. Use a DM with Karn to find private memories.")
 
 
 def changed_memory():
@@ -101,7 +101,7 @@ def scope_filter(value):
 
 
 def is_private_personal(scope, disclosure):
-    return scope == "user" and disclosure in (None, "private")
+    return scope == "user" and disclosure == "private"
 
 
 def search_terms(query):
@@ -157,8 +157,8 @@ class MemoryAccess:
 
     def managing(self, scope, disclosure):
         if scope == "user":
-            if disclosure in ("private", "public") and self.guild_id is not None:
-                raise denied("Use a DM with Karn to manage private or public personal memories.")
+            if disclosure == "private" and self.guild_id is not None:
+                raise denied("Use a DM with Karn to manage private personal memories.")
             if disclosure == "guild" and self.guild_id is None:
                 raise denied("Manage a guild-restricted personal memory in its server.")
         elif scope == "channel":
@@ -187,10 +187,7 @@ async def memory_access(scope, *, write=False, global_write=False):
         await scope.verify_origin()
     channel = scope.cached_channel(scope.origin.id)
     if scope.guild_id is None:
-        actor = channel.recipient
-        if getattr(actor, "bot", False):
-            raise unavailable()
-        owner = await scope.request("memory_owner", scope.bot.is_owner, actor) if global_write else False
+        owner = await scope.request("memory_owner", scope.bot.is_owner, scope.dm_participant) if global_write else False
         return MemoryAccess(scope.user_id, None, channel.id, scope.trigger_id, application_owner=owner)
 
     guild = scope.guild
@@ -264,7 +261,7 @@ def policy(access, scope, disclosure, *, content_supplied, direct, before=None):
             raise MemoryOperationError("INVALID_DISCLOSURE", "Create a guild-restricted memory in its server to choose that policy.")
         if disclosure == "public" and (before.source_guild_id is not None or not before.source_direct):
             raise MemoryOperationError("INVALID_DISCLOSURE", "Public personal memories need text supplied directly by their owner in a DM.")
-    narrowing_in_guild = (before and scope == "user" and before.disclosure == "guild"
+    narrowing_in_guild = (before and scope == "user" and before.disclosure in ("guild", "public")
                           and disclosure == "private" and not content_supplied)
     direct_private_creation = before is None and direct and is_private_personal(scope, disclosure)
     if not narrowing_in_guild and not direct_private_creation:

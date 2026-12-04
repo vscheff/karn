@@ -106,6 +106,9 @@ async def on_message(msg):
         
         return await bot.process_commands(msg)
     
+    if msg.guild is None and msg.channel.type == discord.ChannelType.private:
+        return await bot.get_cog("AI").send_reply(msg)
+
     if not await send_line(msg, bot):
         if not await bot.get_cog("Games").wordle_listener(msg):
             await bot.get_cog("AI").send_reply(msg)

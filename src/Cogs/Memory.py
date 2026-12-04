@@ -13,7 +13,7 @@ from src.utils import package_message
 
 
 logger = getLogger("discord.karn.memory")
-MEMORY_HELP = """Lists, searches, and manages persistent memories. Use a DM with Karn to view or edit private memories or manage public personal memories.
+MEMORY_HELP = """Lists, searches, and manages persistent memories. You can also ask Karn to remember, recall, correct, or forget something in conversation.
 
 **Syntax**
 `$memory list [scope] [--limit N] [--offset N]`
@@ -23,9 +23,10 @@ MEMORY_HELP = """Lists, searches, and manages persistent memories. Use a DM with
 `$memory edit ID REVISION [--disclosure POLICY] [--expires TIMESTAMP | --clear-expiration] [-- replacement text]`
 `$memory delete ID REVISION`
 
-Scope is user, channel, guild, or global. Personal memories default to private. A user can choose guild disclosure when writing in
-a server-wide-readable text channel, or public disclosure when writing in a DM. Shared scope policies are channel, guild, and public,
-respectively. Channel changes require Manage Channels. Guild changes require Manage Server. Global changes require the application owner.
+Scope is user, channel, guild, or global. Personal memories default to public disclosure, which lets Karn recall them for their
+owner across conversations. Choose private for DM-only access or guild for access in one server. A guild-disclosed memory needs a
+source channel the whole server can read. Channel changes require Manage Channels. Guild changes require Manage Server. Global
+changes require the application owner.
 Use a future ISO 8601 timestamp with a time zone for expiration. Use the current revision shown by list or show for edits and deletes.
 The slash command accepts the same request text."""
 

@@ -1,5 +1,5 @@
 from asyncio import Lock, TimeoutError, sleep, wait_for
-from discord import AllowedMentions, ClientException, Embed, File, HTTPException, Interaction, Message
+from discord import AllowedMentions, ChannelType, ClientException, Embed, File, HTTPException, Interaction, Message
 from discord.app_commands import ContextMenu
 from discord.ext.tasks import loop
 from discord.ext.commands import Bot, Cog, Context, errors, hybrid_command
@@ -595,9 +595,13 @@ class AI(Cog):
 
     # Called to read through server messages and feed them into the $prompt command if necessary
     async def send_reply(self, msg):
+        if msg.guild is None and msg.channel.type == ChannelType.private and not msg.author.bot:
+            return await self.make_llm_request(await self.bot.get_context(msg))
+
         # Check if the message contains the bot's name (Karn) but not as a voted item (Karn++ or Karn--)
         # https://regex101.com/r/qA25Ux/1
-        if search(r"[Kk]arn(?:\Z|[^+\-])", msg.clean_content):
+        mentioned = any(user.id == self.bot.user.id for user in getattr(msg, "mentions", ()))
+        if mentioned or search(r"[Kk]arn(?:\Z|[^+\-])", msg.clean_content):
             clean_lower = msg.clean_content.lower()
             
             if msg.guild is not None:

@@ -70,6 +70,7 @@ class DiscordInvocation:
     trigger_id: int
     trigger_time: object
     prompted: bool
+    dm_sender: object = field(default=None, repr=False)
     # Only populated from authorized reads in this invocation.
     sources: dict = field(default_factory=dict, repr=False)
     public_audience_sources: set = field(default_factory=set, repr=False)
@@ -94,7 +95,20 @@ class DiscordInvocation:
         if (ctx.channel.id != trigger.channel.id or ctx.author.id != trigger.author.id
                 or guild_id != getattr(trigger.guild, "id", None)):
             return None
-        return cls(settings, ctx.bot, ctx.channel, guild_id, ctx.author.id, trigger.id, trigger.created_at, prompted)
+        dm_sender = None
+        if guild_id is None and ctx.channel.type == ChannelType.private:
+            interaction = getattr(ctx, "interaction", None)
+            if interaction is not None and not interaction.context.dm_channel:
+                return None
+            # The gateway identifies the sender even when the DM channel has no recipient metadata.
+            dm_sender = trigger.author
+        return cls(settings, ctx.bot, ctx.channel, guild_id, ctx.author.id, trigger.id, trigger.created_at, prompted,
+                   dm_sender=dm_sender)
+
+    @property
+    def dm_participant(self):
+        recipient = getattr(self.origin, "recipient", None)
+        return self.dm_sender if recipient is None else recipient
 
     @property
     def enabled(self):
@@ -215,8 +229,9 @@ class DiscordInvocation:
         if channel is None:
             return False
         if self.guild_id is None:
+            participant = self.dm_participant
             return (channel is self.origin and channel.type == ChannelType.private
-                    and getattr(getattr(channel, "recipient", None), "id", None) == self.user_id)
+                    and getattr(participant, "id", None) == self.user_id and not participant.bot)
         guild = self.guild
         if (guild is None or getattr(getattr(channel, "guild", None), "id", None) != guild.id
                 or channel.type not in GUILD_CHANNEL_TYPES):

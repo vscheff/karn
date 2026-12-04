@@ -109,7 +109,7 @@ Ask Karn about a channel, member, role, voice occupancy, event, emoji, or earlie
 
 Karn requests **Server Members Intent**, **Message Content Intent**, and **Presence Intent**. Enable all three on the application's Bot page in the [Discord Developer Portal](https://discord.com/developers/applications). Member lists use the gateway cache and report partial membership when appropriate. Exact member lookup can fetch one member. For larger or incomplete caches, an unobserved presence stays unknown. Discord combines offline and invisible. Voice and stage membership means currently connected, while text-channel membership means permission to view the channel. Role results omit roster counts.
 
-Karn checks its own and the requester's effective channel permissions, including history rights and voice connect where applicable. Same-channel history, including default prompt history, requires the audience to have history access as well. Another channel in the same guild must grant the required access to `@everyone` without a relevant role or member deny. This deliberately excludes restricted cross-channel configurations, including those an administrator can see. Age-restricted channels and private threads stay in their own conversation. Private-thread access requires Discord-confirmed membership or Manage Threads. Discovery uses cached threads. An explicit ID or link can resolve an authorized archived public thread. Group DMs, unresolved DM recipients, other DM conversations, and other guilds are outside the scope.
+Karn checks its own and the requester's effective channel permissions, including history rights and voice connect where applicable. Same-channel history, including default prompt history, requires the audience to have history access as well. Another channel in the same guild must grant the required access to `@everyone` without a relevant role or member deny. This deliberately excludes restricted cross-channel configurations, including those an administrator can see. Age-restricted channels and private threads stay in their own conversation. Private-thread access requires Discord-confirmed membership or Manage Threads. Discovery uses cached threads. An explicit ID or link can resolve an authorized archived public thread. DM lookups are limited to the current one-to-one conversation with Karn. Guild lookups are limited to the current server.
 
 History defaults to 25 messages and returns oldest first within each page, with pagination cursors where available. Pins are newest pin first. History, pins, and search are bounded by the triggering request. Messages edited after the trigger are omitted. Guild search calls Discord's [official guild message search endpoint](https://docs.discord.com/developers/resources/message#search-guild-messages) using discord.py's authenticated, rate-limited HTTP client. Each request includes authorized channel IDs, and Karn checks every result again. Search covers up to 500 authorized cached channels and threads per request when no channel is specified. Supply a channel ID to narrow the search or to search an authorized archived public thread. Search coverage can be incomplete during indexing, and Karn omits Discord's guild-wide result counts. An unavailable endpoint returns an error.
 
@@ -135,9 +135,9 @@ The tool uses the guild's virtual text files and the same command handlers as ma
 
 ### Persistent Memory
 
-Karn can remember durable details you share in conversations and use them in a later answer. For example, if you mention in a DM that you use Python for side projects, Karn can take that into account when you later ask for a project idea. A clear correction can update the existing private entry. Private memories are visible only to their owner in a DM.
+Karn can remember durable details you share and use them in later answers. Tell him “Remember that my favorite board game is Terraforming Mars” in a server or DM. You can ask about it later from another channel, server, or DM using the same Discord account. A clear correction can update a preference, and you can ask Karn to forget it. Say “Remember privately that…” to keep an entry available only in DMs with Karn. Entries already marked private use that same DM-only policy.
 
-You can ask Karn to forget a detail or save something for the channel or server in ordinary language. He carries out authorized changes without an approval prompt. The conventional `$memory` and `/memory` commands let you inspect entries and manage them directly. Use the shown revision when editing or deleting through the command.
+You can also name a channel or server audience when you want to save something for other people. Karn carries out authorized changes without an approval prompt. The `$memory` and `/memory` commands provide direct access to the entries. Use the shown revision when editing or deleting through the command.
 
 ```text
 $memory add user -- I prefer Python for personal projects.
@@ -152,14 +152,14 @@ Use `$help memory` for pagination and all flags. Supply `--expires 2030-01-01T00
 
 | Scope | Who can read it | Who can change it |
 | --- | --- | --- |
-| User, private by default | The owner in a verified DM | Saves from the owner's messages in a server or DM. Edits and deletion in a DM |
+| User, across conversations by default (`public`) | The owner across authorized conversations | The owner across authorized conversations |
+| User, private disclosure | The owner in a verified DM | The owner can save in a server or DM. Edits and deletion are available in a DM |
 | User, guild disclosure | The owner while in the designated server | The owner in that server |
-| User, public disclosure | The owner across authorized conversations | The owner in a DM |
 | Channel | Participants in the originating channel or thread | Users with Manage Channels there |
 | Guild | Participants in the originating server | Users with Manage Server |
 | Global | Any authorized conversation | The application owner supplies content in a DM |
 
-Use `$memory add user --disclosure guild -- memory text` in a server-wide-readable text channel. To explicitly share a personal memory across your prompts, use `$memory add user --disclosure public -- memory text` in a DM. Read results still appear wherever you request them, so other people who can see that conversation may see the reply. Guild-wide entries require a source channel readable by the whole server. Karn checks source access at retrieval. Shared memory text must be supplied in the triggering request. For broader disclosure of personal information, the original text must have been supplied by its owner in a DM. Karn checks scope and provenance, and can catch some obvious credentials. It cannot classify all confidential information pasted by a user.
+Memory-assisted replies appear wherever you ask Karn, so others who can see the conversation can see the reply. Guild-wide entries require a source channel readable by the whole server, and Karn checks that access again at retrieval. Supply new memory text in the request that saves it. To broaden the disclosure of an existing restricted entry, the original text must have been supplied directly by its owner in a DM. Karn checks scope and provenance and rejects some obvious credentials.
 
 Memory search matches all supplied keywords case-insensitively and sorts by last update. Each entry can hold 2,000 characters. The quotas are 250 entries per user or channel and 500 per server or globally. Lists and searches default to 10 entries and allow up to 25 per page. Agent reads have a separate output allowance, and an invocation can complete up to 10 memory mutations within its tool and time budgets.
 

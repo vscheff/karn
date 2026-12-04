@@ -85,8 +85,8 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         await self.store.initialize()
         origin = replace(self.guild, public_sources=(), manage_channel=False, manage_guild=False)
         draft = "I use Vim for personal projects."
-        saved, created = await self.save(origin, draft)
-        duplicate, repeated = await self.save(self.foreign_guild, draft)
+        saved, created = await self.save(origin, draft, disclosure="private")
+        duplicate, repeated = await self.save(self.foreign_guild, draft, disclosure="private")
         self.assertTrue(created)
         self.assertFalse(repeated)
         self.assertEqual(saved, duplicate)
@@ -102,13 +102,13 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sql_filters_ownership_audience_provenance_and_counts_before_paging(self):
         await self.store.initialize()
-        own_dm, _ = await self.save(self.dm, "Private Python")
-        visible, _ = await self.save(self.dm, "Public Python", disclosure="public")
+        own_dm, _ = await self.save(self.dm, "Private Python", disclosure="private")
+        visible, _ = await self.save(self.guild, "Public Python")
         guild_user, _ = await self.save(self.guild, "Personal server Python", disclosure="guild")
         local, _ = await self.save(self.guild, "Channel Python", scope="channel")
         guild, _ = await self.save(self.guild, "Guild Python", scope="guild")
         public, _ = await self.save(self.owner, "Global Python", scope="global")
-        await self.save(replace(self.dm, user_id=12, channel_id=72), "Another private Python")
+        await self.save(replace(self.dm, user_id=12, channel_id=72), "Another private Python", disclosure="private")
 
         rows = await self.service.listing(self.guild, query="python", limit=2)
         self.assertEqual(len(rows), 3)  # Two requested rows plus one eligible look-ahead.

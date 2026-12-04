@@ -9,8 +9,8 @@ from src.LLM.discord_access import DiscordReadError
 from src.LLM.discord_tools import boolean, integer, text
 from src.LLM.tools import Tool
 from src.memory import DEFAULT_DISCLOSURE, DEFAULT_PAGE, DISCLOSURES, MAX_CONTENT, MAX_OFFSET, MAX_PAGE, MAX_QUERY, \
-                       MAX_REVISION, SCOPES, MemoryOperationError, check_memory_results, is_private_personal, \
-                       memory_access, memory_text, prepare_memory
+                       MAX_REVISION, SCOPES, MemoryOperationError, check_memory_results, memory_access, memory_text, \
+                       prepare_memory
 
 
 MAX_MUTATIONS = 10
@@ -33,10 +33,14 @@ AUDIENCES = {
     "server": ("guild", "guild"),
     "global": ("global", "public"),
 }
+PERSONAL_AUDIENCES = {AUDIENCES["private"], AUDIENCES["public"]}
 SCOPE_REQUEST = re.compile(
     r"(?:^(?:save|store|add|record|put|keep|share)\s+|\b(?:as|in|to)\s+)(?:(?:a|the|our|this)\s+)?"
     r"(private|public|guild-restricted|channel|thread|guild|server|global) memor(?:y|ies)\b", re.I)
 CONVERSATION_AUDIENCE = re.compile(r"\bfor (?:this|the|our) (?:whole |entire )?(channel|thread|guild|server)\s*[.!?]?$", re.I)
+PRIVATE_REQUEST = re.compile(r"\b(?:privately|DM[- ]only|only in (?:our |a )?DMs?|between us)\b", re.I)
+PRIVATE_SUFFIX = re.compile(
+    r"\b(?:as a private memory|only in (?:our |a )?DMs?|keep (?:it|this|that) (?:just )?between us)[.!?]?\s*$", re.I)
 DISCLOSURE_REQUEST = re.compile(
     r"^(?:make|mark|set|change|update|edit)\b.*\bmemor(?:y|ies)(?:\s+#?\d+)?\s+"
     r"(?:(?:disclosure|visibility)\s+)?(?:to\s+|as\s+)?(?:be\s+)?(private|public|guild-restricted)\b", re.I)
@@ -48,7 +52,7 @@ class MemoryInvocation:
     prompt: str = field(repr=False)
     intents: frozenset = frozenset()
     requested_audiences: frozenset = frozenset()
-    private_revisions: dict = field(default_factory=dict, repr=False)
+    personal_revisions: dict = field(default_factory=dict, repr=False)
     mutations: int = 0
     result_bytes: int = 0
     result_tokens: int = 0
@@ -66,7 +70,9 @@ class MemoryInvocation:
             body = words[1] if len(words) > 1 else ""
         body = re.sub(rf"^(?:<@!?{bot_id}>|Karn\b)[,\s]+", "", body, count=1, flags=re.I)
         intents, audiences = set(), set()
-        request_text = QUOTED_TEXT.sub(" ", body)
+        # The separator keeps words on opposite sides of a quote from matching one excerpt.
+        unquoted = QUOTED_TEXT.sub("\0", body)
+        request_text = unquoted.replace("\0", " ")
         for clause in re.split(r"(?<=[.!?;])\s+|\n+", request_text):
             request = REQUEST_PREFIX.sub("", clause.lstrip(), count=1)
             action = next((action for action, pattern in INTENTS if pattern.match(request)), None)
@@ -77,8 +83,13 @@ class MemoryInvocation:
                 header = re.split(r"\s+that(?!\s+(?:as|for|in)\b)\s+|:\s+|\s+--\s+", request, maxsplit=1, flags=re.I)[0]
                 names = (SCOPE_REQUEST.findall(header) + CONVERSATION_AUDIENCE.findall(header)
                          if action == "save" else DISCLOSURE_REQUEST.findall(header))
+                if action == "save" and (PRIVATE_REQUEST.search(header) or PRIVATE_SUFFIX.search(request)):
+                    names.append("private")
                 audiences.update(AUDIENCES[name.lower()] for name in names)
-        return cls(service, body, frozenset(intents), frozenset(audiences))
+        if "save" in intents and PRIVATE_SUFFIX.search(request_text):
+            audiences.add(AUDIENCES["private"])
+        source_text = body if intents & {"save", "update"} else unquoted
+        return cls(service, source_text, frozenset(intents), frozenset(audiences))
 
     def summary(self):
         return {"mutations": self.mutations, "result_bytes": self.result_bytes, "restricted": self.restricted,
@@ -104,12 +115,15 @@ def properties(session, schema, *, action=None):
     if action == "save":
         if "delete" in state.intents and "save" not in state.intents:
             return None
-        if "save" in state.intents and state.requested_audiences - {("user", "private")}:
+        requested = state.requested_audiences if "save" in state.intents else frozenset()
+        if requested - PERSONAL_AUDIENCES:
             return schema
+        disclosures = [disclosure for disclosure in ("public", "private")
+                       if not requested or ("user", disclosure) in requested]
         # The handler also checks scope and disclosure if a call ignores this schema.
         return {**schema, "scope": {**schema["scope"], "enum": ["user"]},
-                "disclosure": {**schema["disclosure"], "enum": ["private", None]}}
-    if action == "update" and state.private_revisions and "delete" not in state.intents:
+                "disclosure": {**schema["disclosure"], "enum": [*disclosures, None]}}
+    if action == "update" and state.personal_revisions and "delete" not in state.intents:
         return schema
     return schema if action in state.intents else None
 
@@ -126,8 +140,8 @@ def finish_read(session, data, rows):
         scope.retrieved_data |= state.restricted
         scope.note_channel(scope.cached_channel(scope.origin.id))
         for row in rows:
-            if is_private_personal(row.scope, row.disclosure):
-                state.private_revisions[str(row.id)] = row.revision
+            if (row.scope, row.disclosure) in PERSONAL_AUDIENCES:
+                state.personal_revisions[str(row.id)] = row.revision
             elif row.disclosure == "guild":
                 scope.note_channel(scope.cached_channel(row.source_channel_id), history=True, public_audience=True)
 
@@ -184,16 +198,15 @@ async def read_memories(session, execution, *, can_continue, scope=None, limit=N
 
 def allows_mutation(state, action, arguments):
     if action == "save":
-        scope = arguments["scope"]
-        disclosure = arguments["disclosure"] or DEFAULT_DISCLOSURE.get(scope)
-        if is_private_personal(scope, disclosure):
-            return "delete" not in state.intents or "save" in state.intents
-        return "save" in state.intents and (scope, disclosure) in state.requested_audiences
+        audience = arguments["scope"], arguments["disclosure"]
+        if "save" in state.intents and state.requested_audiences:
+            return audience in state.requested_audiences
+        return audience in PERSONAL_AUDIENCES and ("delete" not in state.intents or "save" in state.intents)
     if action in state.intents:
         return True
     return (action == "update" and "delete" not in state.intents and arguments.get("content") is not None
             and not any(arguments.get(key) for key in ("disclosure", "expires_at", "clear_expiration"))
-            and state.private_revisions.get(arguments["value"]) == arguments["expected_revision"])
+            and state.personal_revisions.get(arguments["value"]) == arguments["expected_revision"])
 
 
 async def mutate_memory(session, execution, action, *, can_continue, **arguments):
@@ -204,22 +217,25 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
         return result.fail("MEMORY_WRITE_CLOSED", "A previous memory write could not be verified.")
     if not can_continue or state.mutations >= MAX_MUTATIONS or session.remaining_seconds < 1:
         return result.fail("EXECUTION_LIMIT_EXCEEDED", "The invocation cannot continue with another memory change.")
+    if action == "save" and arguments["disclosure"] is None:
+        scope = arguments["scope"]
+        requested = [disclosure for requested_scope, disclosure in state.requested_audiences if scope == requested_scope]
+        arguments["disclosure"] = requested[0] if len(requested) == 1 else DEFAULT_DISCLOSURE[scope]
     if not allows_mutation(state, action, arguments):
-        return result.fail("MEMORY_INTENT_REQUIRED", "This change needs a direct request or a correction to a private memory just retrieved.")
+        return result.fail("MEMORY_INTENT_REQUIRED", "This change needs a direct request or a correction to a personal memory just retrieved.")
     metrics = execution.memory = {"operation": action, "scope": arguments.get("scope")}
     try:
-        private_save = action == "save" and is_private_personal(arguments.get("scope"), arguments.get("disclosure"))
         automatic_edit = action == "update" and action not in state.intents
         if arguments.get("content") is not None:
             content = memory_text(arguments["content"])
             arguments["direct"] = content in state.prompt.replace("\r\n", "\n").replace("\r", "\n")
-            if not arguments["direct"] and (private_save or automatic_edit or session.discord.retrieved_data or state.read_content):
+            if not arguments["direct"] and (action == "save" or automatic_edit or session.discord.retrieved_data or state.read_content):
                 raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Use exact text from the triggering message for this memory.")
         plan = await prepare_memory(state.service, session.discord, action, **arguments)
         metrics["scope"] = plan.scope
         if plan.before:
             metrics["memory_id"] = str(plan.before.id)
-            if automatic_edit and not is_private_personal(plan.before.scope, plan.before.disclosure):
+            if automatic_edit and (plan.before.scope, plan.before.disclosure) not in PERSONAL_AUDIENCES:
                 raise MemoryOperationError("MEMORY_INTENT_REQUIRED", "Ask directly to edit a shared memory.")
             if plan.disclosure != plan.before.disclosure and (plan.scope, plan.disclosure) not in state.requested_audiences:
                 raise MemoryOperationError("MEMORY_INTENT_REQUIRED", "Ask directly for the intended disclosure of this memory.")
@@ -249,7 +265,8 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
 
 
 SCOPE = text("Memory scope, or null to search all accessible scopes", 10, choices=SCOPES)
-DISCLOSURE = text("Disclosure policy, or null to use the current or default policy", 10, choices=DISCLOSURES)
+DISCLOSURE = text("Use null for the default or existing audience. For user memories, public follows the requester across conversations and private is DM-only.",
+                  10, choices=DISCLOSURES)
 CONTENT = text("Exact text supplied by the requester in the current message", MAX_CONTENT)
 EXPIRATION = text("Future ISO 8601 timestamp with a time zone, or null to leave expiration alone", 40)
 IDENTIFIER = text("Stable memory ID", 20, required=True)
@@ -270,10 +287,10 @@ MEMORY_TOOLS = (
     tool("list_memories", "List accessible persistent memories in update order.", PAGE, read_memories),
     tool("get_memory", "Read one accessible memory and its current revision.", {"memory_id": IDENTIFIER},
          lambda session, execution, memory_id, *, can_continue: read_memories(session, execution, value=memory_id, can_continue=can_continue)),
-    tool("save_memory", "Silently save a durable personal detail, or save a shared memory for the audience the user requested.",
+    tool("save_memory", "Save a durable detail for the requester across their conversations, or for an audience they request.",
          {"content": {**CONTENT, "type": "string"}, "scope": text("Memory scope", 10, required=True, choices=SCOPES),
           "disclosure": DISCLOSURE, "expires_at": EXPIRATION}, partial(mutate_memory, action="save"), action="save"),
-    tool("update_memory", "Correct one accessible memory at its current revision, including a clear correction to a private detail just retrieved.",
+    tool("update_memory", "Correct one accessible memory at its current revision, including a clear correction to a personal detail just retrieved.",
          {"memory_id": IDENTIFIER, "expected_revision": REVISION, "content": CONTENT, "disclosure": DISCLOSURE,
           "expires_at": EXPIRATION, "clear_expiration": boolean("True to remove expiration; otherwise keep it unless a timestamp was supplied")},
          lambda session, execution, memory_id, **arguments: mutate_memory(session, execution, "update", value=memory_id, **arguments),
