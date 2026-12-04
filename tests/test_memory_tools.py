@@ -481,6 +481,83 @@ class MemoryToolTests(PromptTestCase):
         self.assertEqual(self.store.rows[int(saved.data["memory_id"])].owner_id, ctx.channel.id)
         ctx.send.assert_not_awaited()
 
+    async def test_natural_guild_convention_can_be_saved_and_recalled_by_another_member(self):
+        evidence = "our regular board game nights are on Sundays."
+        stored = "The server holds its regular board game nights on Sundays."
+        self.ctx.message.content = self.ctx.message.clean_content = (
+            f"Karn Remember as a guild-wide convention that {evidence}"
+        )
+        self.members[self.author.id].guild_permissions = Permissions(manage_guild=True)
+        args = self.save_arguments(evidence[0].upper() + evidence[1:], scope="guild")
+        self.sdk.responses.create.side_effect = [
+            response(call("save_memory", dumps(args), "save"), response_id="save"),
+            response(text=dumps({"content": stored}), response_id="draft"),
+            response(text="I'll remember that for this server."),
+        ]
+        with patch.object(self.bot, "get_context", new=AsyncMock(return_value=self.ctx)), \
+                patch.object(self.cog.agent.client, "compose_memory", self.compose_memory), \
+                patch("src.Cogs.AI.send_tts_if_in_vc", new_callable=AsyncMock):
+            await self.cog.send_reply(self.ctx.message)
+        asked, drafted, continued = [item.kwargs for item in self.sdk.responses.create.await_args_list]
+        tool = next(tool for tool in asked["tools"] if tool.get("name") == "save_memory")
+        properties = tool["parameters"]["properties"]
+        self.assertEqual(properties["scope"]["enum"], ["guild"])
+        self.assertEqual(properties["disclosure"]["enum"], ["guild", None])
+        self.assertEqual(loads(drafted["input"]), {"scope": "guild", "evidence": evidence.rstrip(".")})
+        result = loads(continued["input"][0]["output"])
+        self.assertEqual(result["side_effect"], "completed")
+        row, = self.store.rows.values()
+        self.assertEqual((row.scope, row.disclosure, row.owner_id, row.content), ("guild", "guild", self.guild.id, stored))
+
+        other_channel = copy(self.channel)
+        other_channel.id = 32
+        self.channels[other_channel.id] = other_channel
+        self.guild.channels.append(other_channel)
+        other = SimpleNamespace(id=22, bot=False, display_name="Another member")
+        question = self.message(other, "Karn When are board game nights?", message_id=42)
+        question.channel = other_channel
+        ctx = self.context_for(question)
+        answer = await self.invoke_tool(ctx, self.session(ctx), "search_memories",
+                                        {"query": "board game nights", "scope": "guild", "limit": None, "offset": None})
+        self.assertEqual([entry["content"] for entry in answer.data["memories"]], [stored])
+
+    async def test_natural_guild_save_still_checks_audience_permission_and_source_visibility(self):
+        evidence = "We play on Sundays."
+        self.ctx.message.content = f"Karn Could you save this for everyone in the server: {evidence}"
+        args = self.save_arguments(evidence, scope="guild")
+        session = self.session(self.ctx)
+        self.assertEqual(session.memory.requested_audiences, {("guild", "guild")})
+        wrong_scope = await self.invoke_tool(self.ctx, session, "save_memory", self.save_arguments(evidence))
+        self.assertEqual(wrong_scope.error["code"], "MEMORY_INTENT_REQUIRED")
+        unauthorized = await self.invoke_tool(self.ctx, session, "save_memory", args)
+        self.assertEqual(unauthorized.error["code"], "PERMISSION_DENIED")
+
+        self.members[self.author.id].guild_permissions = Permissions(manage_guild=True)
+        self.channel.overwrites = {Object(id=777): PermissionOverwrite(view_channel=False)}
+        restricted = await self.invoke_tool(self.ctx, session, "save_memory", args)
+        self.assertEqual(restricted.error["code"], "UNVERIFIED_PROVENANCE")
+        self.cog.agent.client.compose_memory.assert_not_awaited()
+        self.assertFalse(self.store.rows)
+
+    async def test_guild_convention_terms_need_to_describe_the_requested_audience(self):
+        self.ctx.message.content = "Karn Could you record this as a server-wide rule: We play on Sundays."
+        self.assertEqual(self.session(self.ctx).memory.requested_audiences, {("guild", "guild")})
+        self.members[self.author.id].guild_permissions = Permissions(manage_guild=True)
+        ordinary = (
+            "Remember that this guild convention is confusing.",
+            "Remember server-wide outages are more disruptive.",
+            "Remember my plan to propose Sundays as a guild-wide convention.",
+            'Explain the phrase "Remember as a guild-wide convention that we play on Sundays."',
+        )
+        for prompt in ordinary:
+            with self.subTest(prompt=prompt):
+                self.ctx.message.content = f"Karn {prompt}"
+                state = self.session(self.ctx)
+                self.assertFalse(state.memory.requested_audiences)
+                refused = await self.invoke_tool(self.ctx, state, "save_memory", self.save_arguments(prompt, scope="guild"))
+                self.assertEqual(refused.error["code"], "MEMORY_INTENT_REQUIRED")
+        self.cog.agent.client.compose_memory.assert_not_awaited()
+
     async def test_clear_private_correction_updates_the_retrieved_entry_without_an_approval(self):
         ctx = self.dm_context("$prompt I use Zed now. Can you recommend some extensions?")
         value = await self.record(ctx, "I use Vim.", disclosure="private")

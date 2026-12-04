@@ -38,6 +38,11 @@ PERSONAL_AUDIENCES = {AUDIENCES["private"], AUDIENCES["public"]}
 SCOPE_REQUEST = re.compile(
     r"(?:^(?:save|store|add|record|put|keep|share)\s+|\b(?:as|in|to)\s+)(?:(?:a|the|our|this)\s+)?"
     r"(private|public|guild-restricted|channel|thread|guild|server|global) memor(?:y|ies)\b", re.I)
+GUILD_SAVE_REQUEST = re.compile(
+    r"^(?:remember|save|store|add|record|put|keep|share)\s+(?:(?:this|that|it)\s+)?(?:"
+    r"(?:as\s+)?(?:(?:a|the|our|this)\s+)?(?:guild|server)(?:[- ]wide)?\s+(?:conventions?|rules?|polic(?:y|ies)|memor(?:y|ies))"
+    r"|(?:guild|server)[- ]wide"
+    r"|for\s+(?:everyone\s+(?:in|on)\s+)?(?:this|the|our)\s+(?:(?:whole|entire)\s+)?(?:guild|server))\b", re.I)
 CONVERSATION_AUDIENCE = re.compile(r"\bfor (?:this|the|our) (?:whole |entire )?(channel|thread|guild|server)\s*[.!?]?$", re.I)
 PRIVATE_REQUEST = re.compile(r"\b(?:privately|DM[- ]only|only in (?:our |a )?DMs?|between us)\b", re.I)
 PRIVATE_SUFFIX = re.compile(
@@ -81,14 +86,17 @@ class MemoryInvocation:
         request_text = unquoted.replace("\0", " ")
         for clause in re.split(r"(?<=[.!?;])\s+|\n+", request_text):
             request = REQUEST_PREFIX.sub("", clause.lstrip(), count=1)
-            action = next((action for action, pattern in INTENTS if pattern.match(request)), None)
+            # Separate an explicit audience label from the fact being supplied.
+            header = re.split(r"\s+that(?!\s+(?:as|for|in)\b)\s+|:\s+|\s+--\s+", request, maxsplit=1, flags=re.I)[0]
+            guild_save = GUILD_SAVE_REQUEST.fullmatch(header.rstrip(" ,.!?"))
+            action = "save" if guild_save else next((action for action, pattern in INTENTS if pattern.match(request)), None)
             if action:
                 intents.add(action)
             if action in ("save", "update"):
-                # Separate an explicit audience label from the memory text being supplied.
-                header = re.split(r"\s+that(?!\s+(?:as|for|in)\b)\s+|:\s+|\s+--\s+", request, maxsplit=1, flags=re.I)[0]
                 names = (SCOPE_REQUEST.findall(header) + CONVERSATION_AUDIENCE.findall(header)
                          if action == "save" else DISCLOSURE_REQUEST.findall(header))
+                if guild_save:
+                    names.append("guild")
                 if action == "save" and (PRIVATE_REQUEST.search(header) or PRIVATE_SUFFIX.search(request)):
                     names.append("private")
                 audiences.update(AUDIENCES[name.lower()] for name in names)
@@ -123,13 +131,11 @@ def properties(session, schema, *, action=None):
         if "delete" in state.intents and "save" not in state.intents:
             return None
         requested = state.requested_audiences if "save" in state.intents else frozenset()
-        if requested - PERSONAL_AUDIENCES:
-            return schema
-        disclosures = [disclosure for disclosure in ("public", "private")
-                       if not requested or ("user", disclosure) in requested]
+        scopes, disclosures = zip(*(requested or PERSONAL_AUDIENCES))
+        disclosure_order = dict.fromkeys(("public", *DISCLOSURES))
         # The handler also checks scope and disclosure if a call ignores this schema.
-        return {**schema, "scope": {**schema["scope"], "enum": ["user"]},
-                "disclosure": {**schema["disclosure"], "enum": [*disclosures, None]}}
+        return {**schema, "scope": {**schema["scope"], "enum": [scope for scope in SCOPES if scope in scopes]},
+                "disclosure": {**schema["disclosure"], "enum": [d for d in disclosure_order if d in disclosures] + [None]}}
     if action == "update" and state.personal_revisions and "delete" not in state.intents:
         return schema
     return schema if action in state.intents else None
@@ -221,11 +227,11 @@ def allows_mutation(state, action, arguments):
             and state.personal_revisions.get(arguments["value"]) == arguments["expected_revision"])
 
 
-def source_excerpt(prompt, content, *, personal_save):
+def source_excerpt(prompt, content, *, allow_cosmetic):
     if content in prompt:
         return content
     # A standalone fact may have been separated by a comma in the original sentence.
-    if personal_save and (phrase := content.rstrip(".,;").rstrip()):
+    if allow_cosmetic and (phrase := content.rstrip(".,;").rstrip()):
         match = re.search(rf"(?<!\w){re.escape(phrase)}(?=$|[\s.,;:!?)\]])", prompt, re.I)
         if match:
             return match.group()
@@ -252,8 +258,7 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
         if arguments.get("content") is not None:
             content = memory_text(arguments["content"])
             prompt = state.prompt.replace("\r\n", "\n").replace("\r", "\n")
-            personal_save = action == "save" and (arguments["scope"], arguments["disclosure"]) in PERSONAL_AUDIENCES
-            excerpt = source_excerpt(prompt, content, personal_save=personal_save)
+            excerpt = source_excerpt(prompt, content, allow_cosmetic=action == "save")
             if excerpt is None:
                 raise MemoryOperationError("UNVERIFIED_PROVENANCE", "Supply the supporting excerpt from the triggering message.")
             arguments.update(content=excerpt, direct=True)
@@ -306,7 +311,7 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
 SCOPE = text("Memory scope, or null to search all accessible scopes", 10, choices=SCOPES)
 DISCLOSURE = text("Use null for the default or existing audience. For user memories, public follows the requester across conversations and private is DM-only.",
                   10, choices=DISCLOSURES)
-CONTENT = text("Supporting excerpt from the current message. Karn drafts the standalone stored memory from it.", MAX_CONTENT)
+CONTENT = text("Copy the supporting words from the current user message. Karn drafts the stored statement from that excerpt.", MAX_CONTENT)
 EXPIRATION = text("Future ISO 8601 timestamp with a time zone, or null to leave expiration alone", 40)
 IDENTIFIER = text("Stable memory ID", 20, required=True)
 REVISION = {"type": "integer", "description": "Revision most recently retrieved for this memory",
