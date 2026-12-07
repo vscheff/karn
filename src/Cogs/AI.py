@@ -10,7 +10,7 @@ from mysql.connector.errorcode import ER_DATA_TOO_LONG
 from mysql.connector.errors import DataError
 from os import getenv, name as os_name
 from random import choice, randint
-from re import DOTALL, IGNORECASE, search, sub
+from re import DOTALL, IGNORECASE, match, search, sub
 from requests import post
 from socket import SO_REUSEADDR, SOL_SOCKET, socket
 
@@ -374,21 +374,18 @@ class AI(Cog):
                                limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery, terminal=terminal,
                                memory=memory)
 
+        channel_context = []
+
         async def initial_context():
             if file_context:
                 if ctx.guild is None:
                     raise FileNotFoundError
                 return build_context_from_file(ctx.guild.id, flags['f'])
 
-            cursor = get_cursor(self.conn)
-            try:
-                cursor.execute("SELECT content FROM Genesis WHERE channel_id = %s", [ctx.channel.id])
-                sys_msg = [GENESIS_MESSAGE.copy()]
-                sys_msg.extend({"role": "developer", "content": row[0]} for row in cursor.fetchall())
-            finally:
-                cursor.close()
-
-            return await build_context(trigger, self.bot.user, sys_msg, session, inp_prompt)
+            channel_context.extend(self.read_channel_context(session.channel_id))
+            developer_messages = [GENESIS_MESSAGE.copy()]
+            developer_messages.extend({"role": "developer", "content": content} for content in channel_context)
+            return await build_context(trigger, self.bot.user, developer_messages, session, inp_prompt)
 
         await self.agent.run(session, ctx, initial_context)
         if session.status == "context_missing":
@@ -416,20 +413,22 @@ class AI(Cog):
                       reply):
                 return
 
-        if ctx.guild is not None:
-            descriptors = self.get_descriptors(ctx.guild.id)
+        # These legacy style substitutions are defaults for replies without custom guidance.
+        if not any(content.strip() for content in channel_context):
+            if ctx.guild is not None:
+                descriptors = self.get_descriptors(ctx.guild.id)
 
-            # Replace instances of the bot saying "...as an AI..." with self descriptors of the bot
-            # https://regex101.com/r/oWjuWt/2
-            reply = sub("([aA]s|I am)* an* (?:digital)*(?:virtual)*(?:responsible)*(?:time-traveling)* *(?:golem)* "
-                        "*(?:AI|digital|artificial intelligence|language model)"
-                        "(?: language)*(?: text-based)*(?: model)*(?: assistant)*",
-                        r"\1 " + choice(descriptors),
-                        reply)
+                # Replace instances of the bot saying "...as an AI..." with self descriptors of the bot
+                # https://regex101.com/r/oWjuWt/2
+                reply = sub("([aA]s|I am)* an* (?:digital)*(?:virtual)*(?:responsible)*(?:time-traveling)* *(?:golem)* "
+                            "*(?:AI|digital|artificial intelligence|language model)"
+                            "(?: language)*(?: text-based)*(?: model)*(?: assistant)*",
+                            r"\1 " + choice(descriptors),
+                            reply)
 
-        # Ensure bot is not formatting the response with the input formatting
-        # https://regex101.com/r/Cuv7zX/1
-        reply = sub(r"time: .+message: ", '', reply, flags=DOTALL)
+            # Ensure bot is not formatting the response with the input formatting
+            # https://regex101.com/r/Cuv7zX/1
+            reply = sub(r"time: .+message: ", '', reply, flags=DOTALL)
 
         if not reply.strip():
             return await ctx.send(ERROR_MESSAGE)
@@ -447,9 +446,13 @@ class AI(Cog):
                     brief="Set a new genesis message",
                     aliases=["context"])
     async def set_context(self, ctx, *, message: str=None):
-        flags, words = get_flags(message)
-        # The default genesis message is already supplied when building the model request.
-        content = None if 'c' in flags or message is None else ' '.join(words)
+        content = message
+        # Consume leading command options and preserve the rest as written. -o is a legacy alias.
+        while content and (option := match(r"\s*-([co]+)(?:\s|\Z)", content)):
+            if 'c' in option[1]:
+                content = None
+                break
+            content = content[option.end():]
         token_len = self.save_channel_context(ctx.channel.id, content, replace=True)
 
         if token_len is None:
@@ -473,7 +476,7 @@ class AI(Cog):
         if content is not None:
             if len(content) > MAX_CHANNEL_CONTEXT_CHARS:
                 return None
-            token_len = get_token_len({"role": "system", "content": content})
+            token_len = get_token_len({"role": "developer", "content": content})
             if token_len > MAX_INPUT_TOKENS:
                 return None
 
@@ -493,6 +496,14 @@ class AI(Cog):
             cursor.close()
 
         return token_len
+
+    def read_channel_context(self, channel_id):
+        cursor = get_cursor(self.conn)
+        try:
+            cursor.execute("SELECT content FROM Genesis WHERE channel_id = %s ORDER BY context_id", [channel_id])
+            return [row[0] for row in cursor.fetchall()]
+        finally:
+            cursor.close()
     
     @add_context.error
     async def add_context_error(self, ctx, error):
@@ -505,17 +516,11 @@ class AI(Cog):
     @hybrid_command(help=hlp.VIEW_CONTEXT_FULL,
                     brief="View system context messages")
     async def view_context(self, ctx):
-        cursor = get_cursor(self.conn)
-
-        cursor.execute("SELECT content FROM Genesis WHERE channel_id = %s", [ctx.channel.id])
-
-        if not (result := cursor.fetchall()):
+        if not (context := self.read_channel_context(ctx.channel.id)):
             await ctx.send("No system context messages set for this channel. Try using `$add_context` first!")
         else:
-            response = "\n* ".join(i[0] for i in result)
+            response = "\n* ".join(context)
             await ctx.send(f"System context messages for this channel:\n* {response}")
-
-        cursor.close()
 
     @hybrid_command(help=hlp.IGNORE_FULL,
                     brief="Toggle unprompted responses")

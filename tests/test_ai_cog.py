@@ -8,9 +8,9 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, mock_open, patch
 
 from discord import ChannelType, Intents, Permissions
+from httpx2 import AsyncClient, MockTransport, Request, Response
 from mysql.connector.errors import DataError
-from httpx2 import Request, Response
-from openai import BadRequestError
+from openai import AsyncOpenAI, BadRequestError
 from PIL import Image
 
 from src.LLM.client import OpenAIClient
@@ -98,6 +98,123 @@ class PromptTests(PromptTestCase):
         self.assertTrue(active["triggering_request"])
         self.assertFalse(loads(messages[2]["content"][0]["text"])["triggering_request"])
         self.conn.cursor.return_value.close.assert_called_once()
+
+    async def test_serialized_requests_preserve_the_developer_prefix_across_apis(self):
+        channel_context = [
+            {"role": "developer", "content": 'Begin with "Log opened."\nEnd with "Log sealed."'},
+            {"role": "developer", "content": "Write like a skeptical ship's carpenter. Use plain text and short sentences."},
+        ]
+        self.conn.cursor.return_value.fetchall.return_value = [(item["content"],) for item in channel_context]
+        requests = []
+        tool_call = {"type": "function_call", "call_id": "settings", "name": "configure_response", "status": "completed",
+                     "arguments": dumps({"reasoning_effort": None, "verbosity": "high", "reason": "deliverable detail"})}
+        reply = "Log opened. The plank is warped. Log sealed."
+        message = {"type": "message", "role": "assistant", "id": "msg_style", "status": "completed",
+                   "content": [{"type": "output_text", "text": reply, "annotations": []}]}
+
+        def provider(request):
+            body = loads(request.content)
+            requests.append((request.url.path, body))
+            if request.url.path == "/v1/responses":
+                if "previous_response_id" in body:
+                    return Response(200, json={"id": "resp_final", "status": "completed", "output": [message]})
+                return Response(200, json={"id": "resp_first", "status": "completed", "output": [tool_call]})
+            return Response(200, json={"id": "chatcmpl_style", "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": reply}},
+            ]})
+
+        async with AsyncOpenAI(api_key="mock-karn-key", base_url="https://example.test/v1", max_retries=0,
+                               http_client=AsyncClient(transport=MockTransport(provider))) as sdk:
+            self.cog.agent.client = OpenAIClient(sdk)
+            await self.prompt()
+            self.ctx.message.content = self.ctx.message.clean_content = "$prompt -c Hello"
+            await self.prompt()
+
+        self.assertEqual([path for path, _ in requests], ["/v1/responses", "/v1/responses", "/v1/chat/completions"])
+        first, continued, chat = (body for _, body in requests)
+        self.assertEqual(first["input"][:-1], [GENESIS_MESSAGE, *channel_context])
+        self.assertIn("take precedence over Karn's default persona", first["input"][0]["content"])
+        self.assertEqual(first["input"][-1]["role"], "user")
+        self.assertIn("channel's requested level of detail", first["instructions"])
+        self.assertNotIn("previous_response_id", first)
+        self.assertEqual(continued["previous_response_id"], "resp_first")
+        self.assertEqual(continued["instructions"], first["instructions"])
+        self.assertEqual([(item["type"], item["call_id"]) for item in continued["input"]],
+                         [("function_call_output", "settings")])
+        self.assertEqual(first["text"]["verbosity"], "low")
+        self.assertEqual(continued["text"]["verbosity"], "high")
+        self.assertEqual(continued["reasoning"], first["reasoning"])
+        self.assertEqual(chat["messages"][:3], [GENESIS_MESSAGE, *channel_context])
+        self.assertEqual([item["role"] for item in chat["messages"][3:]], ["developer", "user"])
+        self.assertEqual(chat["verbosity"], "low")
+        self.assertNotIn("tools", chat)
+        self.assertNotIn("previous_response_id", chat)
+        self.assertEqual([send.args[0] for send in self.ctx.send.await_args_list], [reply, reply])
+
+    async def test_custom_reply_preserves_text_that_legacy_style_rewrites_would_change(self):
+        reply = "I am an AI assistant.\n\ntime: dawn\nmessage: the drawbridge is stuck."
+        self.sdk.responses.create.return_value = response(text=reply)
+
+        with patch.object(self.cog, "get_descriptors", return_value=["your humble assistant"]) as descriptors:
+            await self.prompt()
+            self.ctx.send.assert_awaited_once_with(reply)
+            descriptors.assert_not_called()
+
+            self.conn.cursor.return_value.fetchall.return_value = []
+            self.ctx.send.reset_mock()
+            await self.prompt()
+            self.ctx.send.assert_awaited_once_with("I am your humble assistant.\n\nthe drawbridge is stuck.")
+            descriptors.assert_called_once()
+
+    async def test_new_requests_read_current_channel_context_while_another_request_is_active(self):
+        other_channel = SimpleNamespace(**{**vars(self.channel), "id": 32, "name": "other"})
+        self.channels[other_channel.id] = other_channel
+        self.guild.channels.append(other_channel)
+        other_message = self.message(self.author, "$prompt Other channel", message_id=42)
+        other_message.channel = other_channel
+        other = self.context_for(other_message)
+        later = self.context_for(self.message(self.author, "$prompt Current context", message_id=43))
+        contexts = {31: "Use short sentences.", 32: "Use a single stanza."}
+        cursor = self.conn.cursor.return_value
+        started, resume = asyncio.Event(), asyncio.Event()
+        requests = {}
+
+        def select_context(query, args):
+            self.assertEqual(query, "SELECT content FROM Genesis WHERE channel_id = %s ORDER BY context_id")
+            text = contexts.get(args[0])
+            cursor.fetchall.return_value = [(text,)] if text else []
+
+        async def create_response(**kwargs):
+            trigger = loads(kwargs["input"][-1]["content"][0]["text"])
+            requests[trigger["message_id"]] = kwargs
+            if trigger["message_id"] == "41":
+                started.set()
+                await asyncio.wait_for(resume.wait(), timeout=2)
+            return response(text="Hello.")
+
+        cursor.execute.side_effect = select_context
+        self.sdk.responses.create.side_effect = create_response
+        first = asyncio.create_task(self.prompt())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            contexts[31] = "Write in three paragraphs."
+            await asyncio.gather(self.cog.make_llm_request(other), self.cog.make_llm_request(later))
+        finally:
+            resume.set()
+            await first
+
+        del contexts[31]
+        await self.cog.make_llm_request(self.context_for(self.message(self.author, "$prompt No custom context", message_id=44)))
+        for message_id, expected in (("41", "Use short sentences."), ("42", "Use a single stanza."),
+                                     ("43", "Write in three paragraphs."), ("44", None)):
+            with self.subTest(message_id=message_id):
+                request = requests[message_id]
+                prefix = [GENESIS_MESSAGE]
+                if expected is not None:
+                    prefix.append({"role": "developer", "content": expected})
+                self.assertEqual([item for item in request["input"] if item["role"] == "developer"], prefix)
+                self.assertEqual(request["input"][:len(prefix)], prefix)
+                self.assertNotIn("previous_response_id", request)
 
     async def test_concurrent_requests_keep_distinct_triggers_and_reminder_owners(self):
         other_author = SimpleNamespace(id=22, bot=False, display_name=self.author.display_name)
@@ -197,8 +314,8 @@ class PromptTests(PromptTestCase):
         self.assertIn("continue earlier work when the triggering request asks for it", self.sdk.responses.create.call_args.kwargs["instructions"])
         self.ctx.send.assert_awaited_once_with("It first appeared in Alpha.")
 
-    async def test_set_context_saves_only_the_channel_instruction_before_confirming(self):
-        instruction = 'Always end your responses with "The spark endures."'
+    async def test_set_context_preserves_the_channel_instruction_before_confirming(self):
+        instruction = 'Always end with "The spark endures."\n\nUse this layout:\n    - first line\n    -cut here'
         cursor = self.conn.cursor.return_value
 
         async def confirm(*args):
@@ -206,7 +323,7 @@ class PromptTests(PromptTestCase):
             cursor.close.assert_called_once()
 
         self.ctx.send.side_effect = confirm
-        await AI.set_context.callback(self.cog, self.ctx, message=instruction)
+        await AI.set_context.callback(self.cog, self.ctx, message=f"-o {instruction}")
 
         delete, insert = cursor.execute.call_args_list
         self.assertEqual(delete.args, ("DELETE FROM Genesis WHERE channel_id = %s", [31]))

@@ -58,8 +58,11 @@ DROP TABLE IF EXISTS `Genesis`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!40101 SET character_set_client = utf8mb4 */;
 CREATE TABLE `Genesis` (
+  `context_id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `channel_id` bigint(20) NOT NULL,
-  `content` varchar(4096) NOT NULL
+  `content` varchar(4096) NOT NULL,
+  PRIMARY KEY (`context_id`),
+  KEY `genesis_channel_order` (`channel_id`, `context_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 

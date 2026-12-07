@@ -429,14 +429,11 @@ This command has the following flags:
 \tExample: `search -c 10 Sam Hyde`'''
 
 SET_CONTEXT_FULL = \
-'''Set the genesis system context message for this channel. This "primes" the bot to behave in a desired manner.
+'''Replace the saved developer messages for this channel. Use this to set Karn's personality, tone, and reply format.
 Example: `$set_context you must answer all prompts in J. R. R. Tolkien's writing style`
-                                    
-This command has the following flags:                                                                                        
-* **-c**: Clears the current system context message and resets it to the default system context message.                     
-\tExample: `$set_context -c`                                                                                 
-* **-o**: Overwrite the default genesis message for the bot.                                                                 
-\tExample: `$set_context -o You are a depressed and bored robot named Marvin the Paranoid Android`'''
+
+Use `$set_context -c` or invoke the command without arguments to restore the default behavior.
+The legacy leading `-o` flag also replaces the saved channel messages.'''
 
 SET_DEFAULT_FULL = \
 '''Set the default hat for this channel.

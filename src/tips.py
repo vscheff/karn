@@ -47,7 +47,6 @@ TIP_LIST = [
 "Just like Ken Thompson's original program, the `$grep` command supports regular expressions.",
 "Did you accidentally delete a file you didn't mean to with `$rm`? Don't fear, I backup all files nightly. Contact my developer, Vertical Bar, should you need to restore a deleted file.",
 "Stuck in a game of `$wordle`? Use the command `$world -q` to quit an ongoing game.",
-"Am I still acting too much like myself after using the `$set_context` command? By default, the command will simply add on to my default system context message. You can completely overwrite my system context message by using the `-o` command flag.",
 "I have a small chance to reply to most messages sent in the server, even if you didn't request me to do so directly. However, if I determine my generated response isn't helpful, I will not send it. So, you may sometimes see me typing a message that is never sent.",
 "Daily messages configured with the `$daily` command are sent at a weighted-random time in the day. Messages are more likely to be sent at times closer to noon Eastern Time, but can be sent anytime from 01:00-23:59.",
 "Have a feature request for me? Contact my developer, Vertical Bar, to request implementation of additional features.",

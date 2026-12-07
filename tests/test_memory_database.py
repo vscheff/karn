@@ -81,6 +81,25 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(created)
             self.assertEqual((await self.service.get(self.dm, saved["memory_id"])).owner_id, self.dm.user_id)
 
+    async def test_genesis_order_upgrade_preserves_existing_rows_and_orders_new_additions(self):
+        await self.sql("CREATE TABLE Genesis (channel_id bigint NOT NULL, content varchar(4096) NOT NULL) "
+                       "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
+        insert = "INSERT INTO Genesis (channel_id, content) VALUES (%s, %s)"
+        select = "SELECT content FROM Genesis WHERE channel_id = %s ORDER BY context_id"
+        legacy = ["Give short answers.\nUse plain text.", "End with a dice 🎲"]
+        for content in legacy:
+            await self.sql(insert, (31, content))
+        await self.sql(insert, (32, "Other channel context"))
+
+        await self.sql(Path("setup/migrations/002_genesis_order.sql").read_text(encoding="utf-8"))
+        for channel_id, content in ((31, "Write in two sentences."), (32, "Use pipe delimiters."), (31, "Begin with Ready.")):
+            await self.sql(insert, (channel_id, content))
+
+        channel_context = await self.sql(select, (31,))
+        self.assertCountEqual(channel_context[:2], [(content,) for content in legacy])
+        self.assertEqual(channel_context[2:], [("Write in two sentences.",), ("Begin with Ready.",)])
+        self.assertEqual(await self.sql(select, (32,)), [("Other channel context",), ("Use pipe delimiters.",)])
+
     async def test_private_guild_save_deduplicates_without_revealing_private_metadata(self):
         await self.store.initialize()
         origin = replace(self.guild, public_sources=(), manage_channel=False, manage_guild=False)

@@ -84,6 +84,7 @@ class OpenAIClient:
         return turn
 
     async def request_chat_completion(self, session, messages, max_output_tokens, instructions, tools):
+        # Keep the developer prefix intact and insert the current operational instructions once.
         first_conversation = next((i for i, msg in enumerate(messages) if msg["role"] != "developer"), len(messages))
         scope = {"role": "developer", "content": instructions}
         kwargs = {"model": session.model, "messages": [*messages[:first_conversation], scope, *messages[first_conversation:]],
@@ -122,7 +123,8 @@ class OpenAIClient:
                         for call_id, result in results]
             return [*input_items, turn.assistant_message, *messages], None
 
-        # The parent response carries the original messages and reasoning items.
+        # The chain carries earlier input, including developer messages. request() supplies
+        # top-level instructions for each turn because the API does not carry those forward.
         return [{"type": "function_call_output", "call_id": call_id, "output": result.to_response_output()}
                 for call_id, result in results], turn.response_id
 
