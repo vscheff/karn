@@ -661,6 +661,29 @@ class TerminalToolTests(PromptTestCase):
         self.assertIn("triggering Discord message ID is 41", fourth["instructions"])
         self.ctx.send.assert_awaited_once()
 
+    async def test_mixed_stylization_cannot_bypass_file_removal_confirmation(self):
+        self.ctx.message.content = self.ctx.message.clean_content = "$prompt Please delete notes"
+        self.write_file("notes", "unchanged")
+        self.sdk.responses.create.side_effect = [
+            response(call("stylize", dumps({"response": "Removed notes.", "instructions": "Be terse."}), "style"),
+                     call("execute_command", dumps({"command": "rm notes", "stdin": None}), "delete"),
+                     response_id="resp_mixed"),
+            response(text="The removal was cancelled."),
+        ]
+        invoke = asyncio.create_task(self.prompt())
+        self.addCleanup(invoke.cancel)
+        view, message, _, _ = await asyncio.wait_for(self.pending.get(), timeout=2)
+        self.assertTrue(self.exists("notes"))
+        self.sdk.responses.create.assert_awaited_once()
+        await self.decide(view, message, "Cancel")
+        await asyncio.wait_for(invoke, timeout=3)
+        self.assertTrue(self.exists("notes"))
+        self.assertEqual(self.sdk.responses.create.await_count, 2)
+        continuation = self.sdk.responses.create.await_args.kwargs
+        self.assertEqual(continuation["previous_response_id"], "resp_mixed")
+        errors = {item["call_id"]: loads(item["output"])["error"]["code"] for item in continuation["input"]}
+        self.assertEqual(errors, {"style": "STYLIZE_MIXED_CALLS", "delete": "USER_DENIED_OPERATION"})
+
     async def test_denial_continues_and_blocks_a_model_selected_substitute(self):
         self.ctx.message.content = self.ctx.message.clean_content = "$prompt Please delete notes"
         self.write_file("notes", "unchanged")

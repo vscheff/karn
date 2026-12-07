@@ -6,6 +6,7 @@ from openai import APIError
 
 from src.LLM.context import get_output_token_limit
 from src.LLM.discord_access import DiscordReadError
+from src.LLM.stylize import finish_stylization
 from src.LLM.tools import ToolDispatcher
 
 
@@ -103,10 +104,11 @@ class Agent:
 
             if discord:
                 await discord.verify_sources()
+            rendered_text = ""
             if session.native:
-                text, substantive = await session.native.process_output(self.client.sdk, session, turn)
+                rendered_text, substantive = await session.native.process_output(self.client.sdk, session, turn)
                 if turn.status == "output_limit" or (turn.status == "completed" and (not turn.calls or substantive)):
-                    session.reply = self.merge_text(session.reply, text)
+                    session.reply = self.merge_text(session.reply, rendered_text)
 
             self.check_duration(session)
             if not session.native and (turn.status != "completed" or not turn.calls):
@@ -141,7 +143,10 @@ class Agent:
                 if len(session.tool_history) >= session.limits.max_tool_calls:
                     raise BudgetExceeded("tool_calls")
 
-                result = await dispatcher.execute(ctx, call, can_continue=can_continue)
+                result = await dispatcher.execute(ctx, call, can_continue=can_continue, standalone=len(turn.calls) == 1)
+                if result.prepared_reply is not None and await finish_stylization(
+                        self.client, session, session.tool_history[-1], turn.text, rendered_text):
+                    return
                 results.append((call.call_id, result))
                 if grouped_calls:
                     results.extend(grouped_removal_results(session, ctx.send, call, grouped_calls, result))
@@ -176,6 +181,8 @@ class Agent:
                 details["terminal"] = tool.terminal
             if tool.memory is not None:
                 details["memory"] = tool.memory
+            if tool.stylization is not None:
+                details["stylization"] = tool.stylization
             if isinstance(tool.result.data, dict) and tool.result.data.get("truncated") is True:
                 details["truncated"] = True
             tools.append(details)

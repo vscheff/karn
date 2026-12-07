@@ -106,6 +106,14 @@ not be confirmed. Do not retry completed or unconfirmed actions. A `replayed` re
 Use these fields to describe partial success or uncertainty accurately. Never invent actions or results.
 """
 
+STYLIZE_MSG = """
+Use stylize as an optional final step when a distinctive voice or format would benefit from focused rewriting, including
+after involved technical work or research. Let the channel's developer instructions guide the choice. Once substantive
+work is complete, call it alone with the full reply for this audience and concise style instructions. Put literal Markdown
+links with full URLs beside sourced claims in the tool argument. Leave provider citation markers out of the tool argument.
+The application handles final delivery. Answer directly when the reply already meets the style.
+"""
+
 CONFIGURATION_MSG = \
 """
 Use `configure_response` when it is available and a change would materially help fulfill the request and channel guidance.
@@ -196,6 +204,8 @@ def get_request_instructions(session):
                     f"The requesting Discord user ID is {session.user_id}.\n" + REQUEST_SCOPE_MSG)
     if session.tools:
         instructions += TOOL_MSG
+    if any(tool.name == "stylize" and tool.definition(session) for tool in session.tools):
+        instructions += STYLIZE_MSG
     if (session.supports_adaptive_configuration and session.limits.max_config_changes
             and any(tool.name == "configure_response" for tool in session.tools)):
         instructions += CONFIGURATION_MSG

@@ -90,6 +90,7 @@ class AgentSession:
     last_config_request: Optional[int] = field(init=False, default=None)
     usage: TokenUsage = field(init=False, default_factory=TokenUsage)
     reply: str = field(init=False, default="")
+    reply_source: Optional[str] = field(init=False, default=None)
     status: str = field(init=False, default="pending")
     detail: Optional[str] = field(init=False, default=None)
 

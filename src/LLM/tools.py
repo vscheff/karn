@@ -9,6 +9,8 @@ from time import monotonic
 from typing import Callable, Optional
 
 from src.LLM.session import ADAPTIVE_REASONING_LEVELS, LUNA_REASONING_LEVELS, VERBOSITY_LEVELS
+from src.LLM.stylize import MAX_STYLIZE_INSTRUCTION_CHARS, MAX_STYLIZE_RESPONSE_CHARS, StylizeRequest, \
+                           prepare_stylization, stylize_properties
 
 
 MAX_TOOL_ARGUMENT_CHARS = 16_000
@@ -35,13 +37,14 @@ class ToolResult:
     error: Optional[dict] = None
     replayed: bool = False
     content: tuple = field(default=(), repr=False)
+    prepared_reply: Optional[StylizeRequest] = field(default=None, repr=False)
 
     def fail(self, code, message):
         self.error = {"code": code, "message": message}
 
     def to_json(self):
         payload = vars(self).copy()
-        del payload["content"]
+        del payload["content"], payload["prepared_reply"]
         output = dumps(payload)
         if len(output) > MAX_TOOL_RESULT_CHARS:
             data = self.data if isinstance(self.data, str) else dumps(self.data)
@@ -67,6 +70,7 @@ class ToolExecution:
     configuration: Optional[dict] = None
     terminal: Optional[dict] = None
     memory: Optional[dict] = None
+    stylization: Optional[dict] = None
     sdk: object = field(default=None, repr=False)
 
     async def send(self, *args, **kwargs):
@@ -169,7 +173,7 @@ class ToolDispatcher:
         self.previous_effects = {}
         self.uncertain_tools = set()
 
-    async def execute(self, ctx, call, *, can_continue):
+    async def execute(self, ctx, call, *, can_continue, standalone=True):
         tool = self.tools.get(call.name)
         scope = self.session.discord
         send = partial(ctx.send, allowed_mentions=AllowedMentions.none()) if scope and scope.used else ctx.send
@@ -182,6 +186,11 @@ class ToolDispatcher:
             if tool is None:
                 result.fail("UNKNOWN_TOOL", "This tool is unavailable in this invocation.")
                 return result
+            if tool.name == "stylize":
+                execution.stylization = {"outcome": "rejected", "api_called": False}
+                if not standalone:
+                    result.fail("STYLIZE_MIXED_CALLS", "Complete the other tools first. Use stylize as the only call in the final turn.")
+                    return result
             if tool.blocked_after_memory(self.session):
                 result.fail("MEMORY_OUTPUT_RESTRICTED", "That persistent action is unavailable after reading memories in this invocation.")
                 return result
@@ -344,6 +353,17 @@ async def configure_response(session, execution, reasoning_effort, verbosity, re
     execution.configuration.update(result.data)
 
 
+STYLIZE_TOOL = Tool(
+    "stylize", "Optionally rewrite a complete reply for its requested voice or format. Call it alone after substantive work. "
+              "Karn delivers the result or the original reply and ends the invocation.",
+    {"response": {"type": "string", "description": "Complete prepared reply with literal Markdown source URLs beside claims",
+                  "maxLength": MAX_STYLIZE_RESPONSE_CHARS},
+     "instructions": {"type": "string", "description": "Presentation requirements such as persona, cadence, tone or formatting",
+                      "maxLength": MAX_STYLIZE_INSTRUCTION_CHARS}},
+    prepare_stylization, uses_session=True, available_properties=stylize_properties, verbatim_properties=("response",),
+)
+
+
 TOOLS = (
     Tool("card", "Sends the image of a Magic: the Gathering card and its price to the channel",
          {"query": {"type": "string", "description": "Name of the MtG card", "maxLength": 500}}, card,
@@ -366,4 +386,5 @@ TOOLS = (
           "reason": {"type": "string", "enum": list(CONFIGURATION_REASONS),
                      "description": "Brief category for why this change would materially help"}},
          configure_response, uses_session=True, available_properties=configuration_properties),
+    STYLIZE_TOOL,
 )

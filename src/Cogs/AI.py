@@ -6,6 +6,7 @@ from discord.ext.commands import Bot, Cog, Context, errors, hybrid_command
 from discord.utils import DEFAULT_FILE_SIZE_LIMIT_BYTES
 from functools import partial
 from io import BytesIO
+from logging import getLogger
 from mysql.connector.errorcode import ER_DATA_TOO_LONG
 from mysql.connector.errors import DataError
 from os import getenv, name as os_name
@@ -413,8 +414,8 @@ class AI(Cog):
                       reply):
                 return
 
-        # These legacy style substitutions are defaults for replies without custom guidance.
-        if not any(content.strip() for content in channel_context):
+        # These legacy style substitutions are defaults for replies without explicit style guidance.
+        if session.reply_source is None and not any(content.strip() for content in channel_context):
             if ctx.guild is not None:
                 descriptors = self.get_descriptors(ctx.guild.id)
 
@@ -438,6 +439,8 @@ class AI(Cog):
         else:
             await package_message(reply, ctx, multi_send=True, suppress_embeds=bool(session.native and session.native.has_citations))
 
+        if session.reply_source:
+            getLogger("discord.karn.agent").info("Agent %s final reply delivered source=%s", session.invocation_id, session.reply_source)
         if not discord or not (discord.retrieved_data or discord.restricted_history):
             await send_tts_if_in_vc(self.bot, ctx.message.author, reply)
 

@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from json import dumps
 from os import getenv
 from re import fullmatch
 from typing import Optional
@@ -6,6 +7,7 @@ from typing import Optional
 from openai import APIStatusError, AsyncOpenAI
 
 from src.LLM.context import get_request_instructions
+from src.LLM.stylize import MAX_STYLIZE_OUTPUT_TOKENS, REWRITE_INSTRUCTIONS
 from src.LLM.tools import ToolCall
 
 
@@ -82,6 +84,24 @@ class OpenAIClient:
                            for item in turn.output if item.type == "function_call")
         turn.text = response.output_text
         return turn
+
+    async def request_stylization(self, session, response, instructions, settings, seconds):
+        reply = await self.sdk.responses.create(
+            model=session.model, instructions=REWRITE_INSTRUCTIONS,
+            input=[{"role": "user", "content": dumps({"response": response, "instructions": instructions}, ensure_ascii=False)}],
+            tool_choice="none", store=False, max_output_tokens=MAX_STYLIZE_OUTPUT_TOKENS, timeout=seconds, **settings,
+        )
+        self.record_usage(session, reply.usage)
+        if reply.status == "incomplete":
+            return ModelTurn(status="incomplete_response")
+        if reply.status != "completed":
+            return ModelTurn(status="failed_response")
+        if any(item.type not in ("message", "reasoning")
+               or (item.type == "message" and (item.role != "assistant" or
+                   getattr(item, "status", None) not in (None, "completed") or
+                   any(part.type != "output_text" for part in item.content))) for item in reply.output):
+            return ModelTurn(status="invalid_response")
+        return ModelTurn(text=reply.output_text)
 
     async def request_chat_completion(self, session, messages, max_output_tokens, instructions, tools):
         # Keep the developer prefix intact and insert the current operational instructions once.
