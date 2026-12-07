@@ -102,7 +102,8 @@ class PromptTests(PromptTestCase):
     async def test_serialized_requests_preserve_the_developer_prefix_across_apis(self):
         channel_context = [
             {"role": "developer", "content": 'Begin with "Log opened."\nEnd with "Log sealed."'},
-            {"role": "developer", "content": "Write like a skeptical ship's carpenter. Use plain text and short sentences."},
+            {"role": "developer", "content": "Write like a skeptical ship's carpenter. Use plain text and short sentences. "
+                                             "Consult outside sources only when they materially improve your answer."},
         ]
         self.conn.cursor.return_value.fetchall.return_value = [(item["content"],) for item in channel_context]
         requests = []
@@ -134,8 +135,13 @@ class PromptTests(PromptTestCase):
         first, continued, chat = (body for _, body in requests)
         self.assertEqual(first["input"][:-1], [GENESIS_MESSAGE, *channel_context])
         self.assertIn("take precedence over Karn's default persona", first["input"][0]["content"])
+        self.assertIn("discretionary tool selection", first["input"][0]["content"])
+        self.assertIn("cadence", first["input"][0]["content"])
         self.assertEqual(first["input"][-1]["role"], "user")
         self.assertIn("channel's requested level of detail", first["instructions"])
+        self.assertIn("research preferences for discretionary searches", first["instructions"])
+        self.assertIn("web_search", {tool["type"] for tool in first["tools"]})
+        self.assertNotIn("tool_choice", first)
         self.assertNotIn("previous_response_id", first)
         self.assertEqual(continued["previous_response_id"], "resp_first")
         self.assertEqual(continued["instructions"], first["instructions"])

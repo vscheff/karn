@@ -137,6 +137,7 @@ class NativePromptTests(PromptTestCase):
         request, = self.requests()
         self.assertEqual({tool["type"] for tool in request["tools"]}, {"function", "image_generation"})
         self.assertNotIn("include", request)
+        self.assertNotIn("Use web search", request["instructions"])
         self.assertNotIn("show_search_images", {tool.get("name") for tool in request["tools"]})
 
     async def test_disabled_or_unsupported_native_tools_are_not_advertised(self):
@@ -153,6 +154,29 @@ class NativePromptTests(PromptTestCase):
                 self.assertNotIn("max_tool_calls", request)
                 self.assertNotIn("include", request)
                 self.assertNotIn("safety_identifier", request)
+
+    async def test_search_guidance_tracks_the_hosted_budget_and_keeps_citation_instructions(self):
+        self.cog.native_settings = NativeSettings(max_calls=1)
+        reply = "The plank is sound. Check the fasteners before loading it."
+        self.sdk.responses.create.side_effect = [
+            response(search_call(), custom("readme", "{}", "readme"), response_id="resp_search"),
+            response(message(text(reply, citation("https://example.test/source", len(reply))))),
+        ]
+
+        with self.assertLogs("discord.karn.agent", level="INFO") as logs:
+            await self.prompt()
+
+        initial, continued = self.requests()
+        self.assertIn("web_search", {tool["type"] for tool in initial["tools"]})
+        self.assertIn("Answer directly when established knowledge", initial["instructions"])
+        self.assertNotIn("tool_choice", initial)
+        self.assertEqual(continued["previous_response_id"], "resp_search")
+        self.assertEqual({tool["type"] for tool in continued["tools"]}, {"function"})
+        self.assertNotIn("Use web search", continued["instructions"])
+        self.assertIn("structured citations", continued["instructions"])
+        self.assertIn("The hosted tool allowance is exhausted", continued["instructions"])
+        self.assertIn("web_search:completed", logs.output[0])
+        self.assertIn("https://example.test/source", self.ctx.send.await_args.args[0])
 
     async def test_url_citations_survive_multiple_text_items_and_discord_splits(self):
         first = "**First researched claim needs its source.**"
