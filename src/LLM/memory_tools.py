@@ -202,10 +202,13 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
 
 
 SCOPE = text("Memory scope, or null to search all accessible scopes", 10, choices=SCOPES)
-DISCLOSURE = text("Use null for the default or existing audience. For user memories, public follows the requester across conversations and private is DM-only.",
+DISCLOSURE = text("Requested disclosure. Use null when the default or existing disclosure fits the intended audience. "
+                  "For user memories, public follows the owner across conversations and private is recallable only in a DM with Karn.",
                   10, choices=DISCLOSURES)
-CONTENT = text("Complete, self-contained statement describing one independently manageable fact or preference. "
-               "For an update, supply the full replacement with its subject and relevant qualifications.", MAX_CONTENT)
+CONTENT = text("Self-contained statement of one independently manageable fact, preference, or decision. For an update, "
+               "supply the full replacement with its subject and relevant qualifications. In shared memories, name people "
+               "and include their Discord user IDs when known. Identify other Discord resources by name and known ID when "
+               "the scope leaves their identity ambiguous. Attribute claims to the speaker.", MAX_CONTENT)
 EXPIRATION = text("Future ISO 8601 timestamp with a time zone, or null to leave expiration alone", 40)
 IDENTIFIER = text("Stable memory ID", 20, required=True)
 REVISION = {"type": "integer", "description": "Revision most recently retrieved for this memory",
@@ -225,11 +228,13 @@ MEMORY_TOOLS = (
     tool("list_memories", "List accessible persistent memories in update order.", PAGE, read_memories),
     tool("get_memory", "Read one accessible memory and its current revision.", {"memory_id": IDENTIFIER},
          lambda session, execution, memory_id, *, can_continue: read_memories(session, execution, value=memory_id, can_continue=can_continue)),
-    tool("save_memory", "Persist the supplied statement as one memory. Use the audience intended by the user.",
+    tool("save_memory", "Save one memory with the requested scope and disclosure. If either is unavailable or rejected, "
+         "report the limitation. Use a different scope or disclosure only if the triggering user authorized it.",
          {"content": {**CONTENT, "type": "string"},
-          "scope": text("Memory scope", 10, required=True, choices=SCOPES),
+          "scope": text("Requested memory scope", 10, required=True, choices=SCOPES),
           "disclosure": DISCLOSURE, "expires_at": EXPIRATION}, partial(mutate_memory, action="save"), action="save"),
-    tool("update_memory", "Correct one accessible memory at its current revision. Supply complete replacement content when changing the statement.",
+    tool("update_memory", "Correct one accessible memory at its current revision. If the requested disclosure is unavailable "
+         "or rejected, report the limitation. Use a different disclosure only if the triggering user authorized it.",
          {"memory_id": IDENTIFIER, "expected_revision": REVISION, "content": CONTENT, "disclosure": DISCLOSURE,
           "expires_at": EXPIRATION, "clear_expiration": boolean("True to remove expiration; otherwise keep it unless a timestamp was supplied")},
          lambda session, execution, memory_id, **arguments: mutate_memory(session, execution, "update", value=memory_id, **arguments),
