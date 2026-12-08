@@ -3,15 +3,14 @@ from dataclasses import dataclass, field
 from functools import partial
 from json import dumps
 
-from discord import ChannelType, TeamMemberRole
+from discord import ChannelType
 
 from src.LLM.context import get_token_len
 from src.LLM.discord_access import DiscordReadError, MESSAGE_TYPES
 from src.LLM.discord_tools import boolean, integer, text
 from src.LLM.tools import Tool
 from src.memory import DEFAULT_PAGE, DISCLOSURES, MAX_CONTENT, MAX_OFFSET, MAX_PAGE, MAX_QUERY, MAX_REVISION, SCOPES, \
-                       MemoryOperationError, can_write_in_channel, check_memory_results, memory_access, prepare_memory, \
-                       public_source
+                       MemoryOperationError, can_write_in_channel, check_memory_results, memory_access, prepare_memory
 
 
 MAX_MUTATIONS = 10
@@ -45,55 +44,25 @@ def available(session):
                 and scope.authorized(scope.cached_channel(scope.origin.id), check_private_members=False))
 
 
-def cached_application_owner(scope):
-    bot = scope.bot
-    if bot.owner_id:
-        return scope.user_id == bot.owner_id
-    if bot.owner_ids:
-        return scope.user_id in bot.owner_ids
-    application = bot.application
-    if application and application.team:
-        return any(member.id == scope.user_id and member.role in (TeamMemberRole.admin, TeamMemberRole.developer)
-                   for member in application.team.members)
-    return bool(application and application.owner.id == scope.user_id)
-
-
-def properties(session, schema, *, action=None):
+def properties(session, schema, *, write=False):
     if not available(session):
         return None
-    if action is None:
+    if not write:
         return schema
     state, destination = session.memory, session.discord
     if (state.write_uncertain or state.mutations >= MAX_MUTATIONS or session.remaining_seconds < 1
             or session.request_count >= session.limits.max_requests):
         return None
 
-    scopes, disclosures = ["user"], ["public", "private"]
-    if destination.guild_id is None:
-        if action == "save" and cached_application_owner(destination):
-            scopes.append("global")
-    else:
+    if destination.guild_id is not None:
         channel = destination.cached_channel(destination.origin.id)
         guild = destination.guild
         principals = destination.principals(guild) if guild else ()
         if not channel or not principals:
             return None
-        requester = principals[1]
-        permissions = channel.permissions_for(requester)
-        if not can_write_in_channel(channel, permissions):
+        if not can_write_in_channel(channel, channel.permissions_for(principals[1])):
             return None
-        if action == "save":
-            if permissions.manage_channels:
-                scopes.append("channel")
-                disclosures.append("channel")
-            if public_source(destination, channel):
-                disclosures.append("guild")
-                if getattr(getattr(requester, "guild_permissions", None), "manage_guild", False):
-                    scopes.append("guild")
-    if action != "save":
-        return schema
-    return {**schema, "scope": {**schema["scope"], "enum": scopes},
-            "disclosure": {**schema["disclosure"], "enum": [*disclosures, None]}}
+    return schema
 
 
 def finish_read(session, data, rows):
@@ -217,9 +186,9 @@ PAGE = {"scope": SCOPE, "limit": integer("Page size, or null for the default", M
         "offset": integer("Offset, or null for the first page", MAX_OFFSET, minimum=0)}
 
 
-def tool(name, description, schema, handler, *, action=None):
+def tool(name, description, schema, handler, *, write=False):
     return Tool(name, description, schema, handler, uses_session=True, deduplicate=False,
-                available_properties=partial(properties, action=action))
+                available_properties=partial(properties, write=write))
 
 
 MEMORY_TOOLS = (
@@ -232,15 +201,15 @@ MEMORY_TOOLS = (
          "report the limitation. Use a different scope or disclosure only if the triggering user authorized it.",
          {"content": {**CONTENT, "type": "string"},
           "scope": text("Requested memory scope", 10, required=True, choices=SCOPES),
-          "disclosure": DISCLOSURE, "expires_at": EXPIRATION}, partial(mutate_memory, action="save"), action="save"),
+          "disclosure": DISCLOSURE, "expires_at": EXPIRATION}, partial(mutate_memory, action="save"), write=True),
     tool("update_memory", "Correct one accessible memory at its current revision. If the requested disclosure is unavailable "
          "or rejected, report the limitation. Use a different disclosure only if the triggering user authorized it.",
          {"memory_id": IDENTIFIER, "expected_revision": REVISION, "content": CONTENT, "disclosure": DISCLOSURE,
           "expires_at": EXPIRATION, "clear_expiration": boolean("True to remove expiration; otherwise keep it unless a timestamp was supplied")},
          lambda session, execution, memory_id, **arguments: mutate_memory(session, execution, "update", value=memory_id, **arguments),
-         action="update"),
+         write=True),
     tool("delete_memory", "Delete one accessible memory at its current revision when the user asks to forget it.",
          {"memory_id": IDENTIFIER, "expected_revision": REVISION},
          lambda session, execution, memory_id, **arguments: mutate_memory(session, execution, "delete", value=memory_id, **arguments),
-         action="delete"),
+         write=True),
 )
