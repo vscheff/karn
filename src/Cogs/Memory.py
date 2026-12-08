@@ -4,11 +4,13 @@ from shlex import split
 from time import monotonic
 
 from discord import AllowedMentions
+from discord.ext import tasks
 from discord.ext.commands import Cog, hybrid_command
 from discord.utils import escape_markdown, escape_mentions
 
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError
 from src.memory import DEFAULT_PAGE, DISCLOSURES, SCOPES, MemoryOperationError, check_memory_results, memory_access, prepare_memory
+from src.memory_embeddings import BACKFILL_INTERVAL_SECONDS
 from src.utils import package_message
 
 
@@ -90,6 +92,17 @@ class Memory(Cog):
     def __init__(self, service, discord_settings):
         self.service = service
         self.discord_settings = discord_settings
+
+    async def cog_load(self):
+        if self.service.embeddings is not None and self.service.embeddings.enabled:
+            self.backfill_embeddings.start()
+
+    async def cog_unload(self):
+        self.backfill_embeddings.cancel()
+
+    @tasks.loop(seconds=BACKFILL_INTERVAL_SECONDS)
+    async def backfill_embeddings(self):
+        await self.service.embeddings.backfill()
 
     @hybrid_command(help=MEMORY_HELP, brief="Manage persistent memories")
     async def memory(self, ctx, *, request: str = "list"):

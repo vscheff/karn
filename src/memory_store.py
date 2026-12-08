@@ -1,19 +1,27 @@
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
+from logging import getLogger
 from pathlib import Path
 
 from mysql.connector import Error
 from mysql.connector.aio import connect
-from mysql.connector.errorcode import ER_DUP_ENTRY, ER_NO_SUCH_TABLE
+from mysql.connector.errorcode import ER_BAD_FIELD_ERROR, ER_DUP_ENTRY, ER_DUP_FIELDNAME, ER_NO_SUCH_TABLE, \
+                                      ER_SPECIFIC_ACCESS_DENIED_ERROR, ER_TABLEACCESS_DENIED_ERROR
 
-from src.memory import MemoryOperationError, MemoryRecord, STORAGE_LIMITS, changed_memory
+from src.memory import MAX_OFFSET, MemoryOperationError, MemoryRecord, STORAGE_LIMITS, changed_memory
 from src.sql import SQL_CONN_PARAMS
 
 
 MIGRATION = Path(__file__).resolve().parents[1] / "setup" / "migrations" / "001_memories.sql"
+EMBEDDING_MIGRATION = MIGRATION.with_name("003_memory_embeddings.sql")
 FIELDS = ("id, scope, owner_id, disclosure, guild_id, content, source_guild_id, source_channel_id, "
           "source_message_id, source_direct, created_at, updated_at, expires_at, revision")
 ACTIVE = "(expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
+EMBEDDING_FIELDS = "embedding, embedding_model, embedding_dimensions, embedding_fingerprint"
+CURRENT_EMBEDDING = ("(embedding IS NOT NULL AND embedding_model <=> %s AND embedding_dimensions <=> %s "
+                     "AND embedding_fingerprint <=> fingerprint AND OCTET_LENGTH(embedding) = %s)")
+
+logger = getLogger("discord.karn.memory")
 
 
 async def connect_memory():
@@ -40,6 +48,11 @@ def visibility(audiences):
     return "(" + " OR ".join(clauses or ["0"]) + ")", args
 
 
+def lexical_matches(terms):
+    patterns = [f"%{term.replace('!', '!!').replace('%', '!%').replace('_', '!_')}%" for term in terms]
+    return ["(content LIKE %s ESCAPE '!')"] * len(patterns), patterns
+
+
 def unavailable():
     return MemoryOperationError("MEMORY_UNAVAILABLE", "Persistent memory storage could not complete this request.")
 
@@ -57,6 +70,7 @@ class MemoryStore:
     def __init__(self, connection_factory=connect_memory, *, namespace=SQL_CONN_PARAMS["database"]):
         self.connect = connection_factory
         self.namespace = namespace
+        self.has_embeddings = False
 
     @asynccontextmanager
     async def cursor(self):
@@ -80,6 +94,25 @@ class MemoryStore:
                 if error.errno != ER_NO_SUCH_TABLE:
                     raise
                 await cursor.execute(MIGRATION.read_text(encoding="utf-8"))
+            probe = f"SELECT {EMBEDDING_FIELDS} FROM Memories LIMIT 0"
+            try:
+                await cursor.execute(probe)
+            except Error as error:
+                if error.errno != ER_BAD_FIELD_ERROR:
+                    raise
+                try:
+                    await cursor.execute(EMBEDDING_MIGRATION.read_text(encoding="utf-8"))
+                except Error as migration_error:
+                    # Another process can apply the migration between the probe and the ALTER.
+                    if migration_error.errno == ER_DUP_FIELDNAME:
+                        await cursor.execute(probe)
+                    elif migration_error.errno in (ER_TABLEACCESS_DENIED_ERROR, ER_SPECIFIC_ACCESS_DENIED_ERROR):
+                        logger.warning("Memory embeddings require migration 003_memory_embeddings.sql (database error %s)",
+                                       migration_error.errno)
+                        return
+                    else:
+                        raise
+            self.has_embeddings = True
 
     async def get(self, audiences, row_id):
         where, args = visibility(audiences)
@@ -94,12 +127,8 @@ class MemoryStore:
             return []
         where, args = visibility(audiences)
         order = "updated_at DESC, id DESC"
-        patterns = []
-        for term in terms:
-            pattern = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-            patterns.append(f"%{pattern}%")
+        matches, patterns = lexical_matches(terms)
         if patterns:
-            matches = ["(content LIKE %s ESCAPE '!')"] * len(patterns)
             joiner = " OR " if ranked else " AND "
             where += f" AND ({joiner.join(matches)})"
             args.extend(patterns)
@@ -111,6 +140,47 @@ class MemoryStore:
                                  f"ORDER BY {order} LIMIT %s OFFSET %s",
                                  (*args, limit + 1, offset))
             return [MemoryRecord(**row) for row in await cursor.fetchall()]
+
+    async def semantic_vectors(self, audiences, model, dimensions):
+        where, args = visibility(audiences)
+        async with self.cursor() as (_, cursor):
+            await cursor.execute(f"SELECT id, fingerprint, embedding FROM Memories "
+                                 f"WHERE {ACTIVE} AND {where} AND {CURRENT_EMBEDDING} LIMIT %s",
+                                 (*args, model, dimensions, dimensions * 4, MAX_OFFSET))
+            return await cursor.fetchall()
+
+    async def search_candidates(self, audiences, terms):
+        where, args = visibility(audiences)
+        matches, patterns = lexical_matches(terms)
+        async with self.cursor() as (_, cursor):
+            await cursor.execute(f"SELECT {FIELDS}, fingerprint, ({' + '.join(matches) or '0'}) AS matches "
+                                 f"FROM Memories WHERE {ACTIVE} AND {where} "
+                                 "ORDER BY updated_at DESC, id DESC LIMIT %s", (*patterns, *args, MAX_OFFSET))
+            rows = await cursor.fetchall()
+        return [(row.pop("fingerprint"), row.pop("matches"), MemoryRecord(**row)) for row in rows]
+
+    async def embedding_target(self, row_id, content, model, dimensions):
+        async with self.cursor() as (_, cursor):
+            await cursor.execute(f"SELECT id, fingerprint, IF({CURRENT_EMBEDDING}, embedding, NULL) AS embedding "
+                                 f"FROM Memories WHERE {ACTIVE} AND id = %s AND fingerprint = %s",
+                                 (model, dimensions, dimensions * 4, row_id, fingerprint(content)))
+            return await cursor.fetchone()
+
+    async def embedding_backlog(self, model, dimensions, after, limit, *, audit=False):
+        predicate = CURRENT_EMBEDDING if audit else f"NOT {CURRENT_EMBEDDING}"
+        fields = "id, fingerprint, content, embedding" if audit else "id, fingerprint, content"
+        async with self.cursor() as (_, cursor):
+            await cursor.execute(f"SELECT {fields} FROM Memories WHERE {ACTIVE} AND id > %s AND {predicate} "
+                                 "ORDER BY id LIMIT %s", (after, model, dimensions, dimensions * 4, limit))
+            return await cursor.fetchall()
+
+    async def save_embeddings(self, model, dimensions, entries):
+        async with self.cursor() as (_, cursor):
+            await cursor.executemany("UPDATE Memories SET embedding = %s, embedding_model = %s, embedding_dimensions = %s, "
+                                     "embedding_fingerprint = fingerprint "
+                                     f"WHERE id = %s AND fingerprint = %s AND {ACTIVE}",
+                                     [(vector, model, dimensions, row_id, digest) for row_id, digest, vector in entries])
+            return cursor.rowcount
 
     async def create(self, access, plan):
         digest = fingerprint(plan.content)
@@ -162,12 +232,14 @@ class MemoryStore:
         if (plan.content, plan.disclosure, plan.expires_at, plan.provenance) == (before.content, before.disclosure,
                                                                               before.expires_at, before.provenance):
             return False
+        clear_embedding = (", embedding = NULL, embedding_model = NULL, embedding_dimensions = NULL, "
+                           "embedding_fingerprint = NULL" if self.has_embeddings and plan.content != before.content else "")
         async with self.cursor() as (_, cursor):
             try:
                 await cursor.execute("UPDATE Memories SET disclosure = %s, guild_id = %s, content = %s, fingerprint = %s, "
                                      "source_guild_id = %s, source_channel_id = %s, source_message_id = %s, source_direct = %s, "
-                                     "updated_by = %s, updated_at = UTC_TIMESTAMP(6), expires_at = %s, revision = revision + 1 "
-                                     f"WHERE id = %s AND revision = %s AND {ACTIVE}",
+                                     "updated_by = %s, updated_at = UTC_TIMESTAMP(6), expires_at = %s, revision = revision + 1"
+                                     f"{clear_embedding} WHERE id = %s AND revision = %s AND {ACTIVE}",
                                      (plan.disclosure, plan.guild_id, plan.content, fingerprint(plan.content), *plan.provenance,
                                       plan.requester[0], plan.expires_at, before.id, before.revision))
             except Error as error:

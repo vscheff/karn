@@ -280,8 +280,9 @@ def policy(access, scope, disclosure, *, content_supplied, before=None):
 
 
 class MemoryService:
-    def __init__(self, store):
+    def __init__(self, store, embeddings=None):
         self.store = store
+        self.embeddings = embeddings
 
     async def get(self, access, value):
         row = await self.store.get(access.audiences(), memory_id(value))
@@ -289,7 +290,8 @@ class MemoryService:
             raise missing_memory()
         return row
 
-    async def listing(self, access, *, scope=None, limit=None, offset=None, query=None, ranked=False):
+    async def listing(self, access, *, scope=None, limit=None, offset=None, query=None, ranked=False,
+                      embedding_usage=None, embedding_deadline=None, refresh_access=None, metrics=None):
         scope = scope_filter(scope)
         limit = DEFAULT_PAGE if limit is None else limit
         offset = 0 if offset is None else offset
@@ -297,6 +299,12 @@ class MemoryService:
                 or type(offset) is not int or not 0 <= offset <= MAX_OFFSET):
             raise MemoryOperationError("INVALID_ARGUMENT", f"Use a limit of 1–{MAX_PAGE} and an offset of 0–{MAX_OFFSET}.")
         terms = search_terms(query, ranked=ranked) if query is not None else ()
+        if ranked and query is not None:
+            if self.embeddings is not None:
+                return await self.embeddings.search(access, scope, query, terms, limit, offset, usage=embedding_usage,
+                                                    deadline=embedding_deadline, refresh_access=refresh_access, metrics=metrics)
+            if metrics is not None:
+                metrics["retrieval"] = "lexical"
         return await self.store.listing(access.audiences(scope), terms, limit, offset, ranked=ranked)
 
     async def prepare(self, access, action, *, value=None, expected_revision=None, scope=None, content=None,
@@ -336,7 +344,7 @@ class MemoryService:
         provenance = (*requester[1:], direct) if supplied else before.provenance
         return MemoryPlan(action, scope, access.owner(scope), disclosure, guild_id, body, expiry, provenance, requester, before)
 
-    async def apply(self, access, plan):
+    async def apply(self, access, plan, *, embedding_usage=None, embedding_deadline=None):
         if plan.requester != (access.user_id, access.guild_id, access.channel_id, access.message_id):
             raise denied()
         before = plan.before
@@ -354,11 +362,15 @@ class MemoryService:
         policy(access, plan.scope, plan.disclosure, content_supplied=supplied, before=before)
         if plan.action == "save":
             row_id, revision, expires_at, created = await self.store.create(access, plan)
+            if self.embeddings is not None:
+                await self.embeddings.sync(row_id, plan.content, usage=embedding_usage, deadline=embedding_deadline)
             if plan.private_creation and access.guild_id is not None:
                 return {"scope": plan.scope, "disclosure": plan.disclosure, "saved": True}, created
             return {"memory_id": str(row_id), "scope": plan.scope, "disclosure": plan.disclosure,
                     "revision": revision, "expires_at": iso_utc(expires_at), "created": created}, created
         changed = await self.store.update(plan)
+        if changed and self.embeddings is not None and plan.content != before.content:
+            await self.embeddings.sync(before.id, plan.content, usage=embedding_usage, deadline=embedding_deadline)
         return {"memory_id": str(before.id), "scope": plan.scope, "disclosure": plan.disclosure,
                 "revision": before.revision + changed, "expires_at": iso_utc(plan.expires_at), "updated": changed}, changed
 

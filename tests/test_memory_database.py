@@ -3,14 +3,19 @@ from dataclasses import replace
 from datetime import timedelta
 import os
 from pathlib import Path
+from struct import pack
+from time import monotonic
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from mysql.connector.aio import connect
 
 from src.memory import MemoryAccess, MemoryOperationError, MemoryService, iso_utc, utc_now
-from src.memory_store import MemoryStore
+from src.memory_embeddings import EmbeddingSettings, EmbeddingUsage, MemoryEmbeddings, pack_vector
+from src.memory_store import MIGRATION, MemoryStore
+from tests.test_memory_embeddings import embedding_response
 
 
 @unittest.skipUnless(os.getenv("KARN_TEST_MYSQL_PORT"), "disposable MariaDB integration port not configured")
@@ -50,6 +55,295 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def save(self, access, content, scope="user", **options):
         plan = await self.service.prepare(access, "save", scope=scope, content=content, direct=True, **options)
         return await self.service.apply(access, plan)
+
+    def use_embeddings(self, provider, settings=EmbeddingSettings(dimensions=2)):
+        sdk = SimpleNamespace(embeddings=SimpleNamespace(create=provider))
+        self.service.embeddings = MemoryEmbeddings(self.store, sdk, settings)
+        return self.service.embeddings
+
+    @staticmethod
+    def provider_vectors(**request):
+        same_direction = [1] + [0] * (request["dimensions"] - 1)
+        return embedding_response(enumerate([same_direction] * len(request["input"])), model=request["model"])
+
+    async def test_embedding_migration_preserves_legacy_rows_and_backfill_resumes_after_restart(self):
+        # The old schema represents a restored backup made before embeddings existed.
+        await self.sql(MIGRATION.read_text(encoding="utf-8"))
+        saved, _ = await self.save(self.dm, "The user prefers Linux Mint.", disclosure="private")
+        other, _ = await self.save(self.guild, "Guild board game nights are Fridays.", scope="guild")
+        edit = await self.service.prepare(self.dm, "update", value=saved["memory_id"], expected_revision=1,
+                                          expires_at=iso_utc(utc_now() + timedelta(days=1)), direct=True)
+        await self.service.apply(self.dm, edit)
+        before = await self.service.get(self.dm, saved["memory_id"])
+        provider = AsyncMock(side_effect=self.provider_vectors)
+        self.use_embeddings(provider)
+        await self.store.initialize()
+        await self.store.initialize()
+        provider.assert_not_awaited()
+        self.assertEqual(await self.sql("SELECT embedding, embedding_model FROM Memories ORDER BY id"), [(None, None)] * 2)
+        self.assertEqual(await self.service.get(self.dm, saved["memory_id"]), before)
+
+        self.assertEqual((await self.service.embeddings.backfill(limit=1)).stored, 1)
+        self.store = MemoryStore(self.open_database, namespace=self.database)
+        await self.store.initialize()
+        self.service = MemoryService(self.store)
+        self.use_embeddings(provider)
+        self.assertEqual((await self.service.embeddings.backfill(limit=1)).stored, 1)
+        self.assertEqual([call.kwargs["input"] for call in provider.await_args_list], [[before.content], ["Guild board game nights are Fridays."]])
+        self.assertEqual(await self.service.get(self.dm, saved["memory_id"]), before)
+        self.assertEqual(await self.sql("SELECT id, revision, embedding_model, embedding_dimensions, "
+                                        "embedding_fingerprint = fingerprint FROM Memories ORDER BY id"),
+                         [(int(saved["memory_id"]), 2, "text-embedding-3-small", 2, 1),
+                          (int(other["memory_id"]), 1, "text-embedding-3-small", 2, 1)])
+
+    async def test_legacy_database_without_alter_permission_stays_usable_until_migrated(self):
+        await self.sql(MIGRATION.read_text(encoding="utf-8"))
+        credentials = {"user": f"karn_runtime_{uuid4().hex[:12]}", "password": uuid4().hex}
+        identity = credentials["user"], "127.0.0.1"
+        await self.sql("CREATE USER %s@%s IDENTIFIED BY %s", (*identity, credentials["password"]))
+        self.addAsyncCleanup(self.sql, "DROP USER %s@%s", identity)
+        await self.sql(f"GRANT SELECT, INSERT, UPDATE, DELETE ON `{self.database}`.* TO %s@%s", identity)
+
+        async def restricted_connection():
+            return await connect(database=self.database, **{**self.options, **credentials})
+
+        runtime_store = MemoryStore(restricted_connection, namespace=self.database)
+        with self.assertLogs("discord.karn.memory", level="WARNING"):
+            await runtime_store.initialize()
+        self.assertFalse(runtime_store.has_embeddings)
+        self.service = MemoryService(runtime_store)
+        provider = AsyncMock(side_effect=self.provider_vectors)
+        self.service.embeddings = MemoryEmbeddings(runtime_store, SimpleNamespace(embeddings=SimpleNamespace(create=provider)),
+                                                   EmbeddingSettings(dimensions=2))
+        saved, _ = await self.save(self.dm, "A retained preference for Rust.")
+        hits = await self.service.listing(self.dm, ranked=True, query="Rust")
+        self.assertEqual([str(row.id) for row in hits], [saved["memory_id"]])
+        provider.assert_not_awaited()
+
+        await self.store.initialize()
+        await runtime_store.initialize()
+        self.assertTrue(runtime_store.has_embeddings)
+        self.assertEqual((await self.service.embeddings.backfill()).stored, 1)
+
+    async def test_embedding_sync_reuses_duplicates_and_metadata_edits_and_keeps_failed_writes(self):
+        await self.store.initialize()
+        provider = AsyncMock(side_effect=self.provider_vectors)
+        self.use_embeddings(provider)
+        saved, created = await self.save(self.dm, "  Python is my favorite.\r\n日本語  ")
+        value = saved["memory_id"]
+        self.assertTrue(created)
+        self.assertEqual(provider.await_args.kwargs["input"], ["Python is my favorite.\n日本語"])
+        original = await self.sql("SELECT embedding, embedding_fingerprint, fingerprint FROM Memories")
+        self.assertEqual(original[0][0], pack_vector([1, 0], 2))
+        self.assertEqual(original[0][1], original[0][2])
+        duplicate, created = await self.save(self.dm, "Python is my favorite.\n日本語")
+        self.assertFalse(created)
+        self.assertEqual(duplicate["memory_id"], value)
+        metadata = await self.service.prepare(self.dm, "update", value=value, expected_revision=1, disclosure="private",
+                                              expires_at=iso_utc(utc_now() + timedelta(days=1)))
+        await self.service.apply(self.dm, metadata)
+        self.assertEqual(await self.sql("SELECT embedding, embedding_fingerprint, fingerprint FROM Memories"), original)
+        self.assertEqual(provider.await_count, 1)
+
+        provider.side_effect = TimeoutError
+        plan = await self.service.prepare(self.dm, "update", value=value, expected_revision=2, content="Prefer Rust now.")
+        updated, changed = await self.service.apply(self.dm, plan)
+        self.assertEqual((updated["revision"], changed), (3, True))
+        another, created = await self.save(self.dm, "Prefer Vim for editing.")
+        self.assertTrue(created)
+        self.assertEqual(await self.sql("SELECT id, embedding, embedding_model, embedding_dimensions, embedding_fingerprint "
+                                        "FROM Memories ORDER BY id"),
+                         [(int(value), None, None, None, None), (int(another["memory_id"]), None, None, None, None)])
+        self.assertEqual([row.content for row in await self.service.listing(self.dm, query="Rust")], ["Prefer Rust now."])
+
+    async def test_disabled_index_and_short_deadline_leave_work_for_backfill(self):
+        await self.store.initialize()
+        provider = AsyncMock(side_effect=self.provider_vectors)
+        index = self.use_embeddings(provider)
+        saved, _ = await self.save(self.dm, "Prefers Rust.")
+        value = saved["memory_id"]
+        provider.reset_mock()
+        index.settings = replace(index.settings, enabled=False)
+        await index.backfill()
+        self.assertEqual([row.content for row in await self.service.listing(self.dm, query="Rust", ranked=True)], ["Prefers Rust."])
+        self.assertEqual(await self.sql("SELECT embedding FROM Memories"), [(pack_vector([1, 0], 2),)])
+        plan = await self.service.prepare(self.dm, "update", value=value, expected_revision=1, content="Prefers Python.")
+        await self.service.apply(self.dm, plan)
+        self.assertEqual(await self.sql("SELECT embedding FROM Memories"), [(None,)])
+        index.settings = replace(index.settings, enabled=True)
+        plan = await self.service.prepare(self.dm, "save", scope="user", content="Prefers Vim.")
+        change, created = await self.service.apply(self.dm, plan, embedding_deadline=monotonic() + 1)
+        self.assertTrue(created)
+        provider.assert_not_awaited()
+        self.assertIsNone((await self.service.get(self.dm, change["memory_id"])).expires_at)
+        self.assertEqual((await index.backfill()).stored, 2)
+
+    async def test_late_embedding_cannot_follow_an_update_or_recreate_a_deleted_row(self):
+        await self.store.initialize()
+        for delete in (False, True):
+            with self.subTest(delete=delete):
+                started, release = asyncio.Event(), asyncio.Event()
+                pending = f"A delayed revision, delete={delete}."
+
+                async def provide(**request):
+                    if request["input"] == [pending]:
+                        started.set()
+                        await release.wait()
+                        return embedding_response([(0, [0, 1])])
+                    return self.provider_vectors(**request)
+
+                self.use_embeddings(AsyncMock(side_effect=provide))
+                saved, _ = await self.save(self.dm, f"An indexed revision, delete={delete}.")
+                value = saved["memory_id"]
+                usage = EmbeddingUsage()
+                plan = await self.service.prepare(self.dm, "update", value=value, expected_revision=1, content=pending)
+                work = asyncio.create_task(self.service.apply(self.dm, plan, embedding_usage=usage))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=1)
+                    self.assertEqual(await self.sql("SELECT revision, embedding FROM Memories WHERE id = %s", (value,)), [(2, None)])
+                    if delete:
+                        next_plan = await self.service.prepare(self.dm, "delete", value=value, expected_revision=2)
+                    else:
+                        next_plan = await self.service.prepare(self.dm, "update", value=value, expected_revision=2, content="Current.")
+                    await self.service.apply(self.dm, next_plan)
+                finally:
+                    release.set()
+                    await work
+                self.assertEqual((usage.stored, usage.skipped_writes), (0, 1))
+                expected = [] if delete else [("Current.", 3, pack_vector([1, 0], 2))]
+                self.assertEqual(await self.sql("SELECT content, revision, embedding FROM Memories WHERE id = %s", (value,)), expected)
+
+    async def test_backfill_repairs_corrupt_and_incompatible_vectors_and_skips_expired_rows(self):
+        await self.store.initialize()
+        saved, _ = await self.save(self.dm, "The user works with Go.")
+        expired, _ = await self.save(self.dm, "No longer active.")
+        await self.sql("UPDATE Memories SET expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = %s", (expired["memory_id"],))
+        provider = AsyncMock(side_effect=self.provider_vectors)
+        index = self.use_embeddings(provider)
+        self.assertEqual((await index.backfill()).stored, 1)
+        value = saved["memory_id"]
+        await self.sql("UPDATE Memories SET embedding = %s WHERE id = %s", (pack("<2f", float("nan"), 1), value))
+        self.assertEqual((await index.backfill()).stored, 1)
+        await self.sql("UPDATE Memories SET embedding_fingerprint = %s WHERE id = %s", (b"x" * 32, value))
+        self.assertEqual((await index.backfill()).stored, 1)
+        index.settings = replace(index.settings, dimensions=3)
+        self.assertEqual((await index.backfill()).stored, 1)
+        index.settings = replace(index.settings, model="text-embedding-3-large")
+        self.assertEqual((await index.backfill()).stored, 1)
+        self.assertEqual(await self.sql("SELECT embedding_model, embedding_dimensions, OCTET_LENGTH(embedding) FROM Memories WHERE id = %s",
+                                        (value,)), [("text-embedding-3-large", 3, 12)])
+        self.assertEqual(await self.sql("SELECT embedding FROM Memories WHERE id = %s", (expired["memory_id"],)), [(None,)])
+        self.assertTrue(all(call.kwargs["input"] == ["The user works with Go."] for call in provider.await_args_list))
+
+    async def test_backfill_keeps_progress_after_failed_rows_and_respects_limits(self):
+        await self.store.initialize()
+        for content in ("Bad row", "Second row", "Third row", "Fourth row"):
+            await self.save(self.dm, content)
+
+        def provide(**request):
+            return embedding_response((index, [1, 0]) for index, content in enumerate(request["input"]) if content != "Bad row")
+
+        provider = AsyncMock(side_effect=provide)
+        index = self.use_embeddings(provider)
+        self.assertIsNone(await index.backfill(seconds=0))
+        self.assertEqual(await self.sql("SELECT COUNT(*) FROM Memories WHERE embedding IS NOT NULL"), [(0,)])
+        first = await index.backfill(limit=2)
+        second = await index.backfill(limit=2)
+        wrap = await index.backfill(limit=2)
+        third = await index.backfill(limit=2)
+        self.assertEqual(wrap.inputs, 0)
+        self.assertEqual((first.inputs, second.inputs, third.inputs), (2, 2, 1))
+        self.assertEqual((first.stored, second.stored, third.stored), (1, 2, 0))
+        self.assertEqual(await self.sql("SELECT content FROM Memories WHERE embedding IS NULL"), [("Bad row",)])
+        self.assertGreater(index.next_backfill, monotonic())
+        self.assertIsNone(await index.backfill(limit=2))
+        self.assertEqual(provider.await_count, 3)
+
+    async def test_hybrid_search_keeps_literal_matches_and_pages_conceptual_matches(self):
+        await self.store.initialize()
+        linux = "The user prefers Linux Mint."
+        audit = "The user uses ISO-27001 for audits."
+        missing = "The user collects ZX-81 hardware."
+        unrelated = "The user collects fountain pens."
+
+        def provide(**request):
+            values = {audit: [0, 1], unrelated: [-1, 0]}
+            return embedding_response((index, values.get(text, [1, 0])) for index, text in enumerate(request["input"]))
+
+        await self.save(self.dm, missing)
+        provider = AsyncMock(side_effect=provide)
+        index = self.use_embeddings(provider)
+        for content in (linux, audit, unrelated):
+            await self.save(self.dm, content)
+        provider.reset_mock()
+        self.assertFalse(await self.service.listing(self.dm, query="desktop operating systems"))
+        provider.assert_not_awaited()
+        metrics = {}
+        found = await self.service.listing(self.dm, query="desktop operating systems", ranked=True, metrics=metrics)
+        self.assertEqual([row.content for row in found], [linux])
+        self.assertEqual(metrics, {"retrieval": "hybrid", "semantic_candidates": 3})
+        usage = EmbeddingUsage()
+        query = "ISO-27001 operating systems"
+        first = await self.service.listing(self.dm, query=query, ranked=True, limit=1, embedding_usage=usage)
+        tail = await self.service.listing(self.dm, query=query, ranked=True, limit=1, offset=1, embedding_usage=usage)
+        self.assertEqual([row.content for row in first], [audit, linux])
+        self.assertEqual([row.content for row in tail], [linux])
+        self.assertEqual((usage.requests, usage.cache_hits), (1, 1))
+        found = await self.service.listing(self.dm, query="ZX-81", ranked=True)
+        self.assertEqual([row.content for row in found], [missing, linux])
+
+        provider.side_effect = TimeoutError
+        found = await self.service.listing(self.dm, query="ISO-27001 Linux", ranked=True, metrics=metrics)
+        self.assertEqual([row.content for row in found], [audit, linux])
+        self.assertEqual(metrics["retrieval"], "lexical")
+        index.settings = replace(index.settings, model="text-embedding-3-large")
+        provider.reset_mock()
+        found = await self.service.listing(self.dm, query="Linux", ranked=True)
+        self.assertEqual([row.content for row in found], [linux])
+        provider.assert_not_awaited()
+
+    async def test_semantic_candidates_respect_audience_expiry_and_live_source_recheck(self):
+        await self.store.initialize()
+        provider = AsyncMock(side_effect=self.provider_vectors)
+        self.use_embeddings(provider)
+        saved = {}
+        for access, name, scope, disclosure in (
+            (self.guild, "Personal portable", "user", None),
+            (self.guild, "Personal guild only", "user", "guild"),
+            (self.guild, "Origin channel", "channel", None),
+            (self.guild, "Origin guild", "guild", None),
+            (self.owner, "Application rules", "global", None),
+            (self.dm, "Private owner", "user", "private"),
+            (self.other, "Different user", "user", None),
+            (self.other, "Neighboring channel", "channel", None),
+            (self.foreign_guild, "Other guild", "guild", None),
+            (self.guild, "Expired preference", "user", None),
+        ):
+            entry, _ = await self.save(access, name, scope=scope, disclosure=disclosure)
+            saved[name] = int(entry["memory_id"])
+        await self.sql("UPDATE Memories SET expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = %s",
+                       (saved["Expired preference"],))
+        expected = ["Application rules", "Origin guild", "Origin channel", "Personal guild only", "Personal portable"]
+        vectors = await self.store.semantic_vectors(self.guild.audiences(), "text-embedding-3-small", 2)
+        self.assertEqual({row["id"] for row in vectors}, {saved[name] for name in expected})
+
+        query, metrics = "desktop recommendations", {}
+        rows = await self.service.listing(self.guild, query=query, ranked=True, metrics=metrics)
+        self.assertEqual([row.content for row in rows], expected)
+        self.assertEqual(metrics["semantic_candidates"], len(expected))
+        page = await self.service.listing(self.guild, query=query, ranked=True, limit=1, offset=4)
+        self.assertEqual([row.content for row in page], ["Personal portable"])
+        self.assertFalse(await self.service.listing(self.guild, query=query, ranked=True, offset=5))
+
+        dm = await self.service.listing(self.dm, query=query, ranked=True, scope="user")
+        self.assertEqual([row.content for row in dm], ["Private owner", "Personal portable"])
+        recheck = AsyncMock(return_value=replace(self.guild, public_sources=(32,)))
+        refreshed = await self.service.listing(self.guild, query=query, ranked=True, refresh_access=recheck)
+        self.assertEqual([row.content for row in refreshed], ["Application rules", "Origin channel", "Personal portable"])
+        recheck.assert_awaited_once()
+        for other, hidden in ((self.guild, "Private owner"), (self.guild, "Other guild"), (self.other, "Origin channel")):
+            with self.subTest(hidden=hidden), self.assertRaises(MemoryOperationError):
+                await self.service.get(other, str(saved[hidden]))
 
     async def test_additive_migration_and_persistence_across_store_instances(self):
         dump = Path("setup/discord.sql").read_text(encoding="utf-8").splitlines(keepends=True)

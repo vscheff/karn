@@ -15,6 +15,7 @@ from openai import AsyncOpenAI
 
 from tests.test_ai_cog import PromptTestCase
 from tests.test_llm_agent import call, completion, response
+from tests.test_memory_embeddings import embedding_response
 
 from src.Cogs.Memory import Memory, command_arguments
 from src.Cogs.Terminal import Terminal
@@ -28,6 +29,8 @@ from src.LLM.session import AgentLimits, AgentSession
 from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation
 from src.LLM.tools import TOOLS, ToolCall, ToolDispatcher
 from src.memory import MemoryOperationError, MemoryRecord, MemoryService, changed_memory, memory_access, prepare_memory, utc_now
+from src.memory_embeddings import MAX_INVOCATION_REQUESTS, EmbeddingSettings, MemoryEmbeddings
+from src.memory_store import fingerprint
 
 
 EXPECTED_SCOPES = ["user", "channel", "guild", "global"]
@@ -35,8 +38,11 @@ EXPECTED_DISCLOSURES = ["private", "channel", "guild", "public", None]
 
 
 class ScratchStore:
+    has_embeddings = True
+
     def __init__(self):
         self.rows = {}
+        self.embeddings = {}
         self.sequence = 0
         self.fail = None
 
@@ -53,6 +59,37 @@ class ScratchStore:
             rows = [(row, matches) for row, matches in rows if matches == len(terms)]
         rows.sort(key=lambda item: (item[1], item[0].updated_at, item[0].id), reverse=True)
         return [row for row, _ in rows[offset:offset + limit + 1]]
+
+    async def embedding_target(self, row_id, content, model, dimensions):
+        row = self.rows.get(row_id)
+        if row is None or row.content != content:
+            return None
+        digest = fingerprint(content)
+        embedding = self.embeddings.get(row_id)
+        blob = embedding[3] if embedding and embedding[:3] == (model, dimensions, digest) else None
+        return {"id": row_id, "fingerprint": digest, "embedding": blob}
+
+    async def save_embeddings(self, model, dimensions, entries):
+        saved = 0
+        for row_id, digest, vector in entries:
+            row = self.rows.get(row_id)
+            if row and fingerprint(row.content) == digest:
+                self.embeddings[row_id] = model, dimensions, digest, vector
+                saved += 1
+        return saved
+
+    async def semantic_vectors(self, audiences, model, dimensions):
+        rows = []
+        for row in self.rows.values():
+            if any(audience.allows(row) for audience in audiences):
+                target = await self.embedding_target(row.id, row.content, model, dimensions)
+                if target["embedding"] is not None:
+                    rows.append(target)
+        return rows
+
+    async def search_candidates(self, audiences, terms):
+        rows = await self.listing(audiences, (), len(self.rows), 0)
+        return [(fingerprint(row.content), sum(term.casefold() in row.content.casefold() for term in terms), row) for row in rows]
 
     async def create(self, access, plan):
         if self.fail:
@@ -71,6 +108,8 @@ class ScratchStore:
         old = self.rows.get(plan.before.id)
         if not old or old.revision != plan.before.revision:
             raise changed_memory()
+        if old.content != plan.content:
+            self.embeddings.pop(old.id, None)
         self.rows[old.id] = replace(old, content=plan.content, disclosure=plan.disclosure, guild_id=plan.guild_id,
                                     expires_at=plan.expires_at, source_guild_id=plan.provenance[0],
                                     source_channel_id=plan.provenance[1], source_message_id=plan.provenance[2],
@@ -81,6 +120,7 @@ class ScratchStore:
         row = self.rows.get(plan.before.id)
         if not row or row.revision != plan.before.revision:
             raise changed_memory()
+        self.embeddings.pop(row.id, None)
         del self.rows[row.id]
 
 
@@ -107,6 +147,15 @@ class MemoryToolTests(PromptTestCase):
     def permissions(self, **options):
         return Permissions(view_channel=True, read_message_history=True, send_messages=True,
                            send_messages_in_threads=True, **options)
+
+    def enable_embeddings(self):
+        def provide(**request):
+            return embedding_response(enumerate([[1, 0]] * len(request["input"])), model=request["model"])
+
+        provider = AsyncMock(side_effect=provide)
+        self.sdk.embeddings = SimpleNamespace(create=provider)
+        self.service.embeddings = MemoryEmbeddings(self.store, self.sdk, EmbeddingSettings(dimensions=2))
+        return provider
 
     def dm_context(self, content, *, author=None, message_id=81):
         author = author or self.author
@@ -353,6 +402,87 @@ class MemoryToolTests(PromptTestCase):
         self.assertEqual((str(row.id), row.revision, row.disclosure, row.content), (value, 2, "private", replacement))
         self.assertFalse(row.source_direct)
         self.assertNotIn(replacement, dm.message.content)
+
+    async def test_responses_save_correct_and_search_semantically_with_an_invocation_local_query_embedding(self):
+        provider = self.enable_embeddings()
+        ctx = self.dm_context("$prompt Recall my solo board game preferences as we discuss them.")
+        self.history_messages = [ctx.message]
+        original = "The user enjoys Mage Knight."
+        corrected = "The user enjoys Hadrian's Wall."
+        topic = "solo tabletop recommendations"
+        query = {"query": topic, "scope": "user", "limit": 1, "offset": 0}
+        update = {"memory_id": "1", "expected_revision": 1, "content": corrected,
+                  "disclosure": None, "expires_at": None, "clear_expiration": False}
+        self.cog.agent_limits = AgentLimits(max_requests=5)
+        self.sdk.responses.create.side_effect = [
+            response(call("save_memory", dumps(self.save_arguments(original, disclosure="private")), "save"), response_id="save"),
+            response(call("search_memories", dumps(query), "before"), response_id="before"),
+            response(call("update_memory", dumps(update), "update"), response_id="update"),
+            response(call("search_memories", dumps(query), "after"),
+                     call("search_memories", dumps({**query, "query": "solo   tabletop recommendations"}), "repeat"), response_id="after"),
+            response(text="I'll remember that."),
+        ]
+        with self.assertLogs("discord.karn.agent", level="INFO") as logs:
+            await self.cog.make_llm_request(ctx)
+
+        first, saved, recalled, updated, final = [request.kwargs for request in self.sdk.responses.create.await_args_list]
+        self.assertNotIn(original, str(first["input"]))
+        self.assertEqual(loads(saved["input"][0]["output"])["side_effect"], "completed")
+        self.assertEqual(loads(recalled["input"][0]["output"])["data"]["memories"][0]["content"], original)
+        self.assertEqual(loads(updated["input"][0]["output"])["data"]["revision"], 2)
+        for item in final["input"]:
+            row, = loads(item["output"])["data"]["memories"]
+            self.assertEqual((row["content"], row["disclosure"], row["revision"]), (corrected, "private", 2))
+            self.assertNotIn("embedding", row)
+        self.assertEqual([entry.kwargs["input"] for entry in provider.await_args_list], [[original], [topic], [corrected]])
+        self.assertIn("'cache_hits': 2", logs.output[0])
+        self.assertIn("'input_tokens': 21", logs.output[0])
+        for secret in (topic, original, corrected):
+            self.assertNotIn(secret, "\n".join(logs.output))
+
+    async def test_responses_search_falls_back_without_using_conversational_requests_for_embeddings(self):
+        provider = self.enable_embeddings()
+        ctx = self.dm_context("$prompt What do I use to code?")
+        self.history_messages = [ctx.message]
+        content = "The user prefers Python."
+        await self.record(ctx, content)
+        provider.reset_mock()
+        provider.side_effect = TimeoutError
+        query = {"query": "Python", "scope": "user", "limit": None, "offset": None}
+        self.cog.agent_limits = AgentLimits(max_requests=2)
+        self.sdk.responses.create.side_effect = [
+            response(call("search_memories", dumps(query), "find"), response_id="find"), response(text=content),
+        ]
+        await self.cog.make_llm_request(ctx)
+        self.assertEqual(self.sdk.responses.create.await_count, 2)
+        provider.assert_awaited_once()
+        output = loads(self.sdk.responses.create.await_args.kwargs["input"][0]["output"])
+        self.assertTrue(output["success"])
+        self.assertEqual(output["data"]["memories"][0]["content"], content)
+
+        provider.reset_mock()
+        session = self.session(ctx)
+        session.memory.embedding_usage.requests = MAX_INVOCATION_REQUESTS
+        result = await self.invoke_tool(ctx, session, "search_memories", query)
+        self.assertEqual(result.data["memories"][0]["content"], content)
+        provider.assert_not_awaited()
+
+    async def test_backfill_runs_outside_cog_load_and_cancels_on_unload(self):
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def backfill():
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        await self.bot.remove_cog("Memory")
+        self.service.embeddings = SimpleNamespace(enabled=True, backfill=backfill)
+        await asyncio.wait_for(self.bot.add_cog(self.manager), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        await self.bot.remove_cog("Memory")
+        await asyncio.wait_for(stopped.wait(), timeout=1)
 
     async def test_direct_content_is_validated_and_exact_duplicates_reuse_the_existing_entry(self):
         dm = self.dm_context("$prompt A bit of background for you.")
@@ -695,10 +825,15 @@ class MemoryToolTests(PromptTestCase):
 
     async def test_conventional_commands_share_scope_validation_revision_and_expiration(self):
         dm = self.dm_context("$memory add")
+        provider = self.enable_embeddings()
         saved = await self.conventional(dm, "add user -- My favorite game is Terraforming Mars | base rules")
         self.assertIn("Saved memory #1", saved)
+        self.assertIn(1, self.store.embeddings)
         self.assertIn("favorite game", await self.conventional(dm, "search user -- terraforming"))
+        self.assertIn("No matching memories", await self.conventional(dm, "search user -- solo tabletop"))
+        provider.assert_awaited_once()
         self.assertIn("revision 1", await self.conventional(dm, "list"))
+        dm.interaction = SimpleNamespace(id=dm.message.id, context=AppCommandContext(dm_channel=True))
         edited = await self.conventional(dm, "edit 1 1 --expires 2099-02-01T15:00:00-05:00 -- Now use Corporate Era rules.")
         self.assertIn("2099-02-01T20:00:00Z", edited)
         self.assertIn("changed", await self.conventional(dm, "delete 1 1"))
@@ -706,6 +841,9 @@ class MemoryToolTests(PromptTestCase):
         self.assertIn("Corporate Era", await self.conventional(dm, "show 1"))
         self.assertIn("Deleted memory #1", await self.conventional(dm, "delete 1 3"))
         self.assertIn("unavailable", await self.conventional(dm, "show 1"))
+        self.assertFalse(self.store.embeddings)
+        self.assertEqual([entry.kwargs["input"] for entry in provider.await_args_list],
+                         [["My favorite game is Terraforming Mars | base rules"], ["Now use Corporate Era rules."]])
         self.assertTrue(self.manager.memory.app_command)
         self.assertEqual(command_arguments("add -- use a | b -- c")[1]["content"], "use a | b -- c")
         help_result = await self.invoke_tool(dm, self.session(dm), "get_command_help", {"command": "memory"})
@@ -917,11 +1055,12 @@ class MemoryToolTests(PromptTestCase):
         ctx.send.assert_not_awaited()
 
     async def test_two_invocations_do_not_share_memory_ownership_or_accounting(self):
+        provider = self.enable_embeddings()
         first = self.dm_context("$prompt Remember that I prefer short answers.")
         second = self.dm_context("$prompt List my answers", author=SimpleNamespace(id=22, bot=False, display_name="Other"))
         await self.record(first, "I prefer short answers.")
         await self.record(second, "I prefer long answers.")
-        args = {"query": "answers", "scope": "user", "limit": 10, "offset": 0}
+        args = {"query": "writing style", "scope": "user", "limit": 10, "offset": 0}
         state_a, state_b = self.session(first), self.session(second)
         left, right = await asyncio.gather(self.invoke_tool(first, state_a, "search_memories", args),
                                            self.invoke_tool(second, state_b, "search_memories", args))
@@ -929,6 +1068,8 @@ class MemoryToolTests(PromptTestCase):
         self.assertEqual([row["content"] for row in right.data["memories"]], ["I prefer long answers."])
         self.assertGreater(state_a.memory.result_tokens, 0)
         self.assertGreater(state_b.memory.result_tokens, 0)
+        self.assertEqual([entry.kwargs["input"] for entry in provider.await_args_list].count(["writing style"]), 2)
+        self.assertEqual((state_a.memory.embedding_usage.requests, state_b.memory.embedding_usage.requests), (1, 1))
         local = await self.invoke_tool(first, state_a, "save_memory", self.save_arguments("The user prefers concise examples."))
         self.assertTrue(local.success)
         self.assertEqual((state_a.memory.mutations, state_b.memory.mutations), (1, 0))

@@ -15,6 +15,7 @@ from src.Cogs.Reminder import Reminders
 from src.Cogs.Terminal import Terminal
 from src.Cogs.Utility import Utility
 from src.memory import MemoryService
+from src.memory_embeddings import EmbeddingSettings, MemoryEmbeddings
 from src.memory_store import MemoryStore
 
 # Adds each cogs to the bot, this is called once the bot is ready for the first time
@@ -25,6 +26,7 @@ async def add_cogs(bot, conn):
     await store.initialize()
     memory = MemoryService(store)
     ai = AI(bot, conn, memory_service=memory)
+    memory.embeddings = MemoryEmbeddings(store, ai.agent.client.sdk, EmbeddingSettings.from_env())
     await bot.add_cog(SlashHelp(bot))
     await bot.add_cog(ai)
     await bot.add_cog(DailyLoop(bot, conn))

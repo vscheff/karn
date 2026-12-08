@@ -39,6 +39,8 @@ On startup, Karn checks for the `Memories` table and applies the additive `setup
 
 For an existing `Genesis` table without `context_id`, apply `mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/002_genesis_order.sql"` before starting this version. The migration preserves channel context text and gives each row an order. New additions follow that order.
 
+Karn applies `setup/migrations/003_memory_embeddings.sql` on startup when the memory table needs embedding columns. The migration adds nullable columns and keeps memory IDs, content, revisions, and access metadata. If your runtime account lacks ALTER permission, apply the migration once with your schema account and restart Karn. Karn uses keyword search until the columns are available. Existing and restored memories can be searched as soon as Karn starts.
+
 ### Environment Variables
 - `DISCORD_TOKEN` - Discord Application API Token
 - `WEATHER_TOKEN` - API Token from openweathermap.org
@@ -69,6 +71,8 @@ For an existing `Genesis` table without `context_id`, apply `mariadb -u YOUR_SCH
 - `AGENT_MAX_DISCORD_REQUESTS`, `AGENT_MAX_DISCORD_MESSAGES` - Up to 40 logical Discord requests and 250 historical messages in tool results per invocation by default. Discord HTTP retries can occur within a request.
 - `AGENT_MAX_DISCORD_ATTACHMENTS`, `AGENT_MAX_DISCORD_ATTACHMENT_MIB`, `AGENT_MAX_DISCORD_ATTACHMENT_TOTAL_MIB` - Up to five historical attachment downloads and 25 MiB total by default. The 10 MiB per-file setting is additionally capped by the existing 8 MiB model input limit.
 - `AGENT_MAX_DISCORD_RESULT_KIB`, `AGENT_MAX_DISCORD_RESULT_TOTAL_KIB` - Serialized retrieval budgets (defaults 32 KiB per result and 128 KiB per invocation). The response token allowance accounts for returned text.
+- `MEMORY_EMBEDDINGS_ENABLED` - Enable embedding indexing and semantic memory search (default true).
+- `MEMORY_EMBEDDING_MODEL`, `MEMORY_EMBEDDING_DIMENSIONS` - OpenAI embedding model and output dimensions (defaults `text-embedding-3-small` and 1,536). Choose a model that accepts the dimensions parameter.
 
 ## Usage
 ### Standard Commands
@@ -167,7 +171,13 @@ Use `$help memory` for pagination and all flags. Supply `--expires 2030-01-01T00
 
 Memory-assisted replies appear wherever you ask Karn, so others who can see the conversation can see the reply. Guild-wide entries require a source channel readable by the whole server, and Karn checks that access again at retrieval. Changing an existing restricted personal memory to public requires a DM-origin entry and a DM with its owner. Karn enforces ownership, permissions, and disclosure. It records where a memory was written, while the conversational model decides which authorized details belong in the entry.
 
-Karn writes self-contained entries in the conversation that prompted them. Corrections carry forward the subject and details that still apply. Agent searches rank by keyword overlap, and a list gives a general overview in update order. The `$memory search` command matches all supplied keywords case-insensitively and sorts by last update. Each entry can hold 2,000 characters. The quotas are 250 entries per user or channel and 500 per server or globally. Lists and searches default to 10 entries and allow up to 25 per page. Agent reads have a separate output allowance, and an invocation can complete up to 10 memory mutations within its tool and time budgets.
+Karn writes self-contained entries in the conversation that prompted them. Corrections carry forward the subject and details that still apply. Conversational searches combine keyword and semantic ranking, and a list gives a general overview in update order. The `$memory search` command matches all supplied keywords case-insensitively and sorts by last update. Each entry can hold 2,000 characters. The quotas are 250 entries per user or channel and 500 per server or globally. Lists and searches default to 10 entries and allow up to 25 per page. Agent reads have a separate output allowance, and an invocation can complete up to 10 memory mutations within its tool and time budgets.
+
+Karn submits stored memory text, including eligible private memories, to the configured OpenAI embedding model during indexing. Semantic searches submit the search text. Names and identifiers already in that text are included. The retrieval path applies ownership, scope, disclosure, source-access, and expiration checks before ranking. Karn stores vectors as normalized, little-endian float32 values and keeps them out of Discord and model tool responses.
+
+The index checks memory content, embedding model, and vector dimensions before using a stored vector. Background indexing starts without blocking bot startup and checks up to 100 rows per one-minute pass in batches of up to 20. It uses smaller batches when a batch fails and backs off during provider failures. Changing the embedding model or dimensions lets the loop regenerate incompatible vectors. Missing vectors and provider errors fall back to keyword search. Turning embeddings off pauses API requests and preserves stored vectors for content that stays the same.
+
+Hybrid search combines separate keyword and cosine rankings with reciprocal rank fusion. The starting keyword weight is 1.25, the semantic weight is 1.0, and the rank offset is 20. Only cosine scores of at least 0.30 enter the semantic ranking. This cutoff is a starting point for live tuning and has no effect on keyword matches. The tuning constants are in `src/memory_embeddings.py`.
 
 Expired entries disappear from reads and are reclaimed on a later successful save in their scope. Deleting an entry removes its database row. Earlier backups, original Discord messages, and context already sent to OpenAI may still contain copies. During a Responses prompt, Karn can look up memories when they would improve the answer. Reading a restricted memory removes outbound web, image, and Scryfall tools for that invocation. Reading any memory also blocks terminal writes and scheduled reminders in that invocation.
 

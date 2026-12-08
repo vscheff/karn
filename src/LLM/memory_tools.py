@@ -2,6 +2,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import partial
 from json import dumps
+from time import monotonic
 
 from discord import ChannelType
 
@@ -11,6 +12,7 @@ from src.LLM.discord_tools import boolean, integer, text
 from src.LLM.tools import Tool
 from src.memory import DEFAULT_PAGE, DISCLOSURES, MAX_CONTENT, MAX_OFFSET, MAX_PAGE, MAX_QUERY, MAX_REVISION, SCOPES, \
                        MemoryOperationError, can_write_in_channel, check_memory_results, memory_access, prepare_memory
+from src.memory_embeddings import EmbeddingUsage
 
 
 MAX_MUTATIONS = 10
@@ -29,10 +31,11 @@ class MemoryInvocation:
     write_uncertain: bool = False
     completed_write: bool = False
     outcomes: Counter = field(default_factory=Counter)
+    embedding_usage: EmbeddingUsage = field(default_factory=EmbeddingUsage)
 
     def summary(self):
         return {"mutations": self.mutations, "result_bytes": self.result_bytes, "restricted": self.restricted,
-                "outcomes": dict(self.outcomes)}
+                "outcomes": dict(self.outcomes), "embeddings": self.embedding_usage.summary()}
 
 
 def available(session):
@@ -107,7 +110,9 @@ async def read_memories(session, execution, *, can_continue, scope=None, limit=N
             metrics.update(scope=row.scope, memory_id=str(row.id))
         else:
             rows = await state.service.listing(access, scope=scope, limit=limit, offset=offset, query=query,
-                                               ranked=query is not None)
+                                               ranked=query is not None, embedding_usage=state.embedding_usage,
+                                               embedding_deadline=monotonic() + session.remaining_seconds,
+                                               refresh_access=partial(memory_access, destination), metrics=metrics)
             await check_memory_results(destination, rows)
             page_size = DEFAULT_PAGE if limit is None else limit
             results = []
@@ -151,7 +156,8 @@ async def mutate_memory(session, execution, action, *, can_continue, **arguments
             raise MemoryOperationError("EXECUTION_LIMIT_EXCEEDED", "The invocation has too little active time to save the change.")
         result.side_effect = "uncertain"
         try:
-            data, changed = await state.service.apply(access, plan)
+            data, changed = await state.service.apply(access, plan, embedding_usage=state.embedding_usage,
+                                                      embedding_deadline=monotonic() + session.remaining_seconds)
         except (MemoryOperationError, DiscordReadError) as error:
             result.side_effect = "uncertain" if getattr(error, "uncertain", False) else "none"
             raise
@@ -192,8 +198,8 @@ def tool(name, description, schema, handler, *, write=False):
 
 
 MEMORY_TOOLS = (
-    tool("search_memories", "Rank accessible memories by keyword overlap. Use list_memories for a general overview.",
-         {"query": text("Distinctive keywords about the requested topic", MAX_QUERY, required=True), **PAGE}, read_memories),
+    tool("search_memories", "Find accessible memories by meaning and keyword overlap. Use list_memories for a general overview.",
+         {"query": text("A concise natural-language query or distinctive keywords", MAX_QUERY, required=True), **PAGE}, read_memories),
     tool("list_memories", "List accessible persistent memories in update order.", PAGE, read_memories),
     tool("get_memory", "Read one accessible memory and its current revision.", {"memory_id": IDENTIFIER},
          lambda session, execution, memory_id, *, can_continue: read_memories(session, execution, value=memory_id, can_continue=can_continue)),
