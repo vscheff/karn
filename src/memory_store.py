@@ -122,6 +122,14 @@ class MemoryStore:
             row = await cursor.fetchone()
         return MemoryRecord(**row) if row else None
 
+    async def revisions(self, audiences, row_ids):
+        where, args = visibility(audiences)
+        ids = ", ".join(["%s"] * len(row_ids))
+        async with self.cursor() as (_, cursor):
+            await cursor.execute(f"SELECT id, revision FROM Memories WHERE {ACTIVE} AND {where} AND id IN ({ids})",
+                                 (*args, *row_ids))
+            return {row["id"]: row["revision"] for row in await cursor.fetchall()}
+
     async def listing(self, audiences, terms, limit, offset, *, ranked=False):
         if not audiences:
             return []
@@ -141,23 +149,37 @@ class MemoryStore:
                                  (*args, limit + 1, offset))
             return [MemoryRecord(**row) for row in await cursor.fetchall()]
 
-    async def semantic_vectors(self, audiences, model, dimensions):
+    async def semantic_vectors(self, audiences, model, dimensions, *, include_missing=False):
         where, args = visibility(audiences)
+        metadata = model, dimensions, dimensions * 4
+        if include_missing:
+            projection = f"IF({CURRENT_EMBEDDING}, embedding, NULL) AS embedding"
+            args = (*metadata, *args)
+        else:
+            projection = "embedding"
+            where += f" AND {CURRENT_EMBEDDING}"
+            args = (*args, *metadata)
         async with self.cursor() as (_, cursor):
-            await cursor.execute(f"SELECT id, fingerprint, embedding FROM Memories "
-                                 f"WHERE {ACTIVE} AND {where} AND {CURRENT_EMBEDDING} LIMIT %s",
-                                 (*args, model, dimensions, dimensions * 4, MAX_OFFSET))
+            await cursor.execute(f"SELECT id, fingerprint, {projection} FROM Memories WHERE {ACTIVE} AND {where} LIMIT %s",
+                                 (*args, MAX_OFFSET))
             return await cursor.fetchall()
 
-    async def search_candidates(self, audiences, terms):
+    async def search_candidates(self, audiences, term_groups):
+        if not audiences or not term_groups:
+            return []
         where, args = visibility(audiences)
-        matches, patterns = lexical_matches(terms)
+        columns, patterns = [], []
+        for index, terms in enumerate(term_groups):
+            matches, literals = lexical_matches(terms)
+            columns.append(f"({' + '.join(matches) or '0'}) AS matches_{index}")
+            patterns.extend(literals)
         async with self.cursor() as (_, cursor):
-            await cursor.execute(f"SELECT {FIELDS}, fingerprint, ({' + '.join(matches) or '0'}) AS matches "
+            await cursor.execute(f"SELECT {FIELDS}, fingerprint, {', '.join(columns)} "
                                  f"FROM Memories WHERE {ACTIVE} AND {where} "
                                  "ORDER BY updated_at DESC, id DESC LIMIT %s", (*patterns, *args, MAX_OFFSET))
             rows = await cursor.fetchall()
-        return [(row.pop("fingerprint"), row.pop("matches"), MemoryRecord(**row)) for row in rows]
+        return [(row.pop("fingerprint"), tuple(row.pop(f"matches_{index}") for index in range(len(columns))), MemoryRecord(**row))
+                for row in rows]
 
     async def embedding_target(self, row_id, content, model, dimensions):
         async with self.cursor() as (_, cursor):

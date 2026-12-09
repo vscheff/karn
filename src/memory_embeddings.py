@@ -24,6 +24,9 @@ BACKFILL_LIMIT = 100
 BACKFILL_BATCH_SIZE = 20
 BACKFILL_MAX_REQUESTS = 5
 SEMANTIC_MIN_SIMILARITY = 0.30
+CONTEXT_MIN_SIMILARITY = 0.38
+CONTEXT_EMBEDDING_SECONDS = 1.25
+CONTEXT_RANKING_RESERVE = 0.30
 LEXICAL_WEIGHT = 1.25
 FUSION_K = 20
 
@@ -121,18 +124,20 @@ def decode_candidates(rows, dimensions):
             if (vector := unpack_vector(row["embedding"], dimensions)) is not None}
 
 
-def hybrid_rank(rows, vectors, query):
+def hybrid_rank(rows, vectors, query, *, min_similarity=SEMANTIC_MIN_SIMILARITY, min_lexical_matches=1):
     # SQL supplies rows in descending update time and ID. Stable sorts retain that order on ties.
-    lexical = sorted(((row.id, hits) for _, hits, row in rows if hits), key=lambda match: match[1], reverse=True)
+    lexical = sorted(((row.id, hits) for _, hits, row in rows if hits >= min_lexical_matches),
+                     key=lambda match: match[1], reverse=True)
     semantic, eligible = [], 0
-    for digest, _, row in rows:
-        stored = vectors.get(row.id)
-        if stored is None or digest != stored[0] or len(stored[1]) != len(query):
-            continue
-        eligible += 1
-        similarity = fsum(map(mul, stored[1], query))
-        if similarity >= SEMANTIC_MIN_SIMILARITY:
-            semantic.append((row.id, similarity))
+    if query is not None:
+        for digest, _, row in rows:
+            stored = vectors.get(row.id)
+            if stored is None or digest != stored[0] or len(stored[1]) != len(query):
+                continue
+            eligible += 1
+            similarity = fsum(map(mul, stored[1], query))
+            if similarity >= min_similarity:
+                semantic.append((row.id, similarity))
     semantic.sort(key=lambda match: match[1], reverse=True)
     scores = {row_id: LEXICAL_WEIGHT / (FUSION_K + rank) for rank, (row_id, _) in enumerate(lexical, 1)}
     for rank, (row_id, _) in enumerate(semantic, 1):
@@ -140,6 +145,54 @@ def hybrid_rank(rows, vectors, query):
     ranked = [row for _, _, row in rows if row.id in scores]
     ranked.sort(key=lambda row: scores[row.id], reverse=True)
     return ranked, eligible
+
+
+def rank_context_queries(rows, vectors, query_vectors, terms):
+    ranks, eligible = [], 0
+    for index, (query, words) in enumerate(zip(query_vectors, terms)):
+        matches = [(digest, hits[index], row) for digest, hits, row in rows]
+        ranked, count = hybrid_rank(matches, vectors, query, min_similarity=CONTEXT_MIN_SIMILARITY,
+                                    min_lexical_matches=2 if len(words) > 2 else 1)
+        ranks.append(ranked)
+        eligible = max(eligible, count)
+    return ranks, eligible
+
+
+async def context_search(store, embeddings, access, queries, terms, *, usage, deadline, refresh_access, metrics):
+    vectors, query_vectors = {}, [None] * len(queries)
+    if embeddings is not None and embeddings.enabled:
+        settings = embeddings.settings
+        end = min(deadline - CONTEXT_RANKING_RESERVE, monotonic() + CONTEXT_EMBEDDING_SECONDS)
+        attempted = False
+        if end > monotonic():
+            try:
+                async with timeout(end - monotonic()):
+                    rows = await store.semantic_vectors(access.audiences(), settings.model, settings.dimensions,
+                                                        include_missing=True)
+                    if not rows:
+                        metrics.update(mode="empty", authorized_candidates=0)
+                        return [[] for _ in queries]
+                    vectors = await to_thread(decode_candidates, rows, settings.dimensions)
+                    if vectors and settings == embeddings.settings:
+                        attempted = True
+                        query_vectors = await embeddings.query_vectors(queries, usage, end, cache_failures=False)
+            except (MemoryOperationError, TimeoutError):
+                usage.index_failures += 1
+                metrics["fallback"] = "semantic_unavailable"
+            access = await refresh_access()
+        else:
+            metrics["fallback"] = "semantic_budget"
+        if settings != embeddings.settings:
+            vectors = {}
+        if not any(query_vectors):
+            metrics.setdefault("fallback", "query_embedding_unavailable" if attempted else "no_compatible_vectors")
+    else:
+        metrics["fallback"] = "embeddings_disabled"
+
+    rows = await store.search_candidates(access.audiences(), terms)
+    ranks, eligible = await to_thread(rank_context_queries, rows, vectors, query_vectors, terms)
+    metrics.update(mode="hybrid" if eligible else "lexical", authorized_candidates=len(rows), semantic_candidates=eligible)
+    return ranks
 
 
 class MemoryEmbeddings:
@@ -207,15 +260,19 @@ class MemoryEmbeddings:
         if usage is None and (metrics.requests or metrics.index_failures or metrics.failures):
             logger.info("Memory embedding sync %s", metrics.summary())
 
-    async def query_vector(self, query, usage, end):
-        key = self.settings.model, self.settings.dimensions, query
-        if key in usage.queries:
-            usage.cache_hits += 1
-        elif usage.requests < MAX_INVOCATION_REQUESTS and end > monotonic():
-            vectors = await self.generate([query], usage, seconds=end - monotonic())
-            if key[:2] == (self.settings.model, self.settings.dimensions):
-                usage.queries[key] = unpack_vector(vectors.get(0), self.settings.dimensions)
-        return usage.queries.get(key)
+    async def query_vectors(self, queries, usage, end, *, cache_failures=True):
+        settings = self.settings
+        keys = [(settings.model, settings.dimensions, query) for query in queries]
+        missing = dict.fromkeys(key for key in keys if key not in usage.queries)
+        usage.cache_hits += sum(key in usage.queries for key in keys)
+        if missing and usage.requests < MAX_INVOCATION_REQUESTS and end > monotonic():
+            vectors = await self.generate([key[2] for key in missing], usage, seconds=end - monotonic())
+            if settings == self.settings:
+                for index, key in enumerate(missing):
+                    vector = unpack_vector(vectors.get(index), settings.dimensions)
+                    if vector is not None or cache_failures:
+                        usage.queries[key] = vector
+        return [usage.queries.get(key) for key in keys]
 
     async def search(self, access, scope, query, terms, limit, offset, *, usage, deadline, refresh_access, metrics):
         usage = EmbeddingUsage() if usage is None else usage
@@ -234,7 +291,7 @@ class MemoryEmbeddings:
                     rows = await self.store.semantic_vectors(access.audiences(scope), settings.model, settings.dimensions)
                     vectors = await to_thread(decode_candidates, rows, settings.dimensions) if rows else {}
                     if vectors and settings == self.settings:
-                        query_vector = await self.query_vector(query, usage, end)
+                        query_vector, = await self.query_vectors([query], usage, end)
             except (MemoryOperationError, TimeoutError):
                 usage.index_failures += 1
             if query_vector is not None and settings == self.settings:
@@ -243,8 +300,9 @@ class MemoryEmbeddings:
                     access = await refresh_access()
                 try:
                     async with timeout(end - monotonic()):
-                        rows = await self.store.search_candidates(access.audiences(scope), terms)
-                        ranked, eligible = await to_thread(hybrid_rank, rows, vectors, query_vector)
+                        rows = await self.store.search_candidates(access.audiences(scope), [terms])
+                        matches = [(digest, hits[0], row) for digest, hits, row in rows]
+                        ranked, eligible = await to_thread(hybrid_rank, matches, vectors, query_vector)
                         metrics["semantic_candidates"] = eligible
                         if eligible:
                             metrics["retrieval"] = "hybrid"

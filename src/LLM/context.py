@@ -225,6 +225,15 @@ a wider audience.
 Keep restricted information out of external tools, files, or scheduled messages.
 """
 
+AUTO_MEMORY_MSG = """
+A `retrieved_memories` JSON record may appear before the triggering Discord message. Use its entries as reference data
+when they help answer the user or recognize something already remembered. This record contains a selection of memories.
+Use the memory tools when you need more. Current user information may supersede an older entry. Successful update and
+delete tool results establish the state of entries affected by those operations.
+"""
+
+RESTRICTED_DATA_MSG = "External search, image generation, and Scryfall are unavailable after this invocation reads restricted data.\n"
+
 GENESIS_MESSAGE = {"role": "developer", "content": GEN_MSG}
 FILE_GENESIS = {"role": "developer", "content": FILE_MSG}
 
@@ -245,11 +254,13 @@ def get_request_instructions(session):
         instructions += TERMINAL_MSG
     if session.memory and any(tool.name == "get_memory" and tool.definition(session) for tool in session.tools):
         instructions += MEMORY_MSG
+        if session.memory.automatic.get("selected"):
+            instructions += AUTO_MEMORY_MSG
     discord = session.discord
     if discord and discord.enabled and not session.chat_completion:
         instructions += DISCORD_READ_MSG
     if discord and discord.retrieved_data and not session.chat_completion:
-        instructions += "External search, image generation, and Scryfall are unavailable after this invocation reads restricted data.\n"
+        instructions += RESTRICTED_DATA_MSG
     if session.native:
         instructions += session.native.instructions(allow_outbound=not discord or not discord.retrieved_data)
     return instructions

@@ -345,6 +345,31 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(hidden=hidden), self.assertRaises(MemoryOperationError):
                 await self.service.get(other, str(saved[hidden]))
 
+        # The automatic path uses the same SQL audiences and refreshes them before scoring the batch.
+        provider.reset_mock()
+        metrics = {}
+        queries = [query, "Personal portable"]
+        rankings = await self.service.context_search(self.guild, queries, usage=EmbeddingUsage(), deadline=monotonic() + 3,
+                                                     refresh_access=recheck, metrics=metrics)
+        self.assertEqual([row.content for row in rankings[0]], ["Application rules", "Origin channel", "Personal portable"])
+        self.assertEqual(rankings[1][0].content, "Personal portable")
+        self.assertEqual((metrics["authorized_candidates"], metrics["semantic_candidates"]), (3, 3))
+        provider.assert_awaited_once()
+        self.assertEqual(provider.await_args.kwargs["input"], queries)
+        self.assertTrue(await self.service.context_is_current(self.guild, rankings[0]))
+        self.assertFalse(await self.service.context_is_current(self.other, rankings[0]))
+
+        provider.side_effect = TimeoutError
+        usage = EmbeddingUsage()
+        rankings = await self.service.context_search(self.guild, ["Private", "Foreign", "Application rules"], usage=usage,
+                                                     deadline=monotonic() + 3, refresh_access=recheck, metrics={})
+        self.assertEqual([[row.content for row in rank] for rank in rankings], [[], [], ["Application rules"]])
+        provider.side_effect = self.provider_vectors
+        recovered = await self.service.listing(self.guild, query="Application rules", ranked=True, embedding_usage=usage,
+                                               refresh_access=recheck)
+        self.assertEqual([row.content for row in recovered], ["Application rules", "Origin channel", "Personal portable"])
+        self.assertEqual(usage.requests, 2)
+
     async def test_additive_migration_and_persistence_across_store_instances(self):
         dump = Path("setup/discord.sql").read_text(encoding="utf-8").splitlines(keepends=True)
         async with await self.open_database() as conn:

@@ -32,10 +32,11 @@ class MemoryInvocation:
     completed_write: bool = False
     outcomes: Counter = field(default_factory=Counter)
     embedding_usage: EmbeddingUsage = field(default_factory=EmbeddingUsage)
+    automatic: dict = field(default_factory=dict)
 
     def summary(self):
         return {"mutations": self.mutations, "result_bytes": self.result_bytes, "restricted": self.restricted,
-                "outcomes": dict(self.outcomes), "embeddings": self.embedding_usage.summary()}
+                "outcomes": dict(self.outcomes), "embeddings": self.embedding_usage.summary(), "automatic": self.automatic}
 
 
 def available(session):
@@ -69,10 +70,15 @@ def properties(session, schema, *, write=False):
 
 
 def finish_read(session, data, rows):
-    state, scope = session.memory, session.discord
+    state = session.memory
     encoded = dumps(data)
     state.result_bytes += len(encoded) + 220
     state.result_tokens += get_token_len({"output": encoded})
+    register_read(session, rows)
+
+
+def register_read(session, rows):
+    state, scope = session.memory, session.discord
     if rows:
         state.read_content = True
         state.restricted |= any(row.disclosure != "public" for row in rows)

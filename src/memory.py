@@ -14,6 +14,7 @@ DEFAULT_DISCLOSURE = {"user": "public", "channel": "channel", "guild": "guild", 
 STORAGE_LIMITS = {"user": 250, "channel": 250, "guild": 500, "global": 500}
 MAX_CONTENT = 2000
 MAX_QUERY = 200
+MAX_SEARCH_TERMS = 10
 DEFAULT_PAGE = 10
 MAX_PAGE = 25
 MAX_OFFSET = sum(STORAGE_LIMITS.values())
@@ -107,14 +108,18 @@ def is_private_personal(scope, disclosure):
     return scope == "user" and disclosure == "private"
 
 
+def ranked_terms(terms):
+    words = (term.strip('.,;:!?()[]{}"').lower() for term in terms)
+    return list(dict.fromkeys(word for word in words if word and word not in SEARCH_FILLER))
+
+
 def search_terms(query, *, ranked=False):
     if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY or "\0" in query:
         raise MemoryOperationError("INVALID_ARGUMENT", f"Supply search text of up to {MAX_QUERY} characters.")
     terms = query.split()
     if ranked:
-        words = (term.strip('.,;:!?()[]{}"').lower() for term in terms)
-        terms = list(dict.fromkeys(word for word in words if word and word not in SEARCH_FILLER)) or terms
-    if len(terms) > 10:
+        terms = ranked_terms(terms) or terms
+    if len(terms) > MAX_SEARCH_TERMS:
         raise MemoryOperationError("INVALID_ARGUMENT", "Use up to ten search terms.")
     return terms
 
@@ -306,6 +311,17 @@ class MemoryService:
             if metrics is not None:
                 metrics["retrieval"] = "lexical"
         return await self.store.listing(access.audiences(scope), terms, limit, offset, ranked=ranked)
+
+    async def context_search(self, access, queries, *, usage, deadline, refresh_access, metrics):
+        from src.memory_embeddings import context_search
+
+        terms = [ranked_terms(query.split())[:MAX_SEARCH_TERMS] for query in queries]
+        return await context_search(self.store, self.embeddings, access, queries, terms, usage=usage, deadline=deadline,
+                                    refresh_access=refresh_access, metrics=metrics)
+
+    async def context_is_current(self, access, rows):
+        revisions = {row.id: row.revision for row in rows}
+        return await self.store.revisions(access.audiences(), tuple(revisions)) == revisions
 
     async def prepare(self, access, action, *, value=None, expected_revision=None, scope=None, content=None,
                       disclosure=None, expires_at=None, clear_expiration=False, direct=False, prior=None):

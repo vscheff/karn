@@ -26,6 +26,7 @@ from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOK
                             build_context, build_context_from_file, get_token_len
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordReadSettings
 from src.LLM.discord_tools import DISCORD_TOOLS
+from src.LLM.memory_context import AutoMemorySettings, add_initial_memories
 from src.LLM.memory_tools import MEMORY_TOOLS, MemoryInvocation
 from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
@@ -72,6 +73,7 @@ class AI(Cog):
         self.reply_chance = 1
         self.agent = Agent(OpenAIClient())
         self.agent_limits = AgentLimits.from_env()
+        self.auto_memory_settings = AutoMemorySettings.from_env()
         self.confirmation_limits = ConfirmationLimits.from_env()
         self.native_settings = NativeSettings.from_env()
         self.discord_settings = DiscordReadSettings.from_env()
@@ -386,7 +388,10 @@ class AI(Cog):
             channel_context.extend(self.read_channel_context(session.channel_id))
             developer_messages = [GENESIS_MESSAGE.copy()]
             developer_messages.extend({"role": "developer", "content": content} for content in channel_context)
-            return await build_context(trigger, self.bot.user, developer_messages, session, inp_prompt)
+            items, tokens = await build_context(trigger, self.bot.user, developer_messages, session, inp_prompt)
+            if memory:
+                return await add_initial_memories(session, items, tokens, self.auto_memory_settings)
+            return items, tokens
 
         await self.agent.run(session, ctx, initial_context)
         if session.status == "context_missing":
