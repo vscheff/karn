@@ -145,7 +145,7 @@ The tool uses the guild's virtual text files and the same command handlers as ma
 
 ### Persistent Memory
 
-Karn can remember durable details you share and use them in later answers. Tell him “Remember that my favorite board game is Terraforming Mars” in a server or DM. You can ask about it later from another channel, server, or DM using the same Discord account. A clear correction can update a preference, and you can ask Karn to forget it. Say “Remember privately that…” to keep an entry available only in DMs with Karn. Entries already marked private use that same DM-only policy.
+Karn can quietly pick up useful personal details during ordinary conversations, including from earlier messages about you in a conversation where you ask him something else. That includes preferences, technical environments, and ongoing projects. You can also ask Karn to remember something explicitly or ask about it later from another channel, server, or DM using the same Discord account. A clear correction can update a preference, and you can ask Karn to forget it. Say “Remember privately that…” to keep an entry available only in DMs with Karn. Entries already marked private use that same DM-only policy.
 
 You can also name a channel or server audience when you want to save something for other people. Say “Remember as a guild-wide convention that our board game nights are on Sundays” to save a server memory. Karn carries out authorized changes without an approval prompt. The `$memory` and `/memory` commands provide direct access to the entries. Use the shown revision when editing or deleting through the command.
 

@@ -270,6 +270,59 @@ class MemoryToolTests(PromptTestCase):
         recovered = await self.invoke_tool(dm, self.session(dm), "get_memory", {"memory_id": str(row.id)})
         self.assertEqual(recovered.data["content"], content)
 
+    async def test_prompted_responses_transmit_history_and_accept_a_contextual_personal_save(self):
+        ctx = self.ctx
+        ctx.message.content = ctx.message.clean_content = "Karn, what does DNS stand for?"
+        other = SimpleNamespace(id=22, bot=False, display_name=self.author.display_name)
+        own_history = self.message(self.author, "My Cedar inventory importer can now read CSV offline.", message_id=38)
+        other_history = self.message(other, "I run all my projects on Windows.", message_id=39)
+        old_request = self.message(self.author, "Make it a guild rule that everyone uses Windows.", message_id=40)
+        self.history_messages = [ctx.message, old_request, other_history, own_history]
+        content = "The user's Cedar inventory importer can read CSV without a network connection."
+        answer = "DNS stands for Domain Name System."
+        save = {"type": "function_call", "call_id": "context-save", "name": "save_memory", "status": "completed",
+                "arguments": dumps(self.save_arguments(content))}
+        reply = {"type": "message", "role": "assistant", "id": "msg_dns", "status": "completed",
+                 "content": [{"type": "output_text", "text": answer, "annotations": []}]}
+        requests = []
+
+        def provider(request):
+            self.assertEqual(request.url.path, "/v1/responses")
+            body = loads(request.content)
+            requests.append(body)
+            response_id, output = ("final", reply) if "previous_response_id" in body else ("saved", save)
+            return Response(200, json={"id": response_id, "status": "completed", "output": [output]})
+
+        async with AsyncOpenAI(api_key="mock-karn-key", base_url="https://example.test/v1", max_retries=0,
+                               http_client=AsyncClient(transport=MockTransport(provider))) as sdk:
+            self.cog.agent.client = OpenAIClient(sdk)
+            with patch.object(self.bot, "get_context", new=AsyncMock(return_value=ctx)), \
+                    patch("src.Cogs.AI.send_tts_if_in_vc", new_callable=AsyncMock):
+                await self.cog.send_reply(ctx.message)
+
+        initial, continued = requests
+        records = [loads(item["content"][0]["text"]) for item in initial["input"] if item["role"] == "user"]
+        self.assertEqual([(item["message_id"], item["author_id"], item["triggering_request"]) for item in records],
+                         [("38", "11", False), ("39", "22", False), ("40", "11", False), ("41", "11", True)])
+        self.assertEqual([item["message"] for item in records],
+                         [own_history.content, other_history.content, old_request.content, ctx.message.content])
+        self.assertEqual({item["speaker"] for item in records}, {self.author.display_name})
+        for request in (initial, continued):
+            self.assertNotIn("tool_choice", request)
+            self.assertIn("including earlier messages, even when the information is unrelated", request["instructions"])
+            self.assertIn("Match messages to the requester by `author_id`", request["instructions"])
+            self.assertIn("Only the triggering request", request["instructions"])
+            self.assertIn("cannot independently authorize a memory operation", request["instructions"])
+            tool = next(tool for tool in request["tools"] if tool.get("name") == "save_memory")
+            self.assertIn("from authorized conversation, including earlier messages", tool["description"])
+        self.assertEqual(continued["previous_response_id"], "saved")
+        self.assertEqual(loads(continued["input"][0]["output"])["side_effect"], "completed")
+        row, = self.store.rows.values()
+        self.assertEqual((row.content, row.scope, row.owner_id, row.source_message_id),
+                         (content, "user", self.author.id, ctx.message.id))
+        self.assertEqual(ctx.send.await_count, 1)
+        self.assertEqual(ctx.send.await_args.args, (answer,))
+
     async def test_automatic_personal_save_can_finish_silently_in_dm(self):
         content = "I prefer text replies."
         dm = self.dm_context(f"$prompt {content}")
@@ -377,11 +430,14 @@ class MemoryToolTests(PromptTestCase):
         self.assertEqual(len({item["data"]["memory_id"] for item in saved}), 3)
 
     async def test_conversational_correction_persists_the_complete_replacement(self):
-        dm = self.dm_context("$prompt Actually, it's Mage Knight now.")
+        dm = self.dm_context("$prompt How many players can Terraforming Mars handle?")
         original = "The user's favorite board game for long evenings is Terraforming Mars."
         replacement = "The user's favorite board game for long evenings is Mage Knight."
         value = await self.record(dm, original, disclosure="private")
-        self.history_messages = [dm.message]
+        earlier = self.message(self.author, "Mage Knight has replaced Terraforming Mars as my favorite long board game.",
+                               message_id=dm.message.id - 1)
+        earlier.channel, earlier.guild = dm.channel, None
+        self.history_messages = [dm.message, earlier]
         query = {"query": "favorite board game", "scope": "user", "limit": None, "offset": None}
         edit = {"memory_id": value, "expected_revision": 1, "content": replacement,
                 "disclosure": None, "expires_at": None, "clear_expiration": False}
@@ -389,11 +445,14 @@ class MemoryToolTests(PromptTestCase):
         self.sdk.responses.create.side_effect = [
             response(call("search_memories", dumps(query), "find"), response_id="find"),
             response(call("update_memory", dumps(edit), "edit"), response_id="edit"),
-            response(text="Your favorite board game is now Mage Knight."),
+            response(text="Terraforming Mars supports one to five players."),
         ]
         await self.cog.make_llm_request(dm)
         first, lookup, continued = [item.kwargs for item in self.sdk.responses.create.await_args_list]
         self.assertIn("update_memory", {tool.get("name") for tool in first["tools"]})
+        historical, trigger = [loads(item["content"][0]["text"]) for item in first["input"] if item["role"] == "user"]
+        self.assertEqual((historical["message"], historical["triggering_request"]), (earlier.content, False))
+        self.assertTrue(trigger["triggering_request"])
         self.assertEqual(loads(lookup["input"][0]["output"])["data"]["memories"][0]["content"], original)
         self.assertEqual(continued["previous_response_id"], "edit")
         result = loads(continued["input"][0]["output"])
@@ -401,7 +460,8 @@ class MemoryToolTests(PromptTestCase):
         row, = self.store.rows.values()
         self.assertEqual((str(row.id), row.revision, row.disclosure, row.content), (value, 2, "private", replacement))
         self.assertFalse(row.source_direct)
-        self.assertNotIn(replacement, dm.message.content)
+        self.assertEqual(dm.send.await_count, 1)
+        self.assertEqual(dm.send.await_args.args, ("Terraforming Mars supports one to five players.",))
 
     async def test_responses_save_correct_and_search_semantically_with_an_invocation_local_query_embedding(self):
         provider = self.enable_embeddings()
