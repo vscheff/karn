@@ -11,7 +11,7 @@ from mysql.connector.errorcode import ER_DATA_TOO_LONG
 from mysql.connector.errors import DataError
 from os import getenv, name as os_name
 from random import choice, randint
-from re import DOTALL, IGNORECASE, match, search, sub
+from re import IGNORECASE, match, search, sub
 from requests import post
 from socket import SO_REUSEADDR, SOL_SOCKET, socket
 
@@ -23,7 +23,7 @@ from src.LLM.agent import Agent
 from src.LLM.client import OpenAIClient
 from src.LLM.confirmation import ConfirmationLimits
 from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOKENS, MODEL, \
-                            build_context, build_context_from_file, get_token_len
+                            build_context, build_context_from_file, get_token_len, unwrap_discord_reply
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordReadSettings
 from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.memory_context import AutoMemorySettings, add_initial_memories
@@ -396,7 +396,7 @@ class AI(Cog):
         await self.agent.run(session, ctx, initial_context)
         if session.status == "context_missing":
             return await ctx.send("Input file not found. Use `$ls` to view available input files.")
-        reply = session.reply
+        reply = session.reply if file_context else unwrap_discord_reply(session.reply, trigger, session.user_id)
         delivery_notice = get_native_delivery_notice(session.native)
         if session.status != "completed":
             if not prompted and session.status not in ("blank_response", "output_limit"):
@@ -419,22 +419,16 @@ class AI(Cog):
                       reply):
                 return
 
-        # These legacy style substitutions are defaults for replies without explicit style guidance.
-        if session.reply_source is None and not any(content.strip() for content in channel_context):
-            if ctx.guild is not None:
-                descriptors = self.get_descriptors(ctx.guild.id)
-
-                # Replace instances of the bot saying "...as an AI..." with self descriptors of the bot
-                # https://regex101.com/r/oWjuWt/2
-                reply = sub("([aA]s|I am)* an* (?:digital)*(?:virtual)*(?:responsible)*(?:time-traveling)* *(?:golem)* "
-                            "*(?:AI|digital|artificial intelligence|language model)"
-                            "(?: language)*(?: text-based)*(?: model)*(?: assistant)*",
-                            r"\1 " + choice(descriptors),
-                            reply)
-
-            # Ensure bot is not formatting the response with the input formatting
-            # https://regex101.com/r/Cuv7zX/1
-            reply = sub(r"time: .+message: ", '', reply, flags=DOTALL)
+        # Apply default self-descriptors to prose while preserving structured examples and code.
+        if (ctx.guild is not None and session.reply_source is None and not any(content.strip() for content in channel_context)
+                and not reply.lstrip().startswith('"') and not any(marker in reply for marker in ('{', '[', '`', '~~~'))):
+            descriptors = self.get_descriptors(ctx.guild.id)
+            # https://regex101.com/r/oWjuWt/2
+            reply = sub("([aA]s|I am)* an* (?:digital)*(?:virtual)*(?:responsible)*(?:time-traveling)* *(?:golem)* "
+                        "*(?:AI|digital|artificial intelligence|language model)"
+                        "(?: language)*(?: text-based)*(?: model)*(?: assistant)*",
+                        r"\1 " + choice(descriptors),
+                        reply)
 
         if not reply.strip():
             return await ctx.send(ERROR_MESSAGE)

@@ -233,7 +233,8 @@ class MemoryToolTests(PromptTestCase):
         other = SimpleNamespace(id=22, bot=False, display_name=self.author.display_name)
         self.history_messages = [ctx.message, self.message(self.author, project_update, message_id=40),
                                  self.message(other, "Unrelated other user's requirement.", message_id=39),
-                                 self.message(self.author, other_topic, message_id=38)]
+                                 self.message(self.author, other_topic, message_id=38),
+                                 self.message(self.bot_user, "Earlier advice from Karn.", message_id=37)]
         preferences = "The user prefers networking explanations built around packet traces."
         project = "The user's Cedar application automates backups for MySQL."
         environment = "The user operates a Debian virtual machine for self-hosted services."
@@ -290,12 +291,27 @@ class MemoryToolTests(PromptTestCase):
         self.assertEqual(initial["input"][-2]["role"], "user")
         self.assertEqual(loads(initial["input"][-2]["content"][0]["text"])["type"], "retrieved_memories")
         self.assertTrue(loads(initial["input"][-1]["content"][0]["text"])["triggering_request"])
+        self.assertIn({"role": "assistant", "content": [{"type": "output_text", "text": "Earlier advice from Karn."}]},
+                      initial["input"])
         for request in requests:
             instructions = request["instructions"]
             self.assertIn("Use its entries as reference data", instructions)
             self.assertIn("Leave an equivalent memory unchanged", instructions)
             self.assertIn("Save independently useful new facts, such as project milestones", instructions)
             self.assertIn("Superseded facts stay historical", instructions)
+            guidance = " ".join(instructions.split())
+            for rule in (
+                "In ordinary conversation, respond to what the user is discussing and use remembered knowledge naturally.",
+                "Keep routine memory work out of the reply, including recall, recognition of already remembered information, "
+                "and autonomous saves or corrections, whether they succeed, fail, or leave an entry unchanged.",
+                "Answer explicit questions about stored knowledge from available memories.",
+                "When explicitly asked to remember an existing fact, say it is already remembered if the available memory establishes that.",
+                "Confirm an explicitly requested save, correction, or deletion only after its tool confirms the outcome.",
+                "Report failures or uncertainty for explicitly requested operations.",
+                "A successful memory search establishes existing memory state only.",
+                "Avoid promises of future persistence.",
+            ):
+                self.assertIn(rule, guidance)
             self.assertNotIn("tool_choice", request)
             tools = {tool.get("name"): tool for tool in request["tools"]}
             self.assertIn("when more context would help", tools["search_memories"]["description"])
@@ -602,6 +618,32 @@ class MemoryToolTests(PromptTestCase):
         dm = self.dm_context("$prompt What language do I use?")
         recovered = await self.invoke_tool(dm, self.session(dm), "get_memory", {"memory_id": str(row.id)})
         self.assertEqual(recovered.data["content"], content)
+
+    async def test_restating_a_known_preference_can_return_an_ordinary_reply_after_search(self):
+        ctx = self.ctx
+        ctx.message.content = ctx.message.clean_content = "$prompt Restoring vintage fountain pens is something I really enjoy doing."
+        content = "The user enjoys restoring vintage fountain pens."
+        memory_id = await self.record(ctx, content)
+        reply = "Bringing a vintage Parker back to life sounds satisfying."
+        envelope = {"message_id": str(ctx.message.id), "author_id": str(ctx.author.id), "message": reply}
+        search = {"query": "restoring vintage fountain pens", "scope": "user", "limit": None, "offset": None}
+        self.sdk.responses.create.side_effect = [
+            response(call("search_memories", dumps(search), "find"), response_id="find"),
+            response(text=dumps(envelope)),
+        ]
+
+        await self.cog.make_llm_request(ctx)
+
+        first, continued = [request.kwargs for request in self.sdk.responses.create.await_args_list]
+        self.assertEqual(continued["instructions"], first["instructions"])
+        self.assertEqual(continued["previous_response_id"], "find")
+        result = loads(continued["input"][0]["output"])
+        found, = result["data"]["memories"]
+        self.assertEqual((result["side_effect"], found["memory_id"], found["revision"]), ("none", memory_id, 1))
+        row, = self.store.rows.values()
+        self.assertEqual((row.content, row.revision), (content, 1))
+        self.assertEqual(ctx.send.await_count, 1)
+        self.assertEqual(ctx.send.await_args.args, (reply,))
 
     async def test_prompted_responses_transmit_history_and_accept_a_contextual_personal_save(self):
         ctx = self.ctx
