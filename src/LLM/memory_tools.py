@@ -186,13 +186,14 @@ SCOPE = text("Memory scope, or null to search all accessible scopes", 10, choice
 DISCLOSURE = text("Requested disclosure. Use null when the default or existing disclosure fits the intended audience. "
                   "For user memories, public follows the owner across conversations and private is recallable only in a DM with Karn.",
                   10, choices=DISCLOSURES)
-CONTENT = text("Self-contained statement of one independently manageable fact, preference, plan, or decision. For an update, "
-               "supply the full replacement with its subject and relevant qualifications. In shared memories, name people "
-               "and include their Discord user IDs when known. Identify other Discord resources by name and known ID when "
+CONTENT = text("Self-contained statement of one independently manageable fact, preference, plan, decision, or milestone. "
+               "Include the subject, relevant qualifications, and supported timing. For an update, supply the full replacement. "
+               "In shared memories, name people and include their Discord user IDs when known. "
+               "Identify other Discord resources by name and known ID when "
                "the scope leaves their identity ambiguous. Attribute claims to the speaker.", MAX_CONTENT)
 EXPIRATION = text("Future ISO 8601 timestamp with a time zone, or null to leave expiration alone", 40)
 IDENTIFIER = text("Stable memory ID", 20, required=True)
-REVISION = {"type": "integer", "description": "Revision most recently retrieved for this memory",
+REVISION = {"type": "integer", "description": "Current revision shown in the injected memories or returned by a memory tool",
             "minimum": 1, "maximum": MAX_REVISION}
 PAGE = {"scope": SCOPE, "limit": integer("Page size, or null for the default", MAX_PAGE),
         "offset": integer("Offset, or null for the first page", MAX_OFFSET, minimum=0)}
@@ -204,26 +205,28 @@ def tool(name, description, schema, handler, *, write=False):
 
 
 MEMORY_TOOLS = (
-    tool("search_memories", "Find accessible memories by meaning and keyword overlap. Use list_memories for a general overview.",
+    tool("search_memories", "Find accessible memories by meaning and keyword overlap. Search when more context would help "
+         "answer the user or decide what to remember.",
          {"query": text("A concise natural-language query or distinctive keywords", MAX_QUERY, required=True), **PAGE}, read_memories),
     tool("list_memories", "List accessible persistent memories in update order.", PAGE, read_memories),
     tool("get_memory", "Read one accessible memory and its current revision.", {"memory_id": IDENTIFIER},
          lambda session, execution, memory_id, *, can_continue: read_memories(session, execution, value=memory_id, can_continue=can_continue)),
-    tool("save_memory", "Save one memory. Honor the requested scope and disclosure. If either is unavailable or rejected, "
-         "report the limitation. Use a different scope or disclosure only if the triggering user authorized it. "
-         "Quietly save useful personal knowledge about the requester from authorized conversation, including earlier messages.",
+    tool("save_memory", "Save one genuinely new, independently useful fact. Quietly save "
+         "useful personal knowledge about the requester from authorized conversation, including earlier messages. "
+         "Honor the requested scope and disclosure. If either is unavailable or rejected, report the limitation. "
+         "Use a different scope or disclosure only if the triggering user authorized it.",
          {"content": {**CONTENT, "type": "string"},
           "scope": text("Requested memory scope", 10, required=True, choices=SCOPES),
           "disclosure": DISCLOSURE, "expires_at": EXPIRATION}, partial(mutate_memory, action="save"), write=True),
-    tool("update_memory", "Correct one accessible memory at its current revision. Use newer information or meaningful "
-         "qualifications about the requester from authorized conversation for autonomous personal corrections. If the "
-         "requested disclosure is unavailable or rejected, report the limitation. Use a different disclosure only if the "
-         "triggering user authorized it.",
+    tool("update_memory", "Update an accessible memory by ID and current revision when new information clearly supersedes "
+         "or meaningfully qualifies it. Supply a full replacement that preserves details that still apply. Quietly correct "
+         "personal memories using authorized conversation. If the requested disclosure is unavailable or rejected, "
+         "report the limitation. Use a different disclosure only if the triggering user authorized it.",
          {"memory_id": IDENTIFIER, "expected_revision": REVISION, "content": CONTENT, "disclosure": DISCLOSURE,
           "expires_at": EXPIRATION, "clear_expiration": boolean("True to remove expiration; otherwise keep it unless a timestamp was supplied")},
          lambda session, execution, memory_id, **arguments: mutate_memory(session, execution, "update", value=memory_id, **arguments),
          write=True),
-    tool("delete_memory", "Delete one accessible memory at its current revision when the user asks to forget it.",
+    tool("delete_memory", "Delete one accessible memory at its current revision when the triggering user explicitly asks to forget it.",
          {"memory_id": IDENTIFIER, "expected_revision": REVISION},
          lambda session, execution, memory_id, **arguments: mutate_memory(session, execution, "delete", value=memory_id, **arguments),
          write=True),
