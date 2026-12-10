@@ -1,4 +1,6 @@
 from argparse import ArgumentParser, ArgumentError
+from asyncio import CancelledError
+from contextlib import suppress
 from logging import getLogger
 from shlex import split
 from time import monotonic
@@ -89,20 +91,37 @@ def display_row(row, *, full=False):
 
 
 class Memory(Cog):
-    def __init__(self, service, discord_settings):
+    def __init__(self, service, discord_settings, maintenance=None):
         self.service = service
         self.discord_settings = discord_settings
+        self.maintenance = maintenance
 
     async def cog_load(self):
         if self.service.embeddings is not None and self.service.embeddings.enabled:
             self.backfill_embeddings.start()
+        if self.maintenance is not None and self.maintenance.settings.enabled:
+            self.maintenance_analysis.change_interval(seconds=self.maintenance.settings.interval)
+            self.maintenance_analysis.start()
 
     async def cog_unload(self):
         self.backfill_embeddings.cancel()
+        task = self.maintenance_analysis.get_task()
+        if task is not None and not task.done():
+            self.maintenance_analysis.cancel()
+            with suppress(CancelledError):
+                await task
 
     @tasks.loop(seconds=BACKFILL_INTERVAL_SECONDS)
     async def backfill_embeddings(self):
         await self.service.embeddings.backfill()
+
+    @tasks.loop(hours=24, reconnect=False)
+    async def maintenance_analysis(self):
+        await self.maintenance.run()
+
+    @maintenance_analysis.error
+    async def maintenance_error(self, error):
+        logger.warning("Memory maintenance task stopped with %s", type(error).__name__)
 
     @hybrid_command(help=MEMORY_HELP, brief="Manage persistent memories")
     async def memory(self, ctx, *, request: str = "list"):

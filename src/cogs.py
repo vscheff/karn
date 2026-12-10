@@ -1,6 +1,8 @@
 # Common collection space for all of the bots cogs
 # This file imports the cogs from each file and adds them to the bot
 
+from logging import getLogger
+
 # Local dependencies
 from src.help_command import SlashHelp
 from src.Cogs.AI import AI
@@ -16,6 +18,8 @@ from src.Cogs.Terminal import Terminal
 from src.Cogs.Utility import Utility
 from src.memory import MemoryService
 from src.memory_embeddings import EmbeddingSettings, MemoryEmbeddings
+from src.memory_maintenance import MemoryMaintenance, MemoryMaintenanceSettings
+from src.memory_maintenance_store import MemoryMaintenanceStore
 from src.memory_store import MemoryStore
 
 # Adds each cogs to the bot, this is called once the bot is ready for the first time
@@ -26,13 +30,22 @@ async def add_cogs(bot, conn):
     await store.initialize()
     memory = MemoryService(store)
     ai = AI(bot, conn, memory_service=memory)
-    memory.embeddings = MemoryEmbeddings(store, ai.agent.client.sdk, EmbeddingSettings.from_env())
+    embedding = EmbeddingSettings.from_env()
+    memory.embeddings = MemoryEmbeddings(store, ai.agent.client.sdk, embedding)
+    maintenance = None
+    try:
+        settings = MemoryMaintenanceSettings.from_env()
+    except ValueError:
+        getLogger("discord.karn.memory.maintenance").warning("Invalid memory maintenance settings")
+    else:
+        if settings.enabled:
+            maintenance = MemoryMaintenance(MemoryMaintenanceStore(store.cursor), ai.agent.client, settings, embedding)
     await bot.add_cog(SlashHelp(bot))
     await bot.add_cog(ai)
     await bot.add_cog(DailyLoop(bot, conn))
     await bot.add_cog(Games())
     await bot.add_cog(Hat(conn))
-    await bot.add_cog(Memory(memory, ai.discord_settings))
+    await bot.add_cog(Memory(memory, ai.discord_settings, maintenance))
     await bot.add_cog(Query())
     await bot.add_cog(Random(bot))
     await bot.add_cog(Rating(conn))

@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import replace
 from datetime import timedelta
+from json import loads
 import os
 from pathlib import Path
 from struct import pack
@@ -14,8 +15,11 @@ from mysql.connector.aio import connect
 
 from src.memory import MemoryAccess, MemoryOperationError, MemoryService, iso_utc, utc_now
 from src.memory_embeddings import EmbeddingSettings, EmbeddingUsage, MemoryEmbeddings, pack_vector
+from src.memory_maintenance import MemoryMaintenance, MemoryMaintenanceSettings
+from src.memory_maintenance_store import MAINTENANCE_MIGRATION, MemoryMaintenanceStore
 from src.memory_store import MIGRATION, MemoryStore
 from tests.test_memory_embeddings import embedding_response
+from tests.test_memory_maintenance import model_reply, proposal, retire, update
 
 
 @unittest.skipUnless(os.getenv("KARN_TEST_MYSQL_PORT"), "disposable MariaDB integration port not configured")
@@ -65,6 +69,244 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
     def provider_vectors(**request):
         same_direction = [1] + [0] * (request["dimensions"] - 1)
         return embedding_response(enumerate([same_direction] * len(request["input"])), model=request["model"])
+
+    async def install_maintenance(self):
+        await self.store.initialize()
+        async with await self.open_database() as conn, await conn.cursor(buffered=True) as cursor:
+            await cursor.execute(MAINTENANCE_MIGRATION.read_text(encoding="utf-8"))
+            while await cursor.nextset():
+                pass
+
+    def maintenance(self, request, *, store=None, **options):
+        store = store or MemoryMaintenanceStore(self.store.cursor)
+        client = SimpleNamespace(request_memory_maintenance=request)
+        return MemoryMaintenance(store, client, MemoryMaintenanceSettings(**options), EmbeddingSettings(dimensions=2))
+
+    async def test_maintenance_requires_only_the_additive_migration(self):
+        await self.store.initialize()
+        request = AsyncMock()
+        report = await self.maintenance(request, enabled=True).run()
+        self.assertEqual(report.status, "MAINTENANCE_SCHEMA_REQUIRED")
+        request.assert_not_awaited()
+        saved, created = await self.save(self.dm, "Ordinary memory without a maintenance schema.")
+        self.assertTrue(created)
+        before = await self.service.get(self.dm, saved["memory_id"])
+        await self.install_maintenance()
+        await self.install_maintenance()
+        self.assertEqual(await self.service.get(self.dm, saved["memory_id"]), before)
+
+    async def test_manual_maintenance_partitions_and_proposals_are_read_only(self):
+        await self.install_maintenance()
+        embedding = AsyncMock(side_effect=self.provider_vectors)
+        self.use_embeddings(embedding)
+        saved = {}
+        expires = iso_utc(utc_now() + timedelta(days=1))
+        for access, name, scope, options in (
+            (self.dm, "Public project.", "user", {}),
+            (self.guild, "Public project paraphrase.", "user", {}),
+            (self.dm, "Private fixture.", "user", {"disclosure": "private"}),
+            (self.guild, "Guild-disclosed personal fixture.", "user", {"disclosure": "guild"}),
+            (replace(self.guild, channel_id=32), "Different guild source.", "user", {"disclosure": "guild"}),
+            (self.foreign_guild, "Different guild disclosure.", "user", {"disclosure": "guild"}),
+            (self.dm, "Fixed retention.", "user", {"expires_at": expires}),
+            (self.dm, "Same fixed retention.", "user", {"expires_at": expires}),
+            (self.dm, "Expired fixture.", "user", {}),
+            (self.other, "Other owner fixture.", "user", {}),
+            (self.guild, "Channel fixture.", "channel", {}),
+            (self.guild, "Guild fixture.", "guild", {}),
+            (self.owner, "Global fixture.", "global", {}),
+        ):
+            data, _ = await self.save(access, name, scope=scope, **options)
+            saved[name] = int(data["memory_id"])
+        await self.sql("UPDATE Memories SET expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = %s",
+                       (saved["Expired fixture."],))
+        await self.sql("UPDATE Memories SET embedding_model = 'older-model' WHERE id = %s",
+                       (saved["Public project paraphrase."],))
+        embedding.reset_mock()
+        original = await self.sql("SELECT * FROM Memories ORDER BY id")
+        credentials = {"user": f"karn_review_{uuid4().hex[:12]}", "password": uuid4().hex}
+        identity = credentials["user"], "127.0.0.1"
+        await self.sql("CREATE USER %s@%s IDENTIFIED BY %s", (*identity, credentials["password"]))
+        self.addAsyncCleanup(self.sql, "DROP USER %s@%s", identity)
+        await self.sql(f"GRANT SELECT ON {self.database}.Memories TO %s@%s", identity)
+        await self.sql(f"GRANT SELECT, INSERT, UPDATE ON {self.database}.MemoryMaintenanceLease TO %s@%s", identity)
+
+        async def diagnostic_connection():
+            return await connect(database=self.database, **{**self.options, **credentials})
+
+        store = MemoryMaintenanceStore(MemoryStore(diagnostic_connection).cursor)
+        first, second = (saved[name] for name in ("Public project.", "Public project paraphrase."))
+        valid = model_reply(proposal(retire(str(second), covered_by=(str(first),))))
+        malicious = model_reply(proposal(update(str(saved["Other owner fixture."]))))
+        provider = AsyncMock(side_effect=[valid, malicious, model_reply("invalid json"), OSError("masked error"), model_reply()])
+        maintenance = self.maintenance(provider, store=store)
+        for denied_group in (
+            (first, saved["Private fixture."]),
+            (first, saved["Guild-disclosed personal fixture."]),
+            (saved["Guild-disclosed personal fixture."], saved["Different guild source."]),
+            (saved["Guild-disclosed personal fixture."], saved["Different guild disclosure."]),
+            (first, saved["Fixed retention."]),
+            *((saved[name],) for name in ("Expired fixture.", "Other owner fixture.", "Channel fixture.", "Guild fixture.", "Global fixture.")),
+        ):
+            with self.subTest(denied_group=denied_group):
+                rejected = await maintenance.run(owner_id=11, memory_ids=denied_group)
+                self.assertEqual(rejected.status, "invalid_selection")
+        provider.assert_not_awaited()
+        for outcome in ("current", "unknown_memory_id", "malformed_json", "provider_error"):
+            with self.subTest(outcome=outcome):
+                report = await maintenance.run(owner_id=11, memory_ids=(first, second))
+                analysis, = report.analyses
+                self.assertEqual(analysis["status"], outcome)
+                self.assertEqual([int(row["memory_id"]) for row in analysis["candidates"]], [first, second])
+                self.assertEqual(await self.sql("SELECT * FROM Memories ORDER BY id"), original)
+        allowed_expiry = (saved["Fixed retention."], saved["Same fixed retention."])
+        report = await maintenance.run(owner_id=11, memory_ids=allowed_expiry)
+        self.assertEqual(report.analyses[0]["status"], "current")
+        provider.side_effect = None
+        provider.return_value = model_reply()
+        report = await maintenance.run(owner_id=11)
+        candidate_ids = {tuple(int(row["memory_id"]) for row in item["candidates"]) for item in report.analyses}
+        self.assertEqual(candidate_ids, {allowed_expiry, (first,), (second,), (saved["Private fixture."],),
+                                        (saved["Guild-disclosed personal fixture."],), (saved["Different guild source."],),
+                                        (saved["Different guild disclosure."],)})
+        self.assertEqual(await self.sql("SELECT * FROM Memories ORDER BY id"), original)
+        self.assertFalse(await self.sql("SELECT * FROM MemoryMaintenanceReviews"))
+        embedding.assert_not_awaited()
+
+    async def test_scheduled_maintenance_tracks_groups_and_detects_neighbor_changes(self):
+        await self.install_maintenance()
+        embedding = AsyncMock(side_effect=self.provider_vectors)
+        self.use_embeddings(embedding)
+        initial, _ = await self.save(self.dm, "The user's backup project uses PostgreSQL.")
+        value = int(initial["memory_id"])
+        request = AsyncMock(return_value=model_reply(proposal(update(str(value), content="The user backs up PostgreSQL."))))
+        maintenance = self.maintenance(request, enabled=True, max_groups=1)
+        original = await self.sql("SELECT * FROM Memories ORDER BY id")
+        report = await maintenance.run()
+        self.assertEqual((report.counts["reviews_recorded"], report.counts["actionable"]), (1, 1))
+        state = await self.sql("SELECT memory_id, reviewed_revision, group_fingerprint, actionable FROM MemoryMaintenanceReviews")
+        self.assertEqual((state[0][0], state[0][1], state[0][3]), (value, 1, True))
+        self.assertEqual(await self.sql("SELECT * FROM Memories ORDER BY id"), original)
+
+        reopened = self.maintenance(request, enabled=True, max_groups=1)
+        report = await reopened.run()
+        self.assertEqual(report.outcomes, {"unchanged": 1})
+        request.assert_awaited_once()
+        neighbor, _ = await self.save(self.dm, "The PostgreSQL backup project also verifies restores.")
+        report = await reopened.run()
+        self.assertEqual(report.counts["reviews_recorded"], 1)
+        group = loads(request.await_args.kwargs["content"])["memories"]
+        self.assertEqual({row["memory_id"] for row in group}, {str(value), neighbor["memory_id"]})
+        self.assertNotEqual(await self.sql("SELECT group_fingerprint FROM MemoryMaintenanceReviews WHERE memory_id = %s", (value,)),
+                            [(state[0][2],)])
+        request.reset_mock()
+        await reopened.run()
+        request.assert_not_awaited()
+
+        plan = await self.service.prepare(self.dm, "update", value=str(value), expected_revision=1,
+                                          content="The backup project now supports separate PostgreSQL clusters.")
+        await self.service.apply(self.dm, plan)
+        request.return_value = model_reply()
+        report = await reopened.run()
+        self.assertEqual(report.counts["reviews_recorded"], 1)
+        self.assertEqual(await self.sql("SELECT revision FROM Memories WHERE id = %s", (value,)), [(2,)])
+        analyzed = [row["revision"] for row in loads(request.await_args.kwargs["content"])["memories"]
+                    if row["memory_id"] == str(value)]
+        self.assertEqual(analyzed, [2])
+
+    async def test_scheduled_maintenance_validates_freshness_after_edits_and_deletes(self):
+        await self.install_maintenance()
+        for operation in ("update", "delete"):
+            with self.subTest(operation=operation):
+                access = replace(self.dm, user_id=11 if operation == "update" else 14)
+                saved, _ = await self.save(access, f"A background review before a live {operation}.")
+                value = saved["memory_id"]
+                options = {"content": "The newer user-authored state."} if operation == "update" else {}
+                change = await self.service.prepare(access, operation, value=value, expected_revision=1, **options)
+
+                async def change_in_flight(**request):
+                    await self.service.apply(access, change)
+                    return model_reply(proposal(update(value)))
+
+                request = AsyncMock(side_effect=change_in_flight)
+                maintenance = self.maintenance(request, enabled=True, max_groups=1)
+                with patch.object(maintenance.store, "owners", new=AsyncMock(return_value=[access.user_id])):
+                    result = await maintenance.run()
+                self.assertEqual(result.outcomes["stale"], 1)
+                state = await self.sql("SELECT reviewed_revision, group_fingerprint FROM MemoryMaintenanceReviews WHERE memory_id = %s",
+                                       (value,))
+                self.assertEqual(state, [(None, None)] if operation == "update" else [])
+                row = await self.sql("SELECT content, revision FROM Memories WHERE id = %s", (value,))
+                self.assertEqual(row, [("The newer user-authored state.", 2)] if operation == "update" else [])
+        request = AsyncMock(return_value=model_reply())
+        report = await self.maintenance(request, enabled=True).run()
+        self.assertEqual(report.counts["reviews_recorded"], 1)
+        request.assert_awaited_once()
+
+    async def test_lease_coordinates_processes_and_cancelled_work_remains_due(self):
+        await self.install_maintenance()
+        first, _ = await self.save(self.dm, "A memory waiting for maintenance.")
+        entered, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def wait(**request):
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        scheduled = self.maintenance(AsyncMock(side_effect=wait), enabled=True)
+        request = AsyncMock(return_value=model_reply())
+        manual = self.maintenance(request)
+        task = asyncio.create_task(scheduled.run())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            busy = await manual.run(owner_id=11)
+            self.assertEqual(busy.status, "busy")
+            request.assert_not_awaited()
+            await asyncio.wait_for(self.save(self.other, "A normal save while the reviewer is waiting."), 3)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(await self.sql("SELECT run_id, expires_at FROM MemoryMaintenanceLease"), [(None, None)])
+        self.assertEqual(await self.sql("SELECT reviewed_revision FROM MemoryMaintenanceReviews"), [(None,)])
+        result = await manual.run(owner_id=11, memory_ids=(int(first["memory_id"]),))
+        self.assertEqual(result.analyses[0]["status"], "current")
+        self.assertEqual(await self.sql("SELECT reviewed_revision FROM MemoryMaintenanceReviews"), [(None,)])
+
+    async def test_review_commit_checks_revisions_after_the_final_inventory_read(self):
+        await self.install_maintenance()
+        saved, _ = await self.save(self.dm, "An initial preference.")
+        value = saved["memory_id"]
+        plan = await self.service.prepare(self.dm, "update", value=value, expected_revision=1, content="A corrected preference.")
+        store = MemoryMaintenanceStore(self.store.cursor)
+        reviewed = store.reviewed
+
+        async def revise_before_commit(*args):
+            await self.service.apply(self.dm, plan)
+            return await reviewed(*args)
+
+        request = AsyncMock(return_value=model_reply(proposal(update(value))))
+        maintenance = self.maintenance(request, store=store, enabled=True)
+        with patch.object(store, "reviewed", side_effect=revise_before_commit):
+            report = await maintenance.run()
+        self.assertEqual(report.outcomes["stale"], 1)
+        self.assertEqual(await self.sql("SELECT reviewed_at, group_fingerprint FROM MemoryMaintenanceReviews"), [(None, None)])
+        self.assertEqual(await self.sql("SELECT content, revision FROM Memories"), [("A corrected preference.", 2)])
+
+    async def test_scheduled_maintenance_rotates_owners_even_when_a_review_fails(self):
+        await self.install_maintenance()
+        for access, content in ((self.dm, "Older owner."), (self.dm, "Another first-owner memory."),
+                                (self.other, "Second owner."), (replace(self.dm, user_id=13), "Third owner.")):
+            await self.save(access, content)
+        provider = AsyncMock(side_effect=[model_reply("invalid json"), model_reply(), model_reply()])
+        maintenance = self.maintenance(provider, enabled=True, max_groups=1)
+        for outcome in ("malformed_json", "valid", "valid"):
+            self.assertEqual((await maintenance.run()).outcomes[outcome], 1)
+        actual = [loads(call.kwargs["content"])["memories"][0]["content"] for call in provider.await_args_list]
+        self.assertEqual(actual, ["Older owner.", "Second owner.", "Third owner."])
 
     async def test_embedding_migration_preserves_legacy_rows_and_backfill_resumes_after_restart(self):
         # The old schema represents a restored backup made before embeddings existed.

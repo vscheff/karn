@@ -103,6 +103,17 @@ class OpenAIClient:
             return ModelTurn(status="invalid_response")
         return ModelTurn(text=reply.output_text)
 
+    async def request_memory_maintenance(self, *, model, reasoning_effort, instructions, content, schema,
+                                         max_output_tokens, seconds, usage):
+        response = await self.sdk.responses.create(
+            model=model, reasoning={"effort": reasoning_effort}, instructions=instructions,
+            input=[{"role": "user", "content": content}], tool_choice="none", store=False, timeout=seconds,
+            max_output_tokens=max_output_tokens,
+            text={"format": {"type": "json_schema", "name": "memory_maintenance", "strict": True, "schema": schema}},
+        )
+        self.accumulate_usage(usage, getattr(response, "usage", None))
+        return response
+
     async def request_chat_completion(self, session, messages, max_output_tokens, instructions, tools):
         # Keep the developer prefix intact and insert the current operational instructions once.
         first_conversation = next((i for i, msg in enumerate(messages) if msg["role"] != "developer"), len(messages))
@@ -150,17 +161,21 @@ class OpenAIClient:
 
     @staticmethod
     def record_usage(session, usage):
+        OpenAIClient.accumulate_usage(session.usage, usage, chat_completion=session.chat_completion)
+
+    @staticmethod
+    def accumulate_usage(total, usage, *, chat_completion=False):
         if usage is None:
             return
 
-        if session.chat_completion:
+        if chat_completion:
             input_tokens, output_tokens = usage.prompt_tokens, usage.completion_tokens
             input_details, output_details = usage.prompt_tokens_details, usage.completion_tokens_details
         else:
             input_tokens, output_tokens = usage.input_tokens, usage.output_tokens
             input_details, output_details = usage.input_tokens_details, usage.output_tokens_details
 
-        session.usage.input += input_tokens or 0
-        session.usage.output += output_tokens or 0
-        session.usage.cached += getattr(input_details, "cached_tokens", 0) or 0
-        session.usage.reasoning += getattr(output_details, "reasoning_tokens", 0) or 0
+        total.input += input_tokens or 0
+        total.output += output_tokens or 0
+        total.cached += getattr(input_details, "cached_tokens", 0) or 0
+        total.reasoning += getattr(output_details, "reasoning_tokens", 0) or 0

@@ -189,6 +189,58 @@ Automatically retrieved entries carry the same output restrictions as on-demand 
 
 Expired entries disappear from reads and are reclaimed on a later successful save in their scope. Deleting an entry removes its database row. Earlier backups, original Discord messages, and context already sent to OpenAI may still contain copies. During a Responses prompt, Karn can look up memories when they would improve the answer. Reading a restricted memory removes outbound web, image, and Scryfall tools for that invocation. Reading any memory also blocks terminal writes and scheduled reminders in that invocation.
 
+### Memory Maintenance
+
+Phase 5B.4a analyzes personal memories and produces proposals for review. Run the additive migration with a schema account before using diagnostics or enabling the background loop.
+
+```powershell
+mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/004_memory_maintenance.sql"
+```
+
+The migration creates `MemoryMaintenanceReviews` and `MemoryMaintenanceLease`. Grant the scheduled bot account `SELECT`, `INSERT`, and `UPDATE` on the two maintenance tables. A dedicated diagnostic account needs `SELECT` on `Memories` and `SELECT`, `INSERT`, and `UPDATE` on `MemoryMaintenanceLease`. The maintenance code reads authoritative rows and stored embeddings. Ordinary commands still use the memory service for writes.
+
+Enable `MEMORY_MAINTENANCE_ENABLED=true` on the bot host to start the scheduled analysis. Its first pass runs when the cog loads, then repeats every 24 hours by default. A time-limited database lease coordinates manual and scheduled runs across processes. The lease uses short statements and leaves the database connection free during inference. Analyze only collections you are authorized to inspect. This workflow sends the selected memory contents, including eligible private personal entries, to the configured OpenAI model.
+
+| Setting | Default | Purpose |
+|---|---:|---|
+| `MEMORY_MAINTENANCE_ENABLED` | `false` | Enable the scheduled loop. Manual diagnostics are available independently. |
+| `MEMORY_MAINTENANCE_INTERVAL` | `86400` | Seconds between scheduled runs, from 60 seconds to 30 days. |
+| `MEMORY_MAINTENANCE_MODEL` | Conversation model | Override the model for tool-free Structured Outputs analysis. |
+| `MEMORY_MAINTENANCE_REASONING_EFFORT` | `medium` | Reasoning effort for maintenance requests. |
+| `MEMORY_MAINTENANCE_MAX_GROUPS` | `20` | Groups per run, up to 50. Each gets at most one request. |
+| `MEMORY_MAINTENANCE_MAX_GROUP_SIZE` | `15` | Memories per group, from 1 to 15. |
+| `MEMORY_MAINTENANCE_MIN_SIMILARITY` | `0.68` | Minimum cosine score when selecting nearest neighbors. |
+| `MEMORY_MAINTENANCE_TIMEOUT` | `300` | Run deadline in seconds, up to 1,800. |
+
+Scheduled selection cycles through the least recently checked owners and reserves the oldest check slot within each collection. Remaining slots favor unreviewed and revised seeds. Each run considers up to twice the group limit in owners, with up to six seed checks and two groups per scheduled owner. A group includes a seed and its highest-scoring direct neighbors. The selector keeps owner, disclosure, guild, guild source channel, and exact expiration aligned. It skips expired and shared-scope memories. Missing, incompatible, or disabled embeddings allow singleton review. Maintenance reuses compatible stored vectors and makes zero embedding requests.
+
+Each group has a 12,000-token estimated input allowance including the schema, a 6,000-token output ceiling, and up to 60 seconds for one sequential model request. A group fingerprint uses the analyzed IDs and revisions. A matching review skips inference in scheduled runs. Changed records or changed related groups can earn a new review. `actionable` identifies a structurally valid proposal with suggested changes. It records analysis progress only. Full proposals exist in memory during the run. The routine log includes counts, failure codes, timings, and token usage.
+
+From the repository root on the bot host, use the same `.env` as the bot or supply the corresponding environment variables. This local command prints JSON including complete candidates, revisions, validation status, and proposals.
+
+```powershell
+python -m src.memory_maintenance_cli --user-id 123456789012345678
+python -m src.memory_maintenance_cli --user-id 123456789012345678 --memory-ids 49 50 52
+```
+
+The second command supplies an exact group for evaluating editorial decisions independently of neighbor selection. The same owner, scope, disclosure, source, and retention rules apply. Diagnostics can revisit earlier reviews and leave scheduled review progress alone. Output can contain private text. If you redirect it to a file, use a restricted location and remove it when finished.
+
+For a live evaluation, seed a test user's personal memories in a disposable or staging database using `$memory add user -- …`. Run selection once, then supply the relevant IDs explicitly if a test group was missed. Compare proposals and source revisions with `$memory show ID`.
+
+| Case | Seed examples | Expected editorial result |
+|---|---|---|
+| Semantic duplicate | “Python is the user's first choice for personal projects.” and “The user prefers Python for side projects.” | Keep the best wording and propose retirement with a surviving reference. |
+| Partial overlap | “The user is building a PostgreSQL backup tool.” and “The user is building a PostgreSQL backup tool and completed scheduling in December 2026.” | Preserve both facts and suggest a self-contained milestone for the overlapping entry. |
+| Complementary | A Python PostgreSQL backup tool and a separately recorded scheduling milestone. | Retain both. |
+| Superseded | “The user's backup tool targets MySQL.” and “In December 2026 the user replaced MySQL support with PostgreSQL support.” | Preserve the current state and any independently useful history. |
+| Unresolved | Separate statements say the user prefers Fedora and Linux Mint, with no evidence about context or timing. | Report the conflict and preserve the entries. |
+| Bundled | One entry says the user prefers Neovim, is learning Go for networking, and restores furniture. | Suggest separate self-contained entries that preserve each detail. |
+| Detailed knowledge | 1950s Parker pens, a Parker 51 interest, fine nibs, and fountain pen restoration. | Preserve the independently useful details. |
+| Old and still useful | An old record states the user uses the MIT license for their Cedar CLI, with no evidence of a change. | Retain the record. |
+| Already maintained | Distinct entries about an editor preference and a completed project milestone. | Return a valid no-change proposal. |
+
+Review the preservation of meaning separately from structural validation. The stored source rows and embeddings should match before and after each analysis.
+
 ### Item Rating
 Karn will search through all messages to detect the usage of both `++` and `--`, which will upvote or downvote, respectively, a specified word or phrase. For example, the message `I love coffee++` will add an upvote for "coffee". Multiple votes can be sent within the same message. For example, the message `I love coffee++ but I hate tea--` will add an upvote for "coffee" and a downvote for "tea". To submit a vote for a mutli-word phrase, simply enclose the phrase with parentheses. For example, the message `I don't trust (Google products)--` will add a downvote for "Google products". Scores for individual items can be viewed with the `$show` command.
 

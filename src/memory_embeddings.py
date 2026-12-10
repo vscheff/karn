@@ -124,6 +124,10 @@ def decode_candidates(rows, dimensions):
             if (vector := unpack_vector(row["embedding"], dimensions)) is not None}
 
 
+def cosine_similarity(left, right):
+    return fsum(map(mul, left, right))
+
+
 def hybrid_rank(rows, vectors, query, *, min_similarity=SEMANTIC_MIN_SIMILARITY, min_lexical_matches=1):
     # SQL supplies rows in descending update time and ID. Stable sorts retain that order on ties.
     lexical = sorted(((row.id, hits) for _, hits, row in rows if hits >= min_lexical_matches),
@@ -135,7 +139,7 @@ def hybrid_rank(rows, vectors, query, *, min_similarity=SEMANTIC_MIN_SIMILARITY,
             if stored is None or digest != stored[0] or len(stored[1]) != len(query):
                 continue
             eligible += 1
-            similarity = fsum(map(mul, stored[1], query))
+            similarity = cosine_similarity(stored[1], query)
             if similarity >= min_similarity:
                 semantic.append((row.id, similarity))
     semantic.sort(key=lambda match: match[1], reverse=True)

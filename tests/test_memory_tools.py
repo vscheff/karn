@@ -920,6 +920,36 @@ class MemoryToolTests(PromptTestCase):
         await self.bot.remove_cog("Memory")
         await asyncio.wait_for(stopped.wait(), timeout=1)
 
+    async def test_maintenance_loop_is_opt_in_and_does_not_block_conversational_invocations(self):
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def review():
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        await self.bot.remove_cog("Memory")
+        settings = SimpleNamespace(enabled=False, interval=86_400)
+        maintenance = SimpleNamespace(settings=settings, run=AsyncMock(side_effect=review))
+        self.manager.maintenance = maintenance
+        await self.bot.add_cog(self.manager)
+        self.assertFalse(self.manager.maintenance_analysis.is_running())
+        maintenance.run.assert_not_awaited()
+        await self.bot.remove_cog("Memory")
+
+        settings.enabled = True
+        await asyncio.wait_for(self.bot.add_cog(self.manager), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        self.sdk.responses.create.return_value = response(text="Conversation continues.")
+        await asyncio.wait_for(self.cog.make_llm_request(self.ctx), timeout=1)
+        self.assertEqual(self.ctx.send.await_args.args, ("Conversation continues.",))
+        self.assertFalse(stopped.is_set())
+        await self.bot.remove_cog("Memory")
+        self.assertTrue(stopped.is_set())
+        maintenance.run.assert_awaited_once()
+
     async def test_direct_content_is_validated_and_exact_duplicates_reuse_the_existing_entry(self):
         dm = self.dm_context("$prompt A bit of background for you.")
         session = self.session(dm)

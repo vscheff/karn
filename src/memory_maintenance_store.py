@@ -1,0 +1,115 @@
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
+
+from mysql.connector import Error
+from mysql.connector.errorcode import ER_BAD_FIELD_ERROR, ER_NO_SUCH_TABLE
+
+from src.memory import STORAGE_LIMITS, MemoryOperationError, MemoryRecord
+from src.memory_store import ACTIVE, CURRENT_EMBEDDING, FIELDS, MIGRATION, fingerprint
+
+
+MAINTENANCE_MIGRATION = MIGRATION.with_name("004_memory_maintenance.sql")
+PERSONAL_LIMIT = STORAGE_LIMITS["user"]
+ACTIVE_PERSONAL = (f"m.scope = 'user' AND m.owner_id > 0 AND {ACTIVE} "
+                   "AND ((m.disclosure IN ('public', 'private') AND m.guild_id = 0) "
+                   "OR (m.disclosure = 'guild' AND m.guild_id > 0 AND m.source_guild_id = m.guild_id))")
+COLLECTION_FIELDS = ", ".join(f"m.{name}" for name in FIELDS.split(", "))
+LEASE_HELD = "EXISTS (SELECT 1 FROM MemoryMaintenanceLease WHERE id = 1 AND run_id = %s AND expires_at > UTC_TIMESTAMP(6))"
+
+
+@dataclass(frozen=True)
+class MaintenanceRow:
+    memory: MemoryRecord
+    embedding: Optional[bytes] = field(default=None, repr=False)
+    checked_at: Optional[datetime] = None
+    reviewed_revision: Optional[int] = None
+    group_fingerprint: Optional[bytes] = None
+
+
+class MemoryMaintenanceStore:
+    def __init__(self, cursor):
+        self.cursor = cursor
+
+    async def acquire(self, run_id, seconds):
+        async with self.cursor() as (_, cursor):
+            try:
+                await cursor.execute("INSERT IGNORE INTO MemoryMaintenanceLease (id) VALUES (1)")
+                await cursor.execute("UPDATE MemoryMaintenanceLease SET run_id = %s, "
+                                     "expires_at = TIMESTAMPADD(SECOND, %s, UTC_TIMESTAMP(6)) WHERE id = 1 "
+                                     "AND (run_id IS NULL OR expires_at <= UTC_TIMESTAMP(6))", (run_id, seconds))
+            except Error as error:
+                if error.errno == ER_NO_SUCH_TABLE:
+                    raise MemoryOperationError("MAINTENANCE_SCHEMA_REQUIRED", "Apply 004_memory_maintenance.sql") from None
+                raise
+            return cursor.rowcount == 1
+
+    async def release(self, run_id):
+        async with self.cursor() as (_, cursor):
+            await cursor.execute("UPDATE MemoryMaintenanceLease SET run_id = NULL, expires_at = NULL "
+                                 "WHERE id = 1 AND run_id = %s", (run_id,))
+
+    async def owners(self, limit):
+        async with self.cursor() as (_, cursor):
+            await cursor.execute("SELECT m.owner_id FROM Memories m LEFT JOIN MemoryMaintenanceReviews r ON m.id = r.memory_id "
+                                 f"WHERE {ACTIVE_PERSONAL} GROUP BY m.owner_id "
+                                 "ORDER BY COALESCE(MAX(r.checked_at), MIN(m.created_at)), MIN(m.id) LIMIT %s", (limit,))
+            return [row["owner_id"] for row in await cursor.fetchall()]
+
+    async def collection(self, owner_id, embedding, *, progress, memory_ids=()):
+        review = ("r.checked_at, r.reviewed_revision, r.group_fingerprint" if progress else
+                  "NULL AS checked_at, NULL AS reviewed_revision, NULL AS group_fingerprint")
+        join = "LEFT JOIN MemoryMaintenanceReviews r ON m.id = r.memory_id" if progress else ""
+        ids = ", ".join(["%s"] * len(memory_ids))
+        selection = f"AND m.id IN ({ids})" if memory_ids else ""
+
+        async with self.cursor() as (_, cursor):
+            query = (f"SELECT {COLLECTION_FIELDS}, {{vector}} AS embedding, {review} FROM Memories m {join} "
+                     f"WHERE {ACTIVE_PERSONAL} AND m.owner_id = %s {selection} ORDER BY m.id LIMIT %s")
+            args = owner_id, *memory_ids, PERSONAL_LIMIT + 1
+            if embedding.enabled and not memory_ids:
+                try:
+                    await cursor.execute(query.format(vector=f"IF({CURRENT_EMBEDDING}, embedding, NULL)"),
+                                         (embedding.model, embedding.dimensions, embedding.dimensions * 4, *args))
+                except Error as error:
+                    if error.errno != ER_BAD_FIELD_ERROR:
+                        raise
+                    await cursor.execute(query.format(vector="NULL"), args)
+            else:
+                await cursor.execute(query.format(vector="NULL"), args)
+            rows = await cursor.fetchall()
+
+        entries = []
+        for row in rows:
+            metadata = {field: row.pop(field) for field in ("embedding", "checked_at", "reviewed_revision", "group_fingerprint")}
+            entries.append(MaintenanceRow(MemoryRecord(**row), **metadata))
+        return entries
+
+    async def inventory(self, owner_id):
+        async with self.cursor() as (_, cursor):
+            await cursor.execute("SELECT id, owner_id, scope, revision, disclosure, guild_id, source_guild_id, source_channel_id, "
+                                 f"expires_at, fingerprint, {ACTIVE} AS active FROM Memories WHERE scope = 'user' AND owner_id = %s "
+                                 "ORDER BY id LIMIT %s", (owner_id, PERSONAL_LIMIT + 1))
+            return {row["id"]: row for row in await cursor.fetchall()}
+
+    async def checked(self, seed, run_id):
+        async with self.cursor() as (_, cursor):
+            await cursor.execute("INSERT INTO MemoryMaintenanceReviews (memory_id, checked_at) "
+                                 "SELECT id, UTC_TIMESTAMP(6) FROM Memories WHERE id = %s AND scope = 'user' "
+                                 f"AND {ACTIVE} AND {LEASE_HELD} ON DUPLICATE KEY UPDATE checked_at = VALUES(checked_at)",
+                                 (seed.id, run_id))
+
+    async def reviewed(self, seed, group, signature, actionable, run_id):
+        # Store progress only while every analyzed revision is still current. This statement runs after inference.
+        revisions = ", ".join(["(%s, %s, %s)"] * len(group))
+        snapshot = tuple(value for row in group for value in (row.id, row.revision, fingerprint(row.content)))
+        async with self.cursor() as (_, cursor):
+            await cursor.execute("INSERT INTO MemoryMaintenanceReviews (memory_id, checked_at, reviewed_at, reviewed_revision, "
+                                 "group_fingerprint, actionable) SELECT %s, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), %s, %s, %s "
+                                 f"WHERE {LEASE_HELD} AND (SELECT COUNT(*) FROM Memories WHERE scope = 'user' "
+                                 f"AND owner_id = %s AND {ACTIVE} AND (id, revision, fingerprint) IN ({revisions})) = %s "
+                                 "ON DUPLICATE KEY UPDATE checked_at = VALUES(checked_at), reviewed_at = VALUES(reviewed_at), "
+                                 "reviewed_revision = VALUES(reviewed_revision), group_fingerprint = VALUES(group_fingerprint), "
+                                 "actionable = VALUES(actionable)",
+                                 (seed.id, seed.revision, signature, actionable, run_id, seed.owner_id, *snapshot, len(group)))
+            return cursor.rowcount > 0
