@@ -301,9 +301,9 @@ class MemoryToolTests(PromptTestCase):
             self.assertIn("Superseded facts stay historical", instructions)
             guidance = " ".join(instructions.split())
             for rule in (
-                "In ordinary conversation, respond to what the user is discussing and use remembered knowledge naturally.",
-                "Keep routine memory work out of the reply, including recall, recognition of already remembered information, "
-                "and autonomous saves or corrections, whether they succeed, fail, or leave an entry unchanged.",
+                "Quietly save or correct personal memories that will help later, without waiting for a memory request or asking for approval.",
+                "In ordinary conversation, return to the user's topic after any memory tool call.",
+                "give the reply you would give if there were no memory operation to acknowledge.",
                 "Answer explicit questions about stored knowledge from available memories.",
                 "When explicitly asked to remember an existing fact, say it is already remembered if the available memory establishes that.",
                 "Confirm an explicitly requested save, correction, or deletion only after its tool confirms the outcome.",
