@@ -8,14 +8,15 @@ from os import getenv
 from secrets import token_bytes
 from time import monotonic
 
+from mysql.connector import Error
 from openai import APIError
 
-from src.LLM.memory_maintenance import ProposalError, parse_proposal, validate_proposal, validate_storage
+from src.LLM.memory_maintenance import ProposalError, parse_proposal, proposed_mutations, validate_proposal, validate_storage
 from src.memory import MAX_REVISION, STORAGE_LIMITS, MemoryOperationError, MemoryRecord, iso_utc, memory_text, utc_now
 from src.memory_embeddings import EmbeddingUsage
 from src.memory_maintenance import FULL_PARTITION_SIZE_LIMIT, MaintenancePreview, eligible, review_signature, snapshot_is_current
 from src.memory_maintenance_journal import MemoryMaintenanceJournal, journal_json, placeholders
-from src.memory_maintenance_store import partition
+from src.memory_maintenance_store import partition, record_rollback_block, require_execution_lease
 from src.memory_store import ACTIVE, FIELDS, RECORD_FIELDS, commit_write, delete_row, fingerprint, insert_row
 
 
@@ -122,17 +123,27 @@ async def assert_active_partition(cursor, inventory, key, expected):
 
 
 class MemoryMaintenanceExecutor:
-    def __init__(self, store, embeddings=None, *, recovery_days=DEFAULT_RECOVERY_DAYS):
+    def __init__(self, store, embeddings=None, *, recovery_days=DEFAULT_RECOVERY_DAYS, allow_automatic=False):
         if type(recovery_days) is not int or not 1 <= recovery_days <= 365:
             raise ValueError("MEMORY_MAINTENANCE_RECOVERY_DAYS must be between 1 and 365")
         self.store = store
         self.journal = MemoryMaintenanceJournal(store.cursor)
         self.embeddings = embeddings
         self.recovery_days = recovery_days
+        self.allow_automatic = allow_automatic
 
     async def apply(self, preview):
-        if type(preview) is not MaintenancePreview or not preview.group.full_partition or not preview.group.rows:
-            return {"status": "ineligible", "reason": "Execution requires a manual full-partition preview."}
+        return await self._apply(preview, trigger="manual")
+
+    async def apply_scheduled(self, preview, *, deadline, mutations_left):
+        if not self.allow_automatic:
+            return {"status": "authority_unavailable"}
+        return await self._apply(preview, trigger="scheduled", deadline=deadline, mutations_left=mutations_left)
+
+    async def _apply(self, preview, *, trigger, deadline=None, mutations_left=None):
+        if (type(preview) is not MaintenancePreview or preview.trigger != trigger
+                or not preview.group.full_partition or not preview.group.rows):
+            return {"status": "ineligible", "reason": "Execution requires an authorized full-partition preview."}
         group = preview.group
         seed = group.rows[0]
         owner = seed.owner_id
@@ -141,12 +152,20 @@ class MemoryMaintenanceExecutor:
                 or not eligible(replace(seed, expires_at=None), owner, utc_now())
                 or any(partition(row) != partition(seed) for row in group.rows)):
             return {"status": "ineligible", "reason": "The preview is outside one eligible personal partition."}
-        report = {"proposal_id": preview.proposal_id.hex, "run_id": preview.run_id.hex, "selection": "full_partition"}
+        scheduled = trigger == "scheduled"
+        report = {"proposal_id": preview.proposal_id.hex, "run_id": preview.run_id.hex,
+                  "selection": "full_partition", "trigger": trigger}
         started = monotonic()
         targets = []
         try:
+            if scheduled and deadline <= started:
+                raise failure("execution_deadline", "The scheduled run deadline elapsed before application.")
             async with self.store.write_transaction("user", owner, isolation="REPEATABLE READ") as (conn, cursor):
-                result, targets = await self.apply_locked(cursor, preview)
+                if scheduled:
+                    await require_execution_lease(cursor, preview.run_id.bytes)
+                result, targets = await self.apply_locked(cursor, preview, deadline=deadline, mutations_left=mutations_left)
+                if scheduled and result["status"] == "applied":
+                    await require_execution_lease(cursor, preview.run_id.bytes)
                 report.update(result)
                 if report["status"] == "applied":
                     await commit_write(conn)
@@ -155,13 +174,19 @@ class MemoryMaintenanceExecutor:
             raise
         except (MemoryOperationError, ProposalError) as error:
             await self.resolve_failure(report, error, preview.proposal_id, "applied")
-            if report["status"] not in ("applied", "already_applied", "commit_uncertain", "busy"):
+            if not scheduled and report["status"] not in ("applied", "already_applied", "commit_uncertain", "busy"):
                 await self.reconsider(preview)
-        return await self.finish("apply", report, targets, started)
+        return await self.finish("apply", report, targets, started, deadline=deadline)
 
-    async def apply_locked(self, cursor, preview):
+    async def apply_locked(self, cursor, preview, *, deadline=None, mutations_left=None):
         proposal_id, run_id = preview.proposal_id.bytes, preview.run_id.bytes
-        if receipt := await self.journal.row(cursor, proposal_id):
+        try:
+            receipt = await self.journal.row(cursor, proposal_id)
+        except (Error, OSError):
+            if preview.trigger == "scheduled":
+                raise failure("recovery_unavailable", "The recovery journal could not be read.") from None
+            raise
+        if receipt:
             return {"status": "already_applied", "journal_state": receipt["state"]}, []
 
         group = preview.group
@@ -171,12 +196,15 @@ class MemoryMaintenanceExecutor:
             raise stale()
         proposed = validate_proposal(parse_proposal(preview.proposal_json), group.rows)
         validate_storage(proposed, group.rows, current)
+        mutations = proposed_mutations(proposed, group.rows)
+        if not mutations:
+            return {"status": "no_change"}, []
+        if mutations_left is not None and len(mutations) > mutations_left:
+            return {"status": "mutation_limit"}, []
         rows = {row.id: row for row in group.rows}
         updates, creates, retired, lineage, operations = {}, {}, set(), set(), []
-        for operation in proposed["operations"]:
+        for operation in mutations:
             kind = operation["action"]
-            if kind == "keep":
-                continue
             if kind == "create":
                 sources = {int(value) for value in operation["source_ids"]}
                 lineage.update(sources)
@@ -185,8 +213,6 @@ class MemoryMaintenanceExecutor:
                 row_id = int(operation["memory_id"])
                 original = rows[row_id]
                 if kind == "update":
-                    if original.content == operation["content"]:
-                        continue
                     if original.revision >= MAX_REVISION - 1:
                         raise failure("revision_capacity", "An updated memory needs a revision for application and recovery.")
                     updates[row_id] = replace(original, content=operation["content"])
@@ -196,13 +222,13 @@ class MemoryMaintenanceExecutor:
                     retired.add(row_id)
                 lineage.add(row_id)
             operations.append({key: value for key, value in operation.items() if key != "content"})
-        if not operations:
-            return {"status": "no_change"}, []
 
         final_rows = [*updates.values(), *creates.values()]
         changed = retired | updates.keys()
         check_final_state(current, changed, final_rows)
         self.store.has_embeddings = await self.store.embedding_columns_available(cursor)
+        if deadline is not None and deadline <= monotonic():
+            raise failure("execution_deadline", "The scheduled run deadline elapsed before application.")
         for row_id in sorted(retired):
             await delete_row(cursor, row_id, rows[row_id].revision)
         await stage_fingerprints(cursor, [rows[row_id] for row_id in updates], current, final_rows)
@@ -226,11 +252,17 @@ class MemoryMaintenanceExecutor:
         after = await locked_inventory(cursor, seed.owner_id)
         expected = (rows.keys() - retired) | created_ids
         resulting = await assert_active_partition(cursor, after, partition(seed), expected)
-        payload = {"operations": operations, "before": {str(i): original_state(current[i]) for i in sorted(changed)},
+        payload = {"trigger": preview.trigger, "operations": operations,
+                   "before": {str(i): original_state(current[i]) for i in sorted(changed)},
                    "after": {str(i): {"revision": after[i]["revision"], "integrity": state_hash(after[i])}
                              for i in sorted(lineage - retired)},
                    "created": {local_id: str(i) for local_id, i in created.items()}}
-        await self.journal.record(cursor, proposal_id, run_id, seed.owner_id, self.recovery_days, seed.expires_at, payload, lineage)
+        try:
+            await self.journal.record(cursor, proposal_id, run_id, seed.owner_id, self.recovery_days, seed.expires_at, payload, lineage)
+        except (Error, OSError, MemoryOperationError):
+            if preview.trigger == "scheduled":
+                raise failure("recovery_unavailable", "The recovery journal could not record the proposal.") from None
+            raise
         await record_reviewed_partition(cursor, resulting)
         await assert_active_partition(cursor, after, partition(seed), expected)
         return {"status": "applied", "operations": dict(Counter(op["action"] for op in operations)),
@@ -238,7 +270,7 @@ class MemoryMaintenanceExecutor:
 
     async def rollback(self, proposal_id):
         started = monotonic()
-        report = {"proposal_id": proposal_id.hex}
+        report = {"proposal_id": proposal_id.hex, "trigger": "manual"}
         targets = []
         try:
             async with self.store.cursor() as (_, cursor):
@@ -316,6 +348,7 @@ class MemoryMaintenanceExecutor:
         expected = (existing - created) | retired
         restored = await assert_active_partition(cursor, after, partition(seed), expected)
         await clear_review_marks(cursor, [row.id for row in restored])
+        await record_rollback_block(cursor, min(row.id for row in restored), review_signature(restored, full_partition=True))
         self.require_recovery(await self.journal.row(cursor, entry["proposal_id"], lock=True))
         await self.journal.rolled_back(cursor, entry["proposal_id"])
         return ([(i, row.content) for i, row in desired.items()],
@@ -350,15 +383,19 @@ class MemoryMaintenanceExecutor:
                   "MEMORY_DUPLICATE": "rejected"}.get(error.code, error.code)
         report.update(status=status, reason=str(error))
 
-    async def finish(self, action, report, targets, started):
+    async def finish(self, action, report, targets, started, *, deadline=None):
         transaction_seconds = monotonic() - started
         if targets and report["status"] in ("applied", "rolled_back"):
             usage = EmbeddingUsage()
             if self.embeddings and self.embeddings.enabled:
-                deadline = monotonic() + EMBEDDING_SECONDS
+                embedding_end = monotonic() + EMBEDDING_SECONDS
+                if deadline is not None:
+                    embedding_end = min(embedding_end, deadline)
                 for row_id, content in targets:
+                    if embedding_end <= monotonic():
+                        break
                     try:
-                        await self.embeddings.sync(row_id, content, usage=usage, deadline=deadline)
+                        await self.embeddings.sync(row_id, content, usage=usage, deadline=embedding_end)
                     except (APIError, OSError, TimeoutError, MemoryOperationError):
                         usage.index_failures += 1
             report["embeddings"] = {"targets": len(targets), "stored": usage.stored, "failures": usage.failures,
@@ -368,8 +405,8 @@ class MemoryMaintenanceExecutor:
 
     @staticmethod
     def log_result(action, report, started, *, transaction_seconds=None):
-        logger.info("Memory maintenance execution action=%s run=%s proposal=%s selection=%s status=%s operations=%s "
+        logger.info("Memory maintenance execution action=%s trigger=%s run=%s proposal=%s selection=%s status=%s operations=%s "
                     "journal=%s embeddings=%s transaction_seconds=%s seconds=%.3f",
-                    action, report.get("run_id"), report.get("proposal_id"), report.get("selection"), report["status"],
+                    action, report.get("trigger"), report.get("run_id"), report.get("proposal_id"), report.get("selection"), report["status"],
                     report.get("operations", {}), report.get("journal"), report.get("embeddings"),
                     round(transaction_seconds, 3) if transaction_seconds is not None else None, monotonic() - started)

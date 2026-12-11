@@ -174,14 +174,24 @@ class ProposalTests(TestCase):
             self.assertEqual(MemoryMaintenanceSettings.from_env(), MemoryMaintenanceSettings())
             self.assertEqual((MemoryMaintenanceSettings().max_full_partition_size,
                               MemoryMaintenanceSettings().max_full_partition_tokens), (50, 8000))
+            defaults = MemoryMaintenanceSettings.from_env()
+            self.assertEqual((defaults.mode, defaults.auto_apply, defaults.max_applied_proposals, defaults.max_mutations),
+                             ("disabled", False, 2, 20))
         with patch.dict(environ, {"MEMORY_MAINTENANCE_ENABLED": "true", "MEMORY_MAINTENANCE_MODEL": "review-model",
                                   "MEMORY_MAINTENANCE_REASONING_EFFORT": "high", "MEMORY_MAINTENANCE_INTERVAL": "75",
                                   "MEMORY_MAINTENANCE_MAX_GROUPS": "4", "MEMORY_MAINTENANCE_MAX_GROUP_SIZE": "5",
                                   "MEMORY_MAINTENANCE_MIN_SIMILARITY": "0.8", "MEMORY_MAINTENANCE_TIMEOUT": "40",
                                   "MEMORY_MAINTENANCE_MAX_FULL_PARTITION_SIZE": "70",
-                                  "MEMORY_MAINTENANCE_MAX_FULL_PARTITION_TOKENS": "9000"}, clear=True):
+                                  "MEMORY_MAINTENANCE_MAX_FULL_PARTITION_TOKENS": "9000",
+                                  "MEMORY_MAINTENANCE_AUTO_APPLY": "true", "MEMORY_MAINTENANCE_MAX_APPLIED_PROPOSALS": "3",
+                                  "MEMORY_MAINTENANCE_MAX_MUTATIONS": "25"}, clear=True):
             settings = MemoryMaintenanceSettings.from_env()
-        self.assertEqual(settings, MemoryMaintenanceSettings(True, 75, "review-model", "high", 4, 5, 0.8, 40, 70, 9000))
+        self.assertEqual(settings, MemoryMaintenanceSettings(True, 75, "review-model", "high", 4, 5, 0.8, 40, 70, 9000, True, 3, 25))
+        self.assertEqual(settings.mode, "autonomous")
+        with patch.dict(environ, {"MEMORY_MAINTENANCE_AUTO_APPLY": "true"}, clear=True):
+            self.assertEqual(MemoryMaintenanceSettings.from_env().mode, "disabled")
+        with patch.dict(environ, {"MEMORY_MAINTENANCE_AUTO_APPLY": "yes"}, clear=True), self.assertRaises(ValueError):
+            MemoryMaintenanceSettings.from_env()
         with self.assertRaises(ValueError):
             replace(settings, timeout=float("nan"))
         with self.assertRaises(ValueError):
@@ -190,6 +200,10 @@ class ProposalTests(TestCase):
             replace(settings, max_full_partition_size=FULL_PARTITION_SIZE_LIMIT + 1)
         with self.assertRaises(ValueError):
             replace(settings, max_full_partition_tokens=MAX_INPUT_TOKENS + 1)
+        with self.assertRaises(ValueError):
+            replace(settings, max_applied_proposals=0)
+        with self.assertRaises(ValueError):
+            replace(settings, max_mutations=0)
 
         output = StringIO()
         report = MaintenanceRun("local-test", "manual")

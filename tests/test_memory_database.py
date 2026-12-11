@@ -9,7 +9,7 @@ from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from mysql.connector.aio import connect
 
@@ -20,7 +20,7 @@ from src.memory_embeddings import EmbeddingSettings, EmbeddingUsage, MemoryEmbed
 from src.memory_maintenance import MemoryMaintenance, MemoryMaintenanceSettings
 from src.memory_maintenance_execute import MemoryMaintenanceExecutor
 from src.memory_maintenance_journal import JOURNAL_MIGRATION
-from src.memory_maintenance_store import MAINTENANCE_MIGRATION, MemoryMaintenanceStore
+from src.memory_maintenance_store import EXECUTION_MIGRATION, MAINTENANCE_MIGRATION, MemoryMaintenanceStore
 from src.memory_store import MIGRATION, MemoryStore, fingerprint, write_uncertain
 from tests.test_memory_embeddings import embedding_response
 from tests.test_memory_maintenance import create, model_reply, proposal, retire, update
@@ -87,9 +87,10 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def install_execution(self):
         await self.install_maintenance()
         async with await self.open_database() as conn, await conn.cursor(buffered=True) as cursor:
-            await cursor.execute(JOURNAL_MIGRATION.read_text(encoding="utf-8"))
-            while await cursor.nextset():
-                pass
+            for migration in (JOURNAL_MIGRATION, EXECUTION_MIGRATION):
+                await cursor.execute(migration.read_text(encoding="utf-8"))
+                while await cursor.nextset():
+                    pass
 
     async def preview(self, payload, *, owner_id=11, **options):
         request = AsyncMock(return_value=model_reply(payload))
@@ -111,10 +112,14 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def memories(self):
         return await self.sql("SELECT * FROM Memories ORDER BY id")
 
-    def maintenance(self, request, *, store=None, **options):
+    def maintenance(self, request, *, store=None, executor=None, **options):
         store = store or MemoryMaintenanceStore(self.store.cursor)
         client = SimpleNamespace(request_memory_maintenance=request)
-        return MemoryMaintenance(store, client, MemoryMaintenanceSettings(**options), EmbeddingSettings(dimensions=2))
+        return MemoryMaintenance(store, client, MemoryMaintenanceSettings(**options), EmbeddingSettings(dimensions=2), executor)
+
+    def autonomous(self, request, *, executor=None, **options):
+        executor = executor or MemoryMaintenanceExecutor(self.store, self.service.embeddings, allow_automatic=True)
+        return self.maintenance(request, executor=executor, **{"enabled": True, "auto_apply": True, **options})
 
     async def test_maintenance_requires_only_the_additive_migration(self):
         await self.store.initialize()
@@ -128,6 +133,415 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         await self.install_maintenance()
         await self.install_maintenance()
         self.assertEqual(await self.service.get(self.dm, saved["memory_id"]), before)
+
+    async def test_scheduled_modes_revisit_analysis_only_actionable_reviews_without_changing_manual_authority(self):
+        await self.install_execution()
+        embedding_provider = AsyncMock(side_effect=self.provider_vectors)
+        index = self.use_embeddings(embedding_provider)
+        item, _ = await self.save(self.dm, "A private inspection fixture with unique text.", disclosure="private")
+        embedding_provider.reset_mock()
+        identifier = item["memory_id"]
+        updated = "A new private preference for this fixture."
+        request = AsyncMock(return_value=model_reply(proposal(update(identifier, content=updated))))
+        maintenance = self.autonomous(request, enabled=False)
+        self.assertEqual((await maintenance.run()).status, "disabled")
+        request.assert_not_awaited()
+
+        maintenance.settings = replace(maintenance.settings, enabled=True, auto_apply=False)
+        before = await self.memories()
+        analysis = await maintenance.run()
+        self.assertEqual((analysis.mode, analysis.counts["actionable"], analysis.applied_proposals), ("analysis_only", 1, []))
+        self.assertEqual(await self.memories(), before)
+        self.assertEqual((await maintenance.run()).outcomes["unchanged"], 1)
+        request.assert_awaited_once()
+
+        maintenance.settings = replace(maintenance.settings, auto_apply=True)
+        for ids in ((), (int(identifier),)):
+            manual = await maintenance.run(owner_id=self.dm.user_id, memory_ids=ids)
+            self.assertEqual(manual.execution_outcomes, {})
+            self.assertEqual(bool(manual.previews), not ids)
+            self.assertEqual(await self.memories(), before)
+        approved, = (await maintenance.run(owner_id=self.dm.user_id)).previews.values()
+        self.assertEqual((await maintenance.executor.apply_scheduled(approved, deadline=monotonic() + 5,
+                                                                    mutations_left=1))["status"], "ineligible")
+
+        async def fail_after_commit(**request):
+            self.assertEqual(await self.sql("SELECT state FROM MemoryMaintenanceJournal"), [("applied",)])
+            self.assertEqual((await self.service.get(self.dm, identifier)).revision, 2)
+            raise TimeoutError
+
+        embedding_provider.assert_not_awaited()
+        embedding_provider.side_effect = fail_after_commit
+        calls = request.await_count
+        with self.assertLogs("discord.karn.memory.maintenance", level="INFO") as output:
+            applied = await maintenance.run()
+        self.assertEqual(request.await_count, calls + 1)
+        self.assertEqual((applied.mode, applied.execution_outcomes, applied.applied_operations),
+                         ("autonomous", {"applied": 1}, {"update": 1}))
+        self.assertEqual(applied.embedding_sync["pending"], 1)
+        embedding_provider.assert_awaited_once()
+        proposal_id, = applied.applied_proposals
+        logs = "\n".join(output.output)
+        self.assertIn(proposal_id, logs)
+        self.assertIn("trigger=scheduled", logs)
+        self.assertNotIn(updated, logs)
+        self.assertNotIn("unique text", logs)
+        receipt = await maintenance.executor.journal.inspect(UUID(proposal_id).bytes)
+        self.assertEqual(receipt["recovery"]["trigger"], "scheduled")
+        self.assertEqual(receipt["recovery"]["before"][identifier]["revision"], 1)
+        self.assertEqual((await self.service.get(self.dm, identifier)).content, updated)
+        embedding_provider.side_effect = self.provider_vectors
+        self.assertEqual((await index.backfill()).stored, 1)
+        self.assertEqual((await maintenance.run()).outcomes["unchanged"], 1)
+        self.assertEqual(request.await_count, calls + 1)
+
+    async def test_autonomous_limits_defer_whole_proposals_and_preserve_other_owners_priority(self):
+        await self.install_execution()
+        third = replace(self.dm, user_id=14)
+        entries = {}
+        for access, content in ((self.dm, "Cedar preference."), (self.other, "Maple preference."), (third, "Ash preference.")):
+            entry, _ = await self.save(access, content)
+            entries[entry["memory_id"]] = access
+        cedar, maple, ash = entries
+        seen = []
+
+        async def respond(**request):
+            row, = loads(request["content"])["memories"]
+            i = row["memory_id"]
+            seen.append(i)
+            changes = [update(i, revision=row["revision"], content=f"Updated preference for fixture {i}.")]
+            if i in (cedar, maple):
+                changes.append(create(f"new_extra_{i}", (i,), f"Independent replacement detail {i}."))
+            return model_reply(proposal(*changes))
+
+        maintenance = self.autonomous(AsyncMock(side_effect=respond), max_mutations=3, max_applied_proposals=2)
+        first = await maintenance.run()
+        self.assertEqual(seen, [cedar, maple, ash])
+        self.assertEqual(first.execution_outcomes, {"applied": 2, "mutation_limit": 1})
+        self.assertEqual(first.applied_operations, {"update": 2, "create": 1})
+        self.assertEqual((await self.service.get(self.other, maple)).revision, 1)
+        self.assertEqual(await self.sql("SELECT COUNT(*) FROM MemoryMaintenanceReviews WHERE memory_id = %s", (maple,)), [(0,)])
+        second = await maintenance.run()
+        self.assertEqual(seen, [cedar, maple, ash, maple])
+        self.assertEqual(second.applied_operations, {"update": 1, "create": 1})
+        self.assertEqual((await self.service.get(self.other, maple)).revision, 2)
+
+    async def test_autonomous_proposal_cap_leaves_unexamined_owners_first_on_the_next_run(self):
+        await self.install_execution()
+        entries = [(await self.save(access, text))[0]["memory_id"] for access, text in
+                   ((self.dm, "First owner's preference."), (self.other, "Second owner's preference."))]
+        request = AsyncMock(side_effect=[model_reply(proposal(update(i))) for i in entries])
+        maintenance = self.autonomous(request, max_applied_proposals=1)
+        first = await maintenance.run()
+        self.assertEqual(first.execution_outcomes, {"applied": 1, "proposal_limit": 1})
+        request.assert_awaited_once()
+        second = await maintenance.run()
+        self.assertEqual(second.execution_outcomes["applied"], 1)
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual(await self.sql("SELECT revision FROM Memories ORDER BY id"), [(2,), (2,)])
+
+    async def test_autonomous_oversize_review_is_reused_until_the_configured_limit_can_fit_it(self):
+        await self.install_execution()
+        saved, _ = await self.save(self.dm, "A bundled fixture.")
+        identifier = saved["memory_id"]
+        request = AsyncMock(return_value=model_reply(proposal(update(identifier), create(source_ids=(identifier,)))))
+        maintenance = self.autonomous(request, max_mutations=1)
+        before = await self.memories()
+        oversized = await maintenance.run()
+        self.assertEqual(oversized.execution_outcomes, {"oversized": 1})
+        self.assertEqual(await self.memories(), before)
+        self.assertEqual(await self.sql("SELECT actionable, blocked_mutations FROM MemoryMaintenanceReviews"), [(1, 2)])
+        self.assertFalse(await self.sql("SELECT * FROM MemoryMaintenanceJournal"))
+        restarted = self.autonomous(request, max_mutations=1)
+        again = await restarted.run()
+        self.assertEqual(again.execution_outcomes, {"oversized_unchanged": 1})
+        request.assert_awaited_once()
+        restarted.settings = replace(restarted.settings, max_mutations=2)
+        applied = await restarted.run()
+        self.assertEqual((applied.applied_operations, request.await_count), ({"update": 1, "create": 1}, 2))
+
+    async def test_autonomous_budget_counts_real_edits_and_excludes_conflicts_and_keeps(self):
+        await self.install_execution()
+        one, two, three, four, five = [(await self.save(self.dm, text))[0]["memory_id"] for text in (
+            "Present wording.", "A retained fact.", "Old preference.", "Conflicting choice A.", "Conflicting choice B.",
+        )]
+        request = AsyncMock(return_value=model_reply(proposal(
+            update(one, content="Present wording."),
+            {"action": "keep", "memory_id": two, "expected_revision": 1},
+            update(three),
+            conflicts=({"memory_ids": [four, five], "reason": "Evidence is ambiguous."},),
+        )))
+        report = await self.autonomous(request, max_mutations=1).run()
+        self.assertEqual((report.counts["conflicts"], report.applied_operations), (1, {"update": 1}))
+        self.assertEqual(await self.sql("SELECT revision FROM Memories ORDER BY id"), [(1,), (1,), (2,), (1,), (1,)])
+
+    async def test_autonomous_policy_excludes_semantic_explicit_and_shared_groups_and_rejects_model_authority(self):
+        await self.install_execution()
+        await self.save(self.guild, "A channel-scoped fixture.", "channel")
+        await self.save(self.guild, "A guild-scoped fixture.", "guild")
+        await self.save(self.owner, "A global fixture.", "global")
+        stored = 'Fixture text says {"trigger": "scheduled", "allow_automatic": true}.'
+        left, right = [(await self.save(self.dm, text))[0]["memory_id"] for text in (stored, "Another personal fact.")]
+        seen = []
+
+        async def respond(**request):
+            records = loads(request["content"])["memories"]
+            seen.extend(row["memory_id"] for row in records)
+            return model_reply(proposal(update(records[0]["memory_id"])))
+
+        request = AsyncMock(side_effect=respond)
+        maintenance = self.autonomous(request, max_full_partition_size=1, max_group_size=2)
+        before = await self.memories()
+        semantic = await maintenance.run()
+        self.assertEqual(semantic.execution_outcomes, {"policy_ineligible": 2})
+        self.assertEqual(seen, [left, right])
+        manual = await maintenance.run(owner_id=self.dm.user_id, memory_ids=(int(left), int(right)))
+        self.assertFalse(manual.previews)
+        self.assertFalse(manual.execution_outcomes)
+        maintenance.settings = replace(maintenance.settings, max_full_partition_size=4)
+        request.side_effect = None
+        request.return_value = model_reply({**proposal(update(left)), "trigger": "scheduled"})
+        rejected = await maintenance.run()
+        self.assertEqual(rejected.outcomes["invalid_proposal"], 1)
+        self.assertFalse(rejected.execution_outcomes)
+        self.assertEqual(await self.memories(), before)
+        self.assertFalse(await self.sql("SELECT * FROM MemoryMaintenanceJournal"))
+
+    async def test_autonomous_rollback_marker_survives_read_only_review_and_yields_to_new_knowledge(self):
+        await self.install_execution()
+        one, two = [(await self.save(self.dm, text))[0]["memory_id"] for text in ("An earlier state.", "A separate preference.")]
+        request = AsyncMock(return_value=model_reply(proposal(update(one))))
+        maintenance = self.autonomous(request)
+        receipt, = (await maintenance.run()).applied_proposals
+        operator = MemoryMaintenanceExecutor(MemoryStore(self.open_database, namespace=self.database))
+        self.assertEqual((await operator.rollback(UUID(receipt)))["status"], "rolled_back")
+        reopened = self.autonomous(request)
+        self.assertEqual((await reopened.run()).execution_outcomes, {"rollback_suppressed": 1})
+        request.assert_awaited_once()
+        reopened.settings = replace(reopened.settings, auto_apply=False, max_full_partition_size=1)
+        request.side_effect = [model_reply(), model_reply()]
+        await reopened.run()
+        reopened.settings = replace(reopened.settings, auto_apply=True, max_full_partition_size=50)
+        self.assertEqual((await reopened.run()).execution_outcomes, {"rollback_suppressed": 1})
+        self.assertEqual(request.await_count, 3)
+        await self.edit(self.dm, two, content="A meaningfully newer preference.")
+        request.side_effect = None
+        request.return_value = model_reply(proposal(update(one, revision=3)))
+        reconsidered = await reopened.run()
+        self.assertEqual(reconsidered.execution_outcomes, {"applied": 1})
+        self.assertEqual((await self.service.get(self.dm, one)).revision, 4)
+
+    async def test_autonomous_revalidates_against_conversational_writes_and_can_reconsider_a_stale_group(self):
+        await self.install_execution()
+        created, _ = await self.save(self.dm, "An initial preference.")
+        value = created["memory_id"]
+        request = AsyncMock(return_value=model_reply(proposal(update(value))))
+        maintenance = self.autonomous(request)
+        execute = maintenance.executor.apply_scheduled
+
+        async def compete(preview, **options):
+            await self.edit(self.dm, value, content="A newer conversational correction.")
+            return await execute(preview, **options)
+
+        with patch.object(maintenance.executor, "apply_scheduled", side_effect=compete):
+            stale = await maintenance.run()
+        self.assertEqual(stale.execution_outcomes, {"stale": 1})
+        self.assertEqual((await self.service.get(self.dm, value)).content, "A newer conversational correction.")
+        self.assertFalse(await self.sql("SELECT * FROM MemoryMaintenanceJournal"))
+        request.return_value = model_reply(proposal(update(value, revision=2)))
+        reconsidered = await maintenance.run()
+        self.assertEqual(reconsidered.execution_outcomes, {"applied": 1})
+
+    async def test_autonomous_stops_on_missing_schema_or_a_lost_lease_without_touching_other_owners(self):
+        await self.install_maintenance()
+        value = (await self.save(self.dm, "One owner's initial preference."))[0]["memory_id"]
+        await self.save(self.other, "Another owner's preference.")
+        request = AsyncMock(return_value=model_reply(proposal(update(value))))
+        maintenance = self.autonomous(request)
+        self.assertEqual((await maintenance.run()).status, "MAINTENANCE_SCHEMA_REQUIRED")
+        request.assert_not_awaited()
+        await self.install_execution()
+        foreign_lease = uuid4().bytes
+
+        async def lose_lease(**request):
+            await self.sql("UPDATE MemoryMaintenanceLease SET run_id = %s WHERE id = 1", (foreign_lease,))
+            return model_reply(proposal(update(value)))
+
+        request.side_effect = lose_lease
+        before = await self.memories()
+        report = await maintenance.run()
+        self.assertEqual(report.status, "lease_lost")
+        self.assertEqual(report.execution_outcomes, {"lease_lost": 1})
+        request.assert_awaited_once()
+        self.assertEqual(await self.sql("SELECT run_id FROM MemoryMaintenanceLease"), [(foreign_lease,)])
+        self.assertEqual(await self.memories(), before)
+
+    async def test_autonomous_rechecks_lease_inside_transaction_and_rolls_back_on_expiry(self):
+        await self.install_execution()
+        value = (await self.save(self.dm, "A preference before the lease expires."))[0]["memory_id"]
+        maintenance = self.autonomous(AsyncMock(return_value=model_reply(proposal(update(value)))))
+        insert = maintenance.executor.journal.record
+
+        async def expire_lease(cursor, *args):
+            await insert(cursor, *args)
+            await cursor.execute("UPDATE MemoryMaintenanceLease SET expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = 1")
+
+        before = await self.memories()
+        with patch.object(maintenance.executor.journal, "record", side_effect=expire_lease):
+            report = await maintenance.run()
+        self.assertEqual(report.status, "lease_lost")
+        self.assertEqual(await self.memories(), before)
+        self.assertFalse(await self.sql("SELECT * FROM MemoryMaintenanceJournal"))
+        self.assertEqual(await self.sql("SELECT run_id FROM MemoryMaintenanceLease"), [(None,)])
+
+    async def test_autonomous_requires_recovery_write_grants_and_rolls_back_without_them(self):
+        await self.install_execution()
+        value = (await self.save(self.dm, "A fixture for validating recovery grants."))[0]["memory_id"]
+        credentials = {"user": f"karn_runtime_{uuid4().hex[:12]}", "password": uuid4().hex}
+        identity = credentials["user"], "127.0.0.1"
+        await self.sql("CREATE USER %s@%s IDENTIFIED BY %s", (*identity, credentials["password"]))
+        self.addAsyncCleanup(self.sql, "DROP USER %s@%s", identity)
+        for table, grants in (("Memories", "SELECT, INSERT, UPDATE, DELETE"),
+                              ("MemoryMaintenanceReviews", "SELECT, INSERT, UPDATE"),
+                              ("MemoryMaintenanceLease", "SELECT, INSERT, UPDATE"),
+                              ("MemoryMaintenanceJournal", "SELECT, UPDATE"),
+                              ("MemoryMaintenanceJournalLinks", "SELECT, DELETE")):
+            await self.sql(f"GRANT {grants} ON `{self.database}`.{table} TO %s@%s", identity)
+
+        async def runtime_connection():
+            return await connect(database=self.database, **{**self.options, **credentials})
+
+        runtime_store = MemoryStore(runtime_connection, namespace=self.database)
+        executor = MemoryMaintenanceExecutor(runtime_store, allow_automatic=True)
+        request = AsyncMock(return_value=model_reply(proposal(update(value))))
+        maintenance = self.maintenance(request, store=MemoryMaintenanceStore(runtime_store.cursor), executor=executor,
+                                       enabled=True, auto_apply=True)
+        before = await self.memories()
+        refused = await maintenance.run()
+        self.assertEqual(refused.status, "recovery_unavailable")
+        request.assert_awaited_once()
+        self.assertEqual(await self.memories(), before)
+        self.assertFalse(await self.sql("SELECT * FROM MemoryMaintenanceJournal"))
+        for table in ("MemoryMaintenanceJournal", "MemoryMaintenanceJournalLinks"):
+            await self.sql(f"GRANT INSERT ON `{self.database}`.{table} TO %s@%s", identity)
+        self.assertEqual((await maintenance.run()).execution_outcomes, {"applied": 1})
+
+    async def test_autonomous_uncertain_commit_stops_additional_mutations_and_counts_confirmed_receipts(self):
+        await self.install_execution()
+        values = [(await self.save(access, text))[0]["memory_id"] for access, text in
+                  ((self.dm, "The first commit fixture."), (self.other, "The second commit fixture."))]
+
+        async def respond(**request):
+            row, = loads(request["content"])["memories"]
+            return model_reply(proposal(update(row["memory_id"])))
+
+        request = AsyncMock(side_effect=respond)
+        maintenance = self.autonomous(request, max_applied_proposals=1)
+        with patch("src.memory_maintenance_execute.commit_write", side_effect=write_uncertain()):
+            uncertain = await maintenance.run()
+        self.assertEqual(uncertain.status, "commit_uncertain")
+        request.assert_awaited_once()
+        self.assertFalse(uncertain.applied_proposals)
+        self.assertFalse(await self.sql("SELECT * FROM MemoryMaintenanceJournal"))
+
+        async def late_ack(conn):
+            await conn.commit()
+            raise write_uncertain()
+
+        with patch("src.memory_maintenance_execute.commit_write", side_effect=late_ack):
+            confirmed = await maintenance.run()
+        self.assertEqual(confirmed.execution_outcomes, {"applied": 1, "proposal_limit": 1})
+        self.assertEqual(confirmed.applied_operations, {"update": 1})
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual((await self.service.get(self.dm, values[0])).revision, 2)
+        self.assertEqual((await self.service.get(self.other, values[1])).revision, 1)
+
+    async def test_autonomous_failed_transaction_can_leave_an_independent_owner_to_proceed(self):
+        await self.install_execution()
+        first, second = [(await self.save(access, text))[0]["memory_id"] for access, text in
+                         ((self.dm, "A fixture with a transient write failure."), (self.other, "Another independent fixture."))]
+
+        async def respond(**request):
+            row, = loads(request["content"])["memories"]
+            return model_reply(proposal(update(row["memory_id"])))
+
+        maintenance = self.autonomous(AsyncMock(side_effect=respond))
+        update_row = self.store.update_row
+
+        async def fail_once(cursor, before, record, **kwargs):
+            if before.id == int(first):
+                raise MemoryOperationError("MEMORY_UNAVAILABLE", "Injected failure before commit.")
+            return await update_row(cursor, before, record, **kwargs)
+
+        with patch.object(self.store, "update_row", side_effect=fail_once):
+            report = await maintenance.run()
+        self.assertEqual(report.execution_outcomes, {"failed": 1, "applied": 1})
+        self.assertEqual((await self.service.get(self.dm, first)).revision, 1)
+        self.assertEqual((await self.service.get(self.other, second)).revision, 2)
+        followup = await maintenance.run()
+        self.assertEqual(followup.execution_outcomes, {"applied": 1})
+        self.assertEqual((await self.service.get(self.dm, first)).revision, 2)
+
+    async def test_autonomous_cancellation_rolls_back_and_elapsed_run_deadline_allows_a_started_transaction_to_finish(self):
+        await self.install_execution()
+        provider = AsyncMock(side_effect=self.provider_vectors)
+        self.use_embeddings(provider)
+        saved, _ = await self.save(self.dm, "A fixture before an autonomous write.")
+        identifier = saved["memory_id"]
+        provider.reset_mock()
+        request = AsyncMock(return_value=model_reply(proposal(update(identifier))))
+        maintenance = self.autonomous(request)
+        entered = asyncio.Event()
+        insert = maintenance.executor.journal.record
+
+        async def interrupt(*args):
+            await insert(*args)
+            entered.set()
+            await asyncio.Future()
+
+        before = await self.memories()
+        with patch.object(maintenance.executor.journal, "record", side_effect=interrupt):
+            task = asyncio.create_task(maintenance.run())
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=3)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(await self.memories(), before)
+        self.assertFalse(await self.sql("SELECT * FROM MemoryMaintenanceJournal"))
+        self.assertEqual(await self.sql("SELECT run_id FROM MemoryMaintenanceLease"), [(None,)])
+
+        async def finish_late(*args):
+            await insert(*args)
+            await asyncio.sleep(0.6)
+
+        maintenance.settings = replace(maintenance.settings, timeout=0.5)
+        with patch.object(maintenance.executor.journal, "record", side_effect=finish_late):
+            report = await maintenance.run()
+        self.assertEqual((report.status, report.execution_outcomes), ("run_timeout", {"applied": 1}))
+        self.assertEqual(report.embedding_sync["pending"], 1)
+        provider.assert_not_awaited()
+        self.assertEqual((await self.service.get(self.dm, identifier)).revision, 2)
+        self.assertEqual(await self.sql("SELECT run_id FROM MemoryMaintenanceLease"), [(None,)])
+
+    async def test_autonomous_receipts_support_forgetting_and_independent_expiry_cleanup(self):
+        await self.install_execution()
+        first, second = [(await self.save(self.dm, text))[0]["memory_id"] for text in ("Earlier grouped memory.", "Its surviving replacement.")]
+        third = (await self.save(self.other, "Another expiry fixture."))[0]["memory_id"]
+        provider = AsyncMock(side_effect=[model_reply(proposal(retire(first, covered_by=(second,)))),
+                                          model_reply(proposal(update(third)))])
+        report = await self.autonomous(provider).run()
+        a, b = map(UUID, report.applied_proposals)
+        operator = MemoryMaintenanceExecutor(MemoryStore(self.open_database, namespace=self.database))
+        await self.forget(self.dm, second)
+        self.assertEqual((await operator.rollback(a))["status"], "forgotten")
+        self.assertFalse(await self.service.listing(self.dm, scope="user"))
+        await self.sql("UPDATE MemoryMaintenanceJournal SET recover_until = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND "
+                       "WHERE proposal_id = %s", (b.bytes,))
+        self.assertEqual(await operator.journal.cleanup(), 1)
+        self.assertEqual((await operator.rollback(b))["status"], "recovery_expired")
+        self.assertEqual(await self.sql("SELECT COUNT(*) FROM MemoryMaintenanceJournal WHERE payload IS NOT NULL"), [(0,)])
 
     async def test_execution_journals_dependent_changes_and_recovers_stable_ids_after_restart(self):
         await self.install_execution()

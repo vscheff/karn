@@ -10,6 +10,7 @@ from src.memory_store import ACTIVE, CURRENT_EMBEDDING, FIELDS, MIGRATION, finge
 
 
 MAINTENANCE_MIGRATION = MIGRATION.with_name("004_memory_maintenance.sql")
+EXECUTION_MIGRATION = MIGRATION.with_name("006_memory_maintenance_execution.sql")
 PERSONAL_LIMIT = STORAGE_LIMITS["user"]
 ACTIVE_PERSONAL = (f"m.scope = 'user' AND m.owner_id > 0 AND {ACTIVE} "
                    "AND ((m.disclosure IN ('public', 'private') AND m.guild_id = 0) "
@@ -27,6 +28,29 @@ def partition(row):
     return tuple(getattr(row, key) for key in partition_fields(row.disclosure))
 
 
+async def require_execution_lease(cursor, run_id):
+    # Keep the lease row locked until the write transaction ends, and recheck its database expiry before commit.
+    try:
+        await cursor.execute("SELECT id FROM MemoryMaintenanceLease WHERE id = 1 AND run_id = %s "
+                             "AND expires_at > UTC_TIMESTAMP(6) FOR UPDATE", (run_id,))
+        held = await cursor.fetchone()
+    except (Error, OSError):
+        raise MemoryOperationError("lease_unverified", "The maintenance execution lease could not be checked.") from None
+    if held is None:
+        raise MemoryOperationError("lease_lost", "The maintenance execution lease is no longer held.")
+
+
+async def record_rollback_block(cursor, memory_id, signature):
+    try:
+        await cursor.execute("INSERT INTO MemoryMaintenanceReviews (memory_id, checked_at, blocked_fingerprint) "
+                             "VALUES (%s, UTC_TIMESTAMP(6), %s) ON DUPLICATE KEY UPDATE "
+                             "blocked_fingerprint = VALUES(blocked_fingerprint), blocked_mutations = NULL", (memory_id, signature))
+    except Error as error:
+        if error.errno == ER_BAD_FIELD_ERROR:
+            raise MemoryOperationError("MAINTENANCE_SCHEMA_REQUIRED", f"Apply {EXECUTION_MIGRATION.name}.") from None
+        raise
+
+
 @dataclass(frozen=True)
 class MaintenanceRow:
     memory: MemoryRecord
@@ -34,6 +58,9 @@ class MaintenanceRow:
     checked_at: Optional[datetime] = None
     reviewed_revision: Optional[int] = None
     group_fingerprint: Optional[bytes] = None
+    actionable: bool = False
+    blocked_fingerprint: Optional[bytes] = None
+    blocked_mutations: Optional[int] = None
 
 
 class MemoryMaintenanceStore:
@@ -58,6 +85,21 @@ class MemoryMaintenanceStore:
             await cursor.execute("UPDATE MemoryMaintenanceLease SET run_id = NULL, expires_at = NULL "
                                  "WHERE id = 1 AND run_id = %s", (run_id,))
 
+    async def execution_ready(self):
+        async with self.cursor() as (_, cursor):
+            for statement, migration in (
+                ("SELECT blocked_fingerprint, blocked_mutations FROM MemoryMaintenanceReviews LIMIT 0", EXECUTION_MIGRATION.name),
+                ("SELECT j.proposal_id, l.memory_id FROM MemoryMaintenanceJournal j "
+                 "JOIN MemoryMaintenanceJournalLinks l ON l.proposal_id = j.proposal_id LIMIT 0", "005_memory_maintenance_journal.sql"),
+            ):
+                try:
+                    await cursor.execute(statement)
+                    await cursor.fetchall()
+                except Error as error:
+                    if error.errno in (ER_NO_SUCH_TABLE, ER_BAD_FIELD_ERROR):
+                        raise MemoryOperationError("MAINTENANCE_SCHEMA_REQUIRED", f"Apply {migration}.") from None
+                    raise
+
     async def owners(self, limit):
         async with self.cursor() as (_, cursor):
             await cursor.execute("SELECT m.owner_id FROM Memories m LEFT JOIN MemoryMaintenanceReviews r ON m.id = r.memory_id "
@@ -65,15 +107,17 @@ class MemoryMaintenanceStore:
                                  "ORDER BY COALESCE(MAX(r.checked_at), MIN(m.created_at)), MIN(m.id) LIMIT %s", (limit,))
             return [row["owner_id"] for row in await cursor.fetchall()]
 
-    async def collection(self, owner_id, embedding, *, progress, memory_ids=()):
-        review = ("r.checked_at, r.reviewed_revision, r.group_fingerprint" if progress else
-                  "NULL AS checked_at, NULL AS reviewed_revision, NULL AS group_fingerprint")
+    async def collection(self, owner_id, embedding, *, progress, memory_ids=(), execution=False):
+        review = ("r.checked_at, r.reviewed_revision, r.group_fingerprint, r.actionable" if progress else
+                  "NULL AS checked_at, NULL AS reviewed_revision, NULL AS group_fingerprint, 0 AS actionable")
+        blocks = ("r.blocked_fingerprint, r.blocked_mutations" if progress and execution else
+                  "NULL AS blocked_fingerprint, NULL AS blocked_mutations")
         join = "LEFT JOIN MemoryMaintenanceReviews r ON m.id = r.memory_id" if progress else ""
         ids = ", ".join(["%s"] * len(memory_ids))
         selection = f"AND m.id IN ({ids})" if memory_ids else ""
 
         async with self.cursor() as (_, cursor):
-            query = (f"SELECT {COLLECTION_FIELDS}, {{vector}} AS embedding, {review} FROM Memories m {join} "
+            query = (f"SELECT {COLLECTION_FIELDS}, {{vector}} AS embedding, {review}, {blocks} FROM Memories m {join} "
                      f"WHERE {ACTIVE_PERSONAL} AND m.owner_id = %s {selection} ORDER BY m.id LIMIT %s")
             args = owner_id, *memory_ids, PERSONAL_LIMIT + 1
             if embedding.enabled and not memory_ids:
@@ -90,7 +134,8 @@ class MemoryMaintenanceStore:
 
         entries = []
         for row in rows:
-            metadata = {field: row.pop(field) for field in ("embedding", "checked_at", "reviewed_revision", "group_fingerprint")}
+            metadata = {field: row.pop(field) for field in ("embedding", "checked_at", "reviewed_revision", "group_fingerprint",
+                                                           "actionable", "blocked_fingerprint", "blocked_mutations")}
             entries.append(MaintenanceRow(MemoryRecord(**row), **metadata))
         return entries
 
@@ -108,7 +153,7 @@ class MemoryMaintenanceStore:
                                  f"AND {ACTIVE} AND {LEASE_HELD} ON DUPLICATE KEY UPDATE checked_at = VALUES(checked_at)",
                                  (seed.id, run_id))
 
-    async def reviewed(self, seed, group, signature, actionable, run_id, *, full_partition=False):
+    async def reviewed(self, seed, group, signature, actionable, run_id, *, full_partition=False, blocked_mutations=None):
         # Check the lease and the analyzed snapshot in the same statement that writes review progress.
         revisions = ", ".join(["(%s, %s, %s)"] * len(group))
         snapshot = tuple(value for row in group for value in (row.id, row.revision, fingerprint(row.content)))
@@ -120,12 +165,18 @@ class MemoryMaintenanceStore:
         else:
             current = f"(SELECT COUNT(*) FROM Memories WHERE scope = 'user' AND owner_id = %s AND {ACTIVE} AND {matches}) = %s"
             args = (seed.owner_id, *snapshot, len(group))
+        block_fields = ", blocked_fingerprint, blocked_mutations" if blocked_mutations is not None else ""
+        block_values = ", %s, %s" if blocked_mutations is not None else ""
+        block_args = (signature, blocked_mutations) if blocked_mutations is not None else ()
+        block_update = (", blocked_fingerprint = VALUES(blocked_fingerprint), blocked_mutations = VALUES(blocked_mutations)"
+                        if blocked_mutations is not None else "")
         async with self.cursor() as (_, cursor):
             await cursor.execute("INSERT INTO MemoryMaintenanceReviews (memory_id, checked_at, reviewed_at, reviewed_revision, "
-                                 "group_fingerprint, actionable) SELECT %s, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), %s, %s, %s "
+                                 f"group_fingerprint, actionable{block_fields}) "
+                                 f"SELECT %s, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), %s, %s, %s{block_values} "
                                  f"WHERE {LEASE_HELD} AND {current} "
                                  "ON DUPLICATE KEY UPDATE checked_at = VALUES(checked_at), reviewed_at = VALUES(reviewed_at), "
                                  "reviewed_revision = VALUES(reviewed_revision), group_fingerprint = VALUES(group_fingerprint), "
-                                 "actionable = VALUES(actionable)",
-                                 (seed.id, seed.revision, signature, actionable, run_id, *args))
+                                 f"actionable = VALUES(actionable){block_update}",
+                                 (seed.id, seed.revision, signature, actionable, *block_args, run_id, *args))
             return cursor.rowcount > 0

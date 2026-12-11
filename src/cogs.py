@@ -19,6 +19,7 @@ from src.Cogs.Utility import Utility
 from src.memory import MemoryService
 from src.memory_embeddings import EmbeddingSettings, MemoryEmbeddings
 from src.memory_maintenance import MemoryMaintenance, MemoryMaintenanceSettings
+from src.memory_maintenance_execute import MemoryMaintenanceExecutor, recovery_days_from_env
 from src.memory_maintenance_journal import MemoryMaintenanceJournal
 from src.memory_maintenance_store import MemoryMaintenanceStore
 from src.memory_store import MemoryStore
@@ -40,7 +41,14 @@ async def add_cogs(bot, conn):
         getLogger("discord.karn.memory.maintenance").warning("Invalid memory maintenance settings")
     else:
         if settings.enabled:
-            maintenance = MemoryMaintenance(MemoryMaintenanceStore(store.cursor), ai.agent.client, settings, embedding)
+            executor = None
+            if settings.auto_apply:
+                try:
+                    executor = MemoryMaintenanceExecutor(store, memory.embeddings, recovery_days=recovery_days_from_env(),
+                                                         allow_automatic=True)
+                except ValueError:
+                    getLogger("discord.karn.memory.maintenance").warning("Invalid memory maintenance recovery retention")
+            maintenance = MemoryMaintenance(MemoryMaintenanceStore(store.cursor), ai.agent.client, settings, embedding, executor)
     await bot.add_cog(SlashHelp(bot))
     await bot.add_cog(ai)
     await bot.add_cog(DailyLoop(bot, conn))

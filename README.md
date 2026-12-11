@@ -191,7 +191,7 @@ Expired entries disappear from reads and are reclaimed on a later successful sav
 
 ### Memory Maintenance
 
-Memory maintenance analyzes personal memories and produces proposals for review. Run the additive migration with a schema account before using diagnostics or enabling the background loop.
+Memory maintenance analyzes personal memories, validates the resulting proposals, and can apply eligible proposals on a schedule. Run the additive analysis migration with a schema account before using diagnostics or enabling the background loop.
 
 ```powershell
 mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/004_memory_maintenance.sql"
@@ -199,11 +199,22 @@ mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/004_memory_ma
 
 The migration creates `MemoryMaintenanceReviews` and `MemoryMaintenanceLease`. Grant the scheduled bot account `SELECT`, `INSERT`, and `UPDATE` on the two maintenance tables. A dedicated diagnostic account needs `SELECT` on `Memories` and `SELECT`, `INSERT`, and `UPDATE` on `MemoryMaintenanceLease`. The analysis code reads authoritative rows and stored embeddings. Ordinary commands use the memory service for writes.
 
-Enable `MEMORY_MAINTENANCE_ENABLED=true` on the bot host to start the scheduled analysis. Its first pass runs when the cog loads, then repeats every 24 hours by default. A time-limited database lease coordinates manual and scheduled runs across processes. The lease uses short statements and leaves the database connection free during inference. Analyze only collections you are authorized to inspect. This workflow sends the selected memory contents, including eligible private personal entries, to the configured OpenAI model.
+The first scheduled pass runs when the cog loads and repeats every 24 hours by default. A time-limited database lease coordinates manual and scheduled runs across processes. The lease leaves the database connection free during inference. This workflow sends the selected memory contents, including eligible private personal entries, to the configured OpenAI model.
+
+| Mode | `MEMORY_MAINTENANCE_ENABLED` | `MEMORY_MAINTENANCE_AUTO_APPLY` |
+|---|---:|---:|
+| Disabled (default) | `false` | Either value |
+| Analysis only | `true` | `false` |
+| Autonomous | `true` | `true` |
+
+Manual diagnostics, confirmed application, inspection, and rollback are available in all three modes.
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `MEMORY_MAINTENANCE_ENABLED` | `false` | Enable the scheduled loop. Manual diagnostics are available independently. |
+| `MEMORY_MAINTENANCE_ENABLED` | `false` | Enable the scheduled loop. |
+| `MEMORY_MAINTENANCE_AUTO_APPLY` | `false` | Allow the scheduled loop to apply eligible personal full-partition proposals. |
+| `MEMORY_MAINTENANCE_MAX_APPLIED_PROPOSALS` | `2` | Successfully applied proposals per run, up to 50. |
+| `MEMORY_MAINTENANCE_MAX_MUTATIONS` | `20` | Actual creates, updates, and retirements per run, up to 1500. |
 | `MEMORY_MAINTENANCE_INTERVAL` | `86400` | Seconds between scheduled runs, from 60 seconds to 30 days. |
 | `MEMORY_MAINTENANCE_MODEL` | Conversation model | Override the model for tool-free Structured Outputs analysis. |
 | `MEMORY_MAINTENANCE_REASONING_EFFORT` | `medium` | Reasoning effort for maintenance requests. |
@@ -216,9 +227,9 @@ Enable `MEMORY_MAINTENANCE_ENABLED=true` on the bot host to start the scheduled 
 
 Scheduled selection cycles through the least recently checked owners and reserves the oldest check slot within each collection. Remaining slots favor unreviewed and revised seeds. Each run considers up to twice the group limit in owners, with up to six seed checks and two groups per scheduled owner. A partition shares an owner, personal scope, disclosure, guild, applicable guild source channel, and exact expiration. The selector skips expired and shared-scope memories.
 
-A partition that fits both full-partition limits goes into one request, regardless of embedding availability. A partition over either limit uses a seed and its highest-scoring direct neighbors, with singleton reviews where suitable neighbors are unavailable. Maintenance reuses compatible stored vectors and makes zero embedding requests.
+A partition that fits both full-partition limits goes into one request, regardless of embedding availability. A partition over either limit uses a seed and its highest-scoring direct neighbors, with singleton reviews where suitable neighbors are unavailable. Analysis reuses compatible stored vectors without requesting embeddings.
 
-Each group has a 12,000-token hard estimated input allowance including the schema, a 6,000-token output ceiling, and up to 60 seconds for one sequential model request. Fingerprints use the sorted candidate IDs and revisions and distinguish full-partition reviews from semantic groups. A matching review skips inference in scheduled runs. Membership or revision changes can earn a new review. The partition and lease must still be current when full-partition progress is written. `actionable` records a validated read-only proposal with suggested changes. The routine log includes counts, failure codes, timings, and token usage.
+Each group has a 12,000-token hard estimated input allowance including the schema, a 6,000-token output ceiling, and up to 60 seconds for one sequential model request. Fingerprints use the sorted candidate IDs and revisions and distinguish full-partition reviews from semantic groups. Scheduled runs skip matching reviews. Autonomous runs revisit matching full-partition reviews marked `actionable` by a read-only run, with a fresh proposal generated and validated in that invocation. Membership or revision changes can earn a new review. The partition and lease must still be current when full-partition progress is written. Routine logs include counts, failure codes, timings, and token usage.
 
 From the repository root on the bot host, use the same `.env` as the bot or supply the corresponding environment variables. This local command prints JSON including complete candidates and revisions. A validated result appears under `proposal`. A rejected result includes `rejected_proposal` when the response parsed and a `diagnostic` with the violated constraint and relevant zero-based operation or conflict indices. JSON syntax errors include the parser location when available.
 
@@ -245,37 +256,9 @@ For a live evaluation, seed a test user's personal memories in a disposable or s
 
 Review the preservation of meaning separately from structural validation. The stored source rows and embeddings should match before and after each analysis.
 
-#### Controlled Execution and Recovery
+#### Execution and Recovery
 
-Install the recovery migration before using `--apply`, `--inspect`, or `--rollback`. Upgrade every Karn process that can write `Memories` before the first application so that ordinary deletions also purge related recovery data.
-
-```powershell
-mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/005_memory_maintenance_journal.sql"
-```
-
-The migration creates `MemoryMaintenanceJournal` for receipts and recovery payloads and `MemoryMaintenanceJournalLinks` for identifier lineage. The bot account needs `SELECT` and `UPDATE` on the journal and `SELECT` and `DELETE` on the links for forgetting and cleanup. An administrative account applying or reversing proposals also needs `INSERT` on both tables and the ordinary `Memories` and review-table grants. A diagnostic account can keep its analysis-only grants.
-
-Use the local CLI from an interactive terminal on the bot host.
-
-```powershell
-python -m src.memory_maintenance_cli --user-id 123456789012345678 --apply
-python -m src.memory_maintenance_cli --inspect PROPOSAL_ID
-python -m src.memory_maintenance_cli --rollback PROPOSAL_ID
-```
-
-`--apply` prints the candidates, expected revisions, proposed operations, unresolved conflicts, and recovery period. Type the printed ID of one current full-partition proposal to confirm it in the same process. The confirmation applies the displayed proposal. The CLI has no proposal-file import. The ordinary `--user-id` command, semantic groups, exact-ID groups, and scheduled analysis are read-only. `--rollback` displays the available receipt and recovery data before requiring the proposal ID again.
-
-Application and rollback each commit their authoritative changes, recovery state, and review tracking together. Ordinary saves, edits, and deletes share an owner-scoped write lock with the executor. A full-partition apply checks the current complete set of IDs and revisions under that lock. New, deleted, expired, edited, or moved entries invalidate the snapshot. Keeps preserve their current revision and embeddings. Retirements remove active rows. Replacement rows inherit the source partition, including the exact original expiration and applicable guild-source metadata. Embedding synchronization runs after commit, with backfill available as usual.
-
-`MEMORY_MAINTENANCE_RECOVERY_DAYS` defaults to 30 and accepts 1 through 365. Each payload expires at the earlier of the recovery deadline and the original memory expiration. The memory cog purges up to 100 expired payloads and their lineage links at startup and each hour, independently of the analysis scheduler. Expired payloads are unavailable immediately. A compact receipt remains for outcome verification and idempotency. Rollback restores original IDs with higher revisions and clears the affected partition's review progress.
-
-Rollback is rejected when a surviving source or replacement has changed, disappeared, or expired, an original ID is already in use, restoration violates the quota or exact-content uniqueness, or a later maintenance proposal touched the linked IDs. An eligible receipt means the recovery data is available. The transaction still checks whether those records can safely be restored.
-
-Deleting an active personal memory through a conversation or the memory command removes the related recovery payloads and links in the same transaction. The links track explicit sources and replacements across batches. This is identifier-based forgetting. Other active memories that independently contain similar facts and copies in external logs, old backups, or exported diagnostics follow their own lifecycles. Treat local previews and journal output as private.
-
-On a lost commit acknowledgment or interruption, use `--inspect` with the displayed proposal ID. The persisted receipt can confirm the outcome. An unresolved outcome calls for inspection of the current records before any fresh analysis and approval.
-
-On staging, preview a small full partition containing a duplicate or bundled entry. Apply it, inspect the receipt, and compare conversational search and revisions before and after rollback. On a separate fixture, delete a surviving replacement and verify that inspection shows the recovery data is gone and rollback is rejected.
+Apply migrations through `006` before enabling autonomous execution or using the upgraded rollback command. The [memory maintenance operator guide](docs/memory_maintenance.md) covers database grants, the staged rollout, and the existing `--apply`, `--inspect`, and `--rollback` commands.
 
 ### Item Rating
 Karn will search through all messages to detect the usage of both `++` and `--`, which will upvote or downvote, respectively, a specified word or phrase. For example, the message `I love coffee++` will add an upvote for "coffee". Multiple votes can be sent within the same message. For example, the message `I love coffee++ but I hate tea--` will add an upvote for "coffee" and a downvote for "tea". To submit a vote for a mutli-word phrase, simply enclose the phrase with parentheses. For example, the message `I don't trust (Google products)--` will add a downvote for "Google products". Scores for individual items can be viewed with the `$show` command.

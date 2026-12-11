@@ -231,6 +231,12 @@ def validate_proposal(proposal, group):
     return {"operations": normalized, "unresolved_conflicts": conflicts}
 
 
+def proposed_mutations(proposal, rows):
+    contents = {str(row.id): row.content for row in rows}
+    return [op for op in proposal["operations"] if op["action"] in MUTATIONS
+            and (op["action"] != "update" or op["content"] != contents[op["memory_id"]])]
+
+
 def validate_storage(proposal, group, inventory):
     operations = proposal["operations"]
     if not any(operation["action"] in MUTATIONS for operation in operations):

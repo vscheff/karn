@@ -1,4 +1,4 @@
-from asyncio import CancelledError, timeout, to_thread
+from asyncio import CancelledError, Timeout, timeout, to_thread
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from json import dumps
@@ -12,8 +12,8 @@ from uuid import UUID, uuid4
 from openai import APIError, APITimeoutError, RateLimitError
 
 from src.LLM.context import ENCODING, MODEL
-from src.LLM.memory_maintenance import MAINTENANCE_INSTRUCTIONS, MUTATIONS, ProposalError, parse_proposal, \
-                                        proposal_schema, validate_proposal, validate_storage
+from src.LLM.memory_maintenance import MAINTENANCE_INSTRUCTIONS, MAX_OPERATIONS, ProposalError, parse_proposal, \
+                                        proposal_schema, proposed_mutations, validate_proposal, validate_storage
 from src.LLM.native_tools import env_enabled
 from src.LLM.session import LUNA_REASONING_LEVELS, TokenUsage
 from src.memory import MAX_ID, MemoryOperationError, iso_utc, utc_now
@@ -31,6 +31,9 @@ GROUP_SIZE_LIMIT = 15
 # The structured schema uses six candidate-ID enums and four action values within a 1,000-value limit.
 FULL_PARTITION_SIZE_LIMIT = (1000 - 4) // 6
 REVIEW_VERSION = 1
+MAX_GROUPS_LIMIT = 50
+EXECUTION_HALTS = frozenset(("authority_unavailable", "lease_lost", "lease_unverified", "commit_uncertain",
+                             "recovery_unavailable", "MAINTENANCE_SCHEMA_REQUIRED"))
 logger = getLogger("discord.karn.memory.maintenance")
 
 
@@ -46,6 +49,9 @@ class MemoryMaintenanceSettings:
     timeout: float = 300
     max_full_partition_size: int = 50
     max_full_partition_tokens: int = 8_000
+    auto_apply: bool = False
+    max_applied_proposals: int = 2
+    max_mutations: int = 20
 
     def __post_init__(self):
         if not isfinite(self.interval) or not 60 <= self.interval <= 30 * 86_400:
@@ -54,8 +60,8 @@ class MemoryMaintenanceSettings:
             raise ValueError("MEMORY_MAINTENANCE_MODEL must be an OpenAI model ID")
         if self.reasoning_effort not in LUNA_REASONING_LEVELS:
             raise ValueError("MEMORY_MAINTENANCE_REASONING_EFFORT is unsupported")
-        if type(self.max_groups) is not int or not 1 <= self.max_groups <= 50:
-            raise ValueError("MEMORY_MAINTENANCE_MAX_GROUPS must be between 1 and 50")
+        if type(self.max_groups) is not int or not 1 <= self.max_groups <= MAX_GROUPS_LIMIT:
+            raise ValueError(f"MEMORY_MAINTENANCE_MAX_GROUPS must be between 1 and {MAX_GROUPS_LIMIT}")
         if type(self.max_group_size) is not int or not 1 <= self.max_group_size <= GROUP_SIZE_LIMIT:
             raise ValueError(f"MEMORY_MAINTENANCE_MAX_GROUP_SIZE must be between 1 and {GROUP_SIZE_LIMIT}")
         if not isfinite(self.min_similarity) or not 0 <= self.min_similarity <= 1:
@@ -66,11 +72,25 @@ class MemoryMaintenanceSettings:
             raise ValueError(f"MEMORY_MAINTENANCE_MAX_FULL_PARTITION_SIZE must be between 1 and {FULL_PARTITION_SIZE_LIMIT}")
         if type(self.max_full_partition_tokens) is not int or not 1 <= self.max_full_partition_tokens <= MAX_INPUT_TOKENS:
             raise ValueError(f"MEMORY_MAINTENANCE_MAX_FULL_PARTITION_TOKENS must be between 1 and {MAX_INPUT_TOKENS}")
+        if type(self.auto_apply) is not bool:
+            raise ValueError("MEMORY_MAINTENANCE_AUTO_APPLY must be true or false")
+        if type(self.max_applied_proposals) is not int or not 1 <= self.max_applied_proposals <= MAX_GROUPS_LIMIT:
+            raise ValueError(f"MEMORY_MAINTENANCE_MAX_APPLIED_PROPOSALS must be between 1 and {MAX_GROUPS_LIMIT}")
+        limit = MAX_GROUPS_LIMIT * MAX_OPERATIONS
+        if type(self.max_mutations) is not int or not 1 <= self.max_mutations <= limit:
+            raise ValueError(f"MEMORY_MAINTENANCE_MAX_MUTATIONS must be between 1 and {limit}")
+
+    @property
+    def mode(self):
+        if not self.enabled:
+            return "disabled"
+        return "autonomous" if self.auto_apply else "analysis_only"
 
     @classmethod
     def from_env(cls):
         defaults = cls()
         enabled = "MEMORY_MAINTENANCE_ENABLED"
+        auto_apply = "MEMORY_MAINTENANCE_AUTO_APPLY"
         return cls(enabled=bool(getenv(enabled)) and env_enabled(enabled),
                    interval=float(getenv("MEMORY_MAINTENANCE_INTERVAL") or defaults.interval),
                    model=getenv("MEMORY_MAINTENANCE_MODEL") or defaults.model,
@@ -80,7 +100,10 @@ class MemoryMaintenanceSettings:
                    min_similarity=float(getenv("MEMORY_MAINTENANCE_MIN_SIMILARITY") or defaults.min_similarity),
                    timeout=float(getenv("MEMORY_MAINTENANCE_TIMEOUT") or defaults.timeout),
                    max_full_partition_size=int(getenv("MEMORY_MAINTENANCE_MAX_FULL_PARTITION_SIZE") or defaults.max_full_partition_size),
-                   max_full_partition_tokens=int(getenv("MEMORY_MAINTENANCE_MAX_FULL_PARTITION_TOKENS") or defaults.max_full_partition_tokens))
+                   max_full_partition_tokens=int(getenv("MEMORY_MAINTENANCE_MAX_FULL_PARTITION_TOKENS") or defaults.max_full_partition_tokens),
+                   auto_apply=bool(getenv(auto_apply)) and env_enabled(auto_apply),
+                   max_applied_proposals=int(getenv("MEMORY_MAINTENANCE_MAX_APPLIED_PROPOSALS") or defaults.max_applied_proposals),
+                   max_mutations=int(getenv("MEMORY_MAINTENANCE_MAX_MUTATIONS") or defaults.max_mutations))
 
 
 @dataclass
@@ -95,10 +118,18 @@ class MaintenanceRun:
     seconds: float = 0
     analyses: list = field(default_factory=list, repr=False)
     previews: dict = field(default_factory=dict, repr=False)
+    mode: str = "disabled"
+    timer: Timeout | None = field(default=None, init=False, repr=False, compare=False)
+    execution_outcomes: Counter = field(default_factory=Counter)
+    applied_operations: Counter = field(default_factory=Counter)
+    applied_proposals: list = field(default_factory=list)
+    embedding_sync: Counter = field(default_factory=Counter)
 
     def summary(self):
-        return {"run_id": self.run_id, "trigger": self.trigger, "status": self.status, "seconds": round(self.seconds, 3),
+        return {"run_id": self.run_id, "trigger": self.trigger, "mode": self.mode, "status": self.status, "seconds": round(self.seconds, 3),
                 "counts": dict(self.counts), "outcomes": dict(self.outcomes), "operations": dict(self.operations),
+                "execution_outcomes": dict(self.execution_outcomes), "applied_operations": dict(self.applied_operations),
+                "applied_proposals": list(self.applied_proposals), "embedding_sync": dict(self.embedding_sync),
                 "usage": asdict(self.usage)}
 
 
@@ -119,6 +150,7 @@ class MaintenancePreview:
     run_id: UUID
     group: MaintenanceGroup = field(repr=False)
     proposal_json: str = field(repr=False)
+    trigger: str = "manual"
 
 
 def review_signature(rows, *, full_partition):
@@ -229,16 +261,17 @@ def model_text(response):
 
 
 class MemoryMaintenance:
-    def __init__(self, store, client, settings, embedding):
+    def __init__(self, store, client, settings, embedding, executor=None):
         self.store = store
         self.client = client
         self.settings = settings
         self.embedding = embedding
+        self.executor = executor
 
     async def run(self, *, owner_id=None, memory_ids=()):
         manual = owner_id is not None
         run_id = uuid4()
-        report = MaintenanceRun(run_id.hex, "manual" if manual else "scheduled")
+        report = MaintenanceRun(run_id.hex, "manual" if manual else "scheduled", mode=self.settings.mode)
         started = monotonic()
         lease_attempted = False
         try:
@@ -249,10 +282,15 @@ class MemoryMaintenance:
                                      or any(type(value) is not int or not 1 <= value <= MAX_ID for value in memory_ids)
                                      or len(set(memory_ids)) != len(memory_ids)))):
                 report.status = "invalid_selection"
+            elif not manual and report.mode == "autonomous" and (self.executor is None or not self.executor.allow_automatic):
+                report.status = "authority_unavailable"
             else:
-                async with timeout(self.settings.timeout):
+                async with timeout(self.settings.timeout) as timer:
+                    report.timer = timer
                     lease_attempted = True
                     if await self.store.acquire(run_id.bytes, ceil(self.settings.timeout) + 30):
+                        if not manual and report.mode == "autonomous":
+                            await self.store.execution_ready()
                         await self.review_collections(report, run_id.bytes, started + self.settings.timeout, owner_id, memory_ids)
                     else:
                         lease_attempted = False
@@ -265,6 +303,7 @@ class MemoryMaintenance:
         except MemoryOperationError as error:
             report.status = error.code
         finally:
+            report.timer = None
             if lease_attempted:
                 try:
                     async with timeout(3):
@@ -280,6 +319,8 @@ class MemoryMaintenance:
         owners = [owner_id] if manual else await self.store.owners(self.settings.max_groups * 2)
         report.counts["owners_selected"] = len(owners)
         for owner in owners:
+            if report.status != "completed":
+                break
             if report.counts["selected"] >= self.settings.max_groups:
                 report.outcomes["group_limit"] += 1
                 break
@@ -289,7 +330,9 @@ class MemoryMaintenance:
                 report.outcomes[error.code] += 1
 
     async def review_owner(self, report, run_id, deadline, owner_id, manual, memory_ids):
-        entries = await self.store.collection(owner_id, self.embedding, progress=not manual, memory_ids=memory_ids)
+        autonomous = not manual and report.mode == "autonomous"
+        entries = await self.store.collection(owner_id, self.embedding, progress=not manual, memory_ids=memory_ids,
+                                              execution=autonomous)
         report.counts["owners_considered"] += 1
         if len(entries) > PERSONAL_LIMIT:
             report.outcomes["collection_limit"] += 1
@@ -314,13 +357,17 @@ class MemoryMaintenance:
         vectors = await to_thread(decode_collection, entries, self.embedding.dimensions) if self.embedding.enabled else {}
         report.counts["compatible_vectors"] += len(vectors)
         reviewed = {entry.group_fingerprint for entry in entries if entry.group_fingerprint is not None}
+        pending = {entry.group_fingerprint for entry in entries if entry.actionable}
+        blocks = {entry.blocked_fingerprint: entry.blocked_mutations for entry in entries
+                  if entry.blocked_fingerprint is not None}
         covered = set()
         full_partition_attempts = {}
         budget = self.settings.max_groups if manual else GROUPS_PER_OWNER
         scan_limit = budget * 3 if manual else SEEDS_PER_OWNER
         selected = scanned = 0
         for entry in ordered_seeds(entries):
-            if scanned >= scan_limit or selected >= budget or report.counts["selected"] >= self.settings.max_groups:
+            if (report.status != "completed" or scanned >= scan_limit or selected >= budget
+                    or report.counts["selected"] >= self.settings.max_groups):
                 break
             seed = entry.memory
             key = partition(seed)
@@ -332,12 +379,6 @@ class MemoryMaintenance:
                 report.outcomes["overlap"] += 1
                 continue
             report.counts["seeds_considered"] += 1
-            if not manual:
-                try:
-                    await self.store.checked(seed, run_id)
-                except MemoryOperationError as error:
-                    report.outcomes[error.code] += 1
-                    continue
             group = None
             if key not in full_partition_attempts:
                 if len(partitions[key]) <= self.settings.max_full_partition_size:
@@ -347,7 +388,26 @@ class MemoryMaintenance:
             if group is None:
                 rows = await to_thread(nearest, seed, partitions[key], vectors, self.settings)
                 group = await to_thread(build_group, rows)
-            if group is not None and group.signature in reviewed:
+            signature = group.signature if group is not None else None
+            executable = autonomous and group is not None and group.full_partition
+            blocker = None
+            if executable and signature in blocks:
+                mutations = blocks[signature]
+                if mutations is None:
+                    blocker = "rollback_suppressed"
+                elif mutations > self.settings.max_mutations:
+                    blocker = "oversized_unchanged"
+            unchanged = signature in reviewed and (not executable or signature not in pending)
+            if executable and not blocker and not unchanged and (limit := self.execution_limit(report, 1)):
+                # Leave an unexamined partition's check time alone so it can lead the next run.
+                report.execution_outcomes[limit] += 1
+                continue
+            if not manual and (not executable or blocker or unchanged) and not await self.note_checked(report, run_id, seed):
+                continue
+            if blocker:
+                report.execution_outcomes[blocker] += 1
+                continue
+            if unchanged:
                 report.outcomes["unchanged"] += 1
                 continue
             if group is not None:
@@ -356,6 +416,14 @@ class MemoryMaintenance:
                       "revised" if entry.reviewed_revision != seed.revision else "related_group_changed")
             selected += 1
             await self.analyze(report, run_id, deadline, seed, group, reason, manual=manual)
+
+    async def note_checked(self, report, run_id, seed):
+        try:
+            await self.store.checked(seed, run_id)
+        except MemoryOperationError as error:
+            report.outcomes[error.code] += 1
+            return False
+        return True
 
     async def analyze(self, report, run_id, deadline, seed, group, reason, *, manual):
         started = monotonic()
@@ -389,12 +457,10 @@ class MemoryMaintenance:
                 raise ProposalError("stale", "The candidate snapshot changed during inference.")
             validate_storage(validated, group.rows, current)
             actions = Counter(operation["action"] for operation in validated["operations"])
-            actionable = bool(MUTATIONS.intersection(actions))
+            mutations = len(proposed_mutations(validated, group.rows))
+            actionable = mutations > 0
             if not manual:
-                if not await self.store.reviewed(seed, group.rows, group.signature, actionable, run_id,
-                                                 full_partition=group.full_partition):
-                    raise ProposalError("stale", "The lease or candidate snapshot changed before review progress was recorded.")
-                report.counts["reviews_recorded"] += 1
+                await self.complete_review(report, run_id, deadline, seed, group, validated, mutations)
             report.operations.update(actions)
             report.counts["conflicts"] += len(validated["unresolved_conflicts"])
             report.counts["actionable"] += int(actionable)
@@ -413,6 +479,8 @@ class MemoryMaintenance:
         except MemoryOperationError as failure:
             error = failure.code
 
+        if error and not manual and report.mode == "autonomous" and group is not None and group.full_partition:
+            await self.note_checked(report, run_id, seed)
         report.outcomes[error or "valid"] += 1
         if manual:
             selection = ("exact" if reason == "manual_group" else "full_partition" if group and group.full_partition else
@@ -436,3 +504,58 @@ class MemoryMaintenance:
             if diagnostic is not None:
                 detail["diagnostic"] = diagnostic
             report.analyses.append(detail)
+
+    def execution_limit(self, report, mutations):
+        if mutations > self.settings.max_mutations:
+            return "oversized"
+        if len(report.applied_proposals) >= self.settings.max_applied_proposals:
+            return "proposal_limit"
+        if mutations > self.settings.max_mutations - sum(report.applied_operations.values()):
+            return "mutation_limit"
+        return None
+
+    async def complete_review(self, report, run_id, deadline, seed, group, proposal, mutations):
+        options = {"full_partition": group.full_partition}
+        if report.mode == "autonomous" and mutations:
+            if not group.full_partition:
+                report.execution_outcomes["policy_ineligible"] += 1
+            elif limit := self.execution_limit(report, mutations):
+                report.execution_outcomes[limit] += 1
+                if limit != "oversized":
+                    return
+                logger.info("Memory maintenance oversized run=%s mutations=%d limit=%d",
+                            report.run_id, mutations, self.settings.max_mutations)
+                seed = group.rows[0]
+                options["blocked_mutations"] = mutations
+            else:
+                await self.apply_current(report, run_id, deadline, seed, group, proposal)
+                return
+        if not await self.store.reviewed(seed, group.rows, group.signature, mutations > 0, run_id, **options):
+            raise ProposalError("stale", "The lease or candidate snapshot changed before review progress was recorded.")
+        report.counts["reviews_recorded"] += 1
+
+    async def apply_current(self, report, run_id, deadline, seed, group, proposal):
+        preview = MaintenancePreview(uuid4(), UUID(bytes=run_id), group, dumps(proposal, ensure_ascii=False), trigger="scheduled")
+        timer = report.timer
+        when = timer.when()
+        # Let an admitted transaction settle atomically. The executor checks admission again under lock
+        # and uses the deadline for post-commit embedding work.
+        timer.reschedule(None)
+        try:
+            remaining = self.settings.max_mutations - sum(report.applied_operations.values())
+            result = await self.executor.apply_scheduled(preview, deadline=deadline, mutations_left=remaining)
+        finally:
+            timer.reschedule(when)
+        outcome = result["status"]
+        report.execution_outcomes[outcome] += 1
+        if outcome == "applied" or result.get("commit_confirmed"):
+            report.applied_proposals.append(preview.proposal_id.hex)
+            report.applied_operations.update(result["operations"])
+            report.embedding_sync.update(result.get("embeddings", {}))
+            report.counts["reviews_recorded"] += 1
+        if outcome in EXECUTION_HALTS:
+            report.status = outcome
+        elif outcome == "execution_deadline" or deadline <= monotonic():
+            report.status = "run_timeout"
+        elif outcome not in ("applied", "already_applied", "mutation_limit"):
+            await self.note_checked(report, run_id, seed)
