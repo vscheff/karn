@@ -8,6 +8,7 @@ from os import environ
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 from httpx2 import AsyncClient, MockTransport, Request, Response
 from openai import AsyncOpenAI, RateLimitError
@@ -198,6 +199,26 @@ class ProposalTests(TestCase):
         args, settings = analyze.await_args.args
         self.assertEqual((args.user_id, args.memory_ids, settings.enabled), (11, [1, 2], False))
         self.assertEqual(loads(output.getvalue())["trigger"], "manual")
+
+    def test_cli_applies_only_the_preview_confirmed_in_this_process(self):
+        proposal_id = uuid4().hex
+        approved = object()
+        report = MaintenanceRun(uuid4().hex, "manual")
+        report.previews[proposal_id] = approved
+        report.analyses.append({"status": "current", "proposal_id": proposal_id})
+        request = AsyncMock(return_value=report)
+        executor = AsyncMock(return_value={"status": "applied"})
+        output = StringIO()
+        with (patch("src.memory_maintenance_cli.load_dotenv"), patch.dict(environ, {}, clear=True), redirect_stdout(output),
+              patch("src.memory_maintenance_cli.sys.stdin.isatty", return_value=True),
+              patch("src.memory_maintenance_cli.analyze", request), patch("src.memory_maintenance_cli.execute", executor),
+              patch("builtins.input", side_effect=["different-proposal", proposal_id])):
+            self.assertEqual(main(["--user-id", "11", "--apply"]), 1)
+            executor.assert_not_awaited()
+            self.assertEqual(main(["--user-id", "11", "--apply"]), 0)
+        self.assertEqual(request.await_count, 2)
+        executor.assert_awaited_once_with(preview=approved, recovery_days=30)
+        self.assertIn(proposal_id, output.getvalue())
 
     def test_parse_failures_report_the_constraint_without_raw_response_text(self):
         with self.assertRaisesRegex(ProposalError, "duplicate_json_key") as failure:

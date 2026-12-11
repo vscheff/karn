@@ -28,6 +28,7 @@ Use only the supplied memory IDs and their revisions. For each change, give a co
 An update supplies complete replacement content. A create proposes a split
 or replacement using a new_ identifier and its source memory IDs. A retirement must cite surviving memory IDs or
 proposal-local replacements that cover its useful information. Keep actions are optional for unchanged entries.
+Prefer updating an existing ID when it can hold a meaningful revision. Keep its wording when only cosmetic changes are available.
 Return empty arrays when there are no changes or conflicts to report. Prefer keeping knowledge intact under uncertainty.
 """
 

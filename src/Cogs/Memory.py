@@ -91,10 +91,11 @@ def display_row(row, *, full=False):
 
 
 class Memory(Cog):
-    def __init__(self, service, discord_settings, maintenance=None):
+    def __init__(self, service, discord_settings, maintenance=None, recovery=None):
         self.service = service
         self.discord_settings = discord_settings
         self.maintenance = maintenance
+        self.recovery = recovery
 
     async def cog_load(self):
         if self.service.embeddings is not None and self.service.embeddings.enabled:
@@ -102,14 +103,17 @@ class Memory(Cog):
         if self.maintenance is not None and self.maintenance.settings.enabled:
             self.maintenance_analysis.change_interval(seconds=self.maintenance.settings.interval)
             self.maintenance_analysis.start()
+        if self.recovery is not None:
+            self.purge_recovery.start()
 
     async def cog_unload(self):
         self.backfill_embeddings.cancel()
-        task = self.maintenance_analysis.get_task()
-        if task is not None and not task.done():
-            self.maintenance_analysis.cancel()
-            with suppress(CancelledError):
-                await task
+        for loop in (self.maintenance_analysis, self.purge_recovery):
+            task = loop.get_task()
+            if task is not None and not task.done():
+                loop.cancel()
+                with suppress(CancelledError):
+                    await task
 
     @tasks.loop(seconds=BACKFILL_INTERVAL_SECONDS)
     async def backfill_embeddings(self):
@@ -122,6 +126,13 @@ class Memory(Cog):
     @maintenance_analysis.error
     async def maintenance_error(self, error):
         logger.warning("Memory maintenance task stopped with %s", type(error).__name__)
+
+    @tasks.loop(hours=1, reconnect=False)
+    async def purge_recovery(self):
+        try:
+            await self.recovery.cleanup()
+        except MemoryOperationError as error:
+            logger.warning("Memory maintenance recovery cleanup outcome=%s", error.code)
 
     @hybrid_command(help=MEMORY_HELP, brief="Manage persistent memories")
     async def memory(self, ctx, *, request: str = "list"):

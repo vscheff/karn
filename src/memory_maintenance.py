@@ -7,7 +7,7 @@ from math import ceil, isfinite
 from os import getenv
 from re import fullmatch
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from openai import APIError, APITimeoutError, RateLimitError
 
@@ -94,6 +94,7 @@ class MaintenanceRun:
     usage: TokenUsage = field(default_factory=TokenUsage)
     seconds: float = 0
     analyses: list = field(default_factory=list, repr=False)
+    previews: dict = field(default_factory=dict, repr=False)
 
     def summary(self):
         return {"run_id": self.run_id, "trigger": self.trigger, "status": self.status, "seconds": round(self.seconds, 3),
@@ -110,6 +111,19 @@ class MaintenanceGroup:
     input_tokens: int
     signature: bytes
     full_partition: bool
+
+
+@dataclass(frozen=True)
+class MaintenancePreview:
+    proposal_id: UUID
+    run_id: UUID
+    group: MaintenanceGroup = field(repr=False)
+    proposal_json: str = field(repr=False)
+
+
+def review_signature(rows, *, full_partition):
+    revisions = sorted((row.id, row.revision) for row in rows)
+    return fingerprint(dumps([REVIEW_VERSION, "full_partition", revisions] if full_partition else [REVIEW_VERSION, revisions]))
 
 
 def eligible(row, owner_id, now):
@@ -174,9 +188,7 @@ def build_group(rows, *, exact=False, full_partition_tokens=None):
         input_tokens = len(ENCODING.encode(MAINTENANCE_INSTRUCTIONS + body + dumps(schema, separators=(",", ":")),
                                            disallowed_special=())) + 128
         if input_tokens <= limit:
-            revisions = [(row.id, row.revision) for row in group]
-            signature = fingerprint(dumps([REVIEW_VERSION, "full_partition", revisions] if full_partition else
-                                          [REVIEW_VERSION, revisions]))
+            signature = review_signature(group, full_partition=full_partition)
             return MaintenanceGroup(group, records, body, schema, input_tokens, signature, full_partition)
         if exact or full_partition:
             break
@@ -414,8 +426,13 @@ class MemoryMaintenance:
             if parsed:
                 if error is None:
                     detail["proposal"] = validated
+                    if group.full_partition:
+                        preview = MaintenancePreview(uuid4(), UUID(bytes=run_id), group, dumps(validated, ensure_ascii=False))
+                        detail["proposal_id"] = preview.proposal_id.hex
+                        report.previews[preview.proposal_id.hex] = preview
                 else:
                     detail["rejected_proposal"] = proposal
+            detail["execution_eligible"] = "proposal_id" in detail
             if diagnostic is not None:
                 detail["diagnostic"] = diagnostic
             report.analyses.append(detail)

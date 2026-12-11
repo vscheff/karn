@@ -16,6 +16,7 @@ MIGRATION = Path(__file__).resolve().parents[1] / "setup" / "migrations" / "001_
 EMBEDDING_MIGRATION = MIGRATION.with_name("003_memory_embeddings.sql")
 FIELDS = ("id, scope, owner_id, disclosure, guild_id, content, source_guild_id, source_channel_id, "
           "source_message_id, source_direct, created_at, updated_at, expires_at, revision")
+RECORD_FIELDS = tuple(FIELDS.split(", "))
 ACTIVE = "(expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
 EMBEDDING_FIELDS = "embedding, embedding_model, embedding_dimensions, embedding_fingerprint"
 CURRENT_EMBEDDING = ("(embedding IS NOT NULL AND embedding_model <=> %s AND embedding_dimensions <=> %s "
@@ -66,6 +67,40 @@ def duplicate():
     return MemoryOperationError("MEMORY_DUPLICATE", "That content already exists with the selected scope and disclosure.")
 
 
+async def commit_write(conn):
+    try:
+        await conn.commit()
+    except (Error, OSError):
+        raise write_uncertain() from None
+
+
+async def insert_row(cursor, record, *, actor_id, original=None):
+    row_id, created_by, updated_by, created_at, revision = (
+        (None, actor_id, actor_id, None, 1) if original is None else
+        (original["id"], original["created_by"], original["updated_by"], original["created_at"], original["revision"] + 1)
+    )
+    try:
+        await cursor.execute("INSERT INTO Memories (id, scope, owner_id, disclosure, guild_id, content, fingerprint, "
+                             "source_guild_id, source_channel_id, source_message_id, source_direct, "
+                             "created_by, updated_by, created_at, updated_at, expires_at, revision) "
+                             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                             "COALESCE(%s, UTC_TIMESTAMP(6)), UTC_TIMESTAMP(6), %s, %s)",
+                             (row_id, record.scope, record.owner_id, record.disclosure, record.guild_id, record.content,
+                              fingerprint(record.content), *record.provenance, created_by, updated_by, created_at,
+                              record.expires_at, revision))
+    except Error as error:
+        if error.errno == ER_DUP_ENTRY:
+            raise duplicate() from None
+        raise
+    return cursor.lastrowid
+
+
+async def delete_row(cursor, row_id, revision):
+    await cursor.execute(f"DELETE FROM Memories WHERE id = %s AND revision = %s AND {ACTIVE}", (row_id, revision))
+    if cursor.rowcount != 1:
+        raise changed_memory()
+
+
 class MemoryStore:
     def __init__(self, connection_factory=connect_memory, *, namespace=SQL_CONN_PARAMS["database"]):
         self.connect = connection_factory
@@ -85,6 +120,33 @@ class MemoryStore:
             if conn is not None:
                 with suppress(Error, OSError):
                     await conn.close()
+
+    @asynccontextmanager
+    async def write_transaction(self, scope, owner_id, *, isolation="READ COMMITTED"):
+        lock_scope = f"{self.namespace}:{scope}:{owner_id}"
+        lock_key = "karn-memory:" + fingerprint(lock_scope).hex()[:48]
+        async with self.cursor() as (conn, cursor):
+            # This dedicated connection releases the named lock after commit, rollback, or cancellation.
+            await cursor.execute("SELECT GET_LOCK(%s, 2) AS acquired", (lock_key,))
+            if (await cursor.fetchone())["acquired"] != 1:
+                raise MemoryOperationError("MEMORY_BUSY", "This memory scope is busy. Try again shortly.")
+            await conn.start_transaction(isolation_level=isolation)
+            try:
+                yield conn, cursor
+            finally:
+                if conn.in_transaction:
+                    with suppress(Error, OSError):
+                        await conn.rollback()
+
+    @staticmethod
+    async def embedding_columns_available(cursor):
+        try:
+            await cursor.execute(f"SELECT {EMBEDDING_FIELDS} FROM Memories LIMIT 0")
+        except Error as error:
+            if error.errno != ER_BAD_FIELD_ERROR:
+                raise
+            return False
+        return True
 
     async def initialize(self):
         async with self.cursor() as (_, cursor):
@@ -206,15 +268,7 @@ class MemoryStore:
 
     async def create(self, access, plan):
         digest = fingerprint(plan.content)
-        lock_scope = f"{self.namespace}:{plan.scope}:{plan.owner_id}"
-        lock_key = "karn-memory:" + fingerprint(lock_scope).hex()[:48]
-        async with self.cursor() as (conn, cursor):
-            # The lock spans the quota check and commit across all cooperating Karn processes.
-            # Closing this dedicated connection releases it, including after rollback or cancellation.
-            await cursor.execute("SELECT GET_LOCK(%s, 2) AS acquired", (lock_key,))
-            if (await cursor.fetchone())["acquired"] != 1:
-                raise MemoryOperationError("MEMORY_BUSY", "This memory scope is busy. Try again shortly.")
-            await conn.start_transaction(isolation_level="READ COMMITTED")
+        async with self.write_transaction(plan.scope, plan.owner_id) as (conn, cursor):
             await cursor.execute("DELETE FROM Memories WHERE scope = %s AND owner_id = %s AND expires_at <= UTC_TIMESTAMP(6)",
                                  (plan.scope, plan.owner_id))
             await cursor.execute(f"SELECT {FIELDS} FROM Memories WHERE scope = %s AND owner_id = %s "
@@ -230,23 +284,8 @@ class MemoryStore:
                                  (plan.scope, plan.owner_id))
             if (await cursor.fetchone())["quantity"] >= STORAGE_LIMITS[plan.scope]:
                 raise MemoryOperationError("MEMORY_LIMIT_REACHED", "This memory scope is full. Remove an entry or wait for it to expire.")
-            try:
-                await cursor.execute("INSERT INTO Memories (scope, owner_id, disclosure, guild_id, content, fingerprint, "
-                                     "source_guild_id, source_channel_id, source_message_id, source_direct, "
-                                     "created_by, updated_by, created_at, updated_at, expires_at) "
-                                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
-                                     "UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), %s)",
-                                     (plan.scope, plan.owner_id, plan.disclosure, plan.guild_id, plan.content, digest,
-                                      *plan.provenance, access.user_id, access.user_id, plan.expires_at))
-            except Error as error:
-                if error.errno == ER_DUP_ENTRY:
-                    raise duplicate() from None
-                raise
-            row_id = cursor.lastrowid
-            try:
-                await conn.commit()
-            except (Error, OSError):
-                raise write_uncertain() from None
+            row_id = await insert_row(cursor, plan, actor_id=access.user_id)
+            await commit_write(conn)
         return row_id, 1, plan.expires_at, True
 
     async def update(self, plan):
@@ -254,32 +293,34 @@ class MemoryStore:
         if (plan.content, plan.disclosure, plan.expires_at, plan.provenance) == (before.content, before.disclosure,
                                                                               before.expires_at, before.provenance):
             return False
-        clear_embedding = (", embedding = NULL, embedding_model = NULL, embedding_dimensions = NULL, "
-                           "embedding_fingerprint = NULL" if self.has_embeddings and plan.content != before.content else "")
-        async with self.cursor() as (_, cursor):
-            try:
-                await cursor.execute("UPDATE Memories SET disclosure = %s, guild_id = %s, content = %s, fingerprint = %s, "
-                                     "source_guild_id = %s, source_channel_id = %s, source_message_id = %s, source_direct = %s, "
-                                     "updated_by = %s, updated_at = UTC_TIMESTAMP(6), expires_at = %s, revision = revision + 1"
-                                     f"{clear_embedding} WHERE id = %s AND revision = %s AND {ACTIVE}",
-                                     (plan.disclosure, plan.guild_id, plan.content, fingerprint(plan.content), *plan.provenance,
-                                      plan.requester[0], plan.expires_at, before.id, before.revision))
-            except Error as error:
-                if error.errno == ER_DUP_ENTRY:
-                    raise duplicate() from None
-                raise write_uncertain() from None
-            except OSError:
-                raise write_uncertain() from None
-            if cursor.rowcount != 1:
-                raise changed_memory()
+        async with self.write_transaction(before.scope, before.owner_id) as (conn, cursor):
+            await self.update_row(cursor, before, plan, actor_id=plan.requester[0])
+            await commit_write(conn)
         return True
 
+    async def update_row(self, cursor, before, record, *, actor_id):
+        clear_embedding = (", embedding = NULL, embedding_model = NULL, embedding_dimensions = NULL, "
+                           "embedding_fingerprint = NULL" if self.has_embeddings and record.content != before.content else "")
+        try:
+            await cursor.execute("UPDATE Memories SET disclosure = %s, guild_id = %s, content = %s, fingerprint = %s, "
+                                 "source_guild_id = %s, source_channel_id = %s, source_message_id = %s, source_direct = %s, "
+                                 "updated_by = %s, updated_at = UTC_TIMESTAMP(6), expires_at = %s, revision = revision + 1"
+                                 f"{clear_embedding} WHERE id = %s AND revision = %s AND {ACTIVE}",
+                                 (record.disclosure, record.guild_id, record.content, fingerprint(record.content), *record.provenance,
+                                  actor_id, record.expires_at, before.id, before.revision))
+        except Error as error:
+            if error.errno == ER_DUP_ENTRY:
+                raise duplicate() from None
+            raise
+        if cursor.rowcount != 1:
+            raise changed_memory()
+
     async def delete(self, plan):
-        async with self.cursor() as (_, cursor):
-            try:
-                await cursor.execute(f"DELETE FROM Memories WHERE id = %s AND revision = %s AND {ACTIVE}",
-                                     (plan.before.id, plan.before.revision))
-            except (Error, OSError):
-                raise write_uncertain() from None
-            if cursor.rowcount != 1:
-                raise changed_memory()
+        from src.memory_maintenance_journal import forget_recovery
+
+        before = plan.before
+        async with self.write_transaction(before.scope, before.owner_id) as (conn, cursor):
+            await delete_row(cursor, before.id, before.revision)
+            if before.scope == "user":
+                await forget_recovery(cursor, before.id)
+            await commit_write(conn)

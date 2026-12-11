@@ -19,6 +19,7 @@ from src.Cogs.Utility import Utility
 from src.memory import MemoryService
 from src.memory_embeddings import EmbeddingSettings, MemoryEmbeddings
 from src.memory_maintenance import MemoryMaintenance, MemoryMaintenanceSettings
+from src.memory_maintenance_journal import MemoryMaintenanceJournal
 from src.memory_maintenance_store import MemoryMaintenanceStore
 from src.memory_store import MemoryStore
 
@@ -45,7 +46,7 @@ async def add_cogs(bot, conn):
     await bot.add_cog(DailyLoop(bot, conn))
     await bot.add_cog(Games())
     await bot.add_cog(Hat(conn))
-    await bot.add_cog(Memory(memory, ai.discord_settings, maintenance))
+    await bot.add_cog(Memory(memory, ai.discord_settings, maintenance, MemoryMaintenanceJournal(store.cursor)))
     await bot.add_cog(Query())
     await bot.add_cog(Random(bot))
     await bot.add_cog(Rating(conn))

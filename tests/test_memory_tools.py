@@ -950,6 +950,24 @@ class MemoryToolTests(PromptTestCase):
         self.assertTrue(stopped.is_set())
         maintenance.run.assert_awaited_once()
 
+    async def test_recovery_cleanup_runs_without_scheduled_analysis_and_cancels_on_unload(self):
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def cleanup():
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        await self.bot.remove_cog("Memory")
+        self.manager.recovery = SimpleNamespace(cleanup=AsyncMock(side_effect=cleanup))
+        await self.bot.add_cog(self.manager)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        self.assertFalse(self.manager.maintenance_analysis.is_running())
+        await self.bot.remove_cog("Memory")
+        self.assertTrue(stopped.is_set())
+
     async def test_direct_content_is_validated_and_exact_duplicates_reuse_the_existing_entry(self):
         dm = self.dm_context("$prompt A bit of background for you.")
         session = self.session(dm)
