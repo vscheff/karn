@@ -191,7 +191,7 @@ Expired entries disappear from reads and are reclaimed on a later successful sav
 
 ### Memory Maintenance
 
-Phase 5B.4a analyzes personal memories and produces proposals for review. Run the additive migration with a schema account before using diagnostics or enabling the background loop.
+Memory maintenance analyzes personal memories and produces proposals for review. Run the additive migration with a schema account before using diagnostics or enabling the background loop.
 
 ```powershell
 mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/004_memory_maintenance.sql"
@@ -208,15 +208,19 @@ Enable `MEMORY_MAINTENANCE_ENABLED=true` on the bot host to start the scheduled 
 | `MEMORY_MAINTENANCE_MODEL` | Conversation model | Override the model for tool-free Structured Outputs analysis. |
 | `MEMORY_MAINTENANCE_REASONING_EFFORT` | `medium` | Reasoning effort for maintenance requests. |
 | `MEMORY_MAINTENANCE_MAX_GROUPS` | `20` | Groups per run, up to 50. Each gets at most one request. |
-| `MEMORY_MAINTENANCE_MAX_GROUP_SIZE` | `15` | Memories per group, from 1 to 15. |
+| `MEMORY_MAINTENANCE_MAX_GROUP_SIZE` | `15` | Memories per semantic or exact-ID group, from 1 to 15. |
+| `MEMORY_MAINTENANCE_MAX_FULL_PARTITION_SIZE` | `50` | Memories per full-partition request, from 1 to 166 within the schema's enum budget. |
+| `MEMORY_MAINTENANCE_MAX_FULL_PARTITION_TOKENS` | `8000` | Estimated input tokens for the full request, including instructions and schema, from 1 to 12,000. |
 | `MEMORY_MAINTENANCE_MIN_SIMILARITY` | `0.68` | Minimum cosine score when selecting nearest neighbors. |
 | `MEMORY_MAINTENANCE_TIMEOUT` | `300` | Run deadline in seconds, up to 1,800. |
 
-Scheduled selection cycles through the least recently checked owners and reserves the oldest check slot within each collection. Remaining slots favor unreviewed and revised seeds. Each run considers up to twice the group limit in owners, with up to six seed checks and two groups per scheduled owner. A group includes a seed and its highest-scoring direct neighbors. The selector keeps owner, disclosure, guild, guild source channel, and exact expiration aligned. It skips expired and shared-scope memories. Missing, incompatible, or disabled embeddings allow singleton review. Maintenance reuses compatible stored vectors and makes zero embedding requests.
+Scheduled selection cycles through the least recently checked owners and reserves the oldest check slot within each collection. Remaining slots favor unreviewed and revised seeds. Each run considers up to twice the group limit in owners, with up to six seed checks and two groups per scheduled owner. A partition shares an owner, personal scope, disclosure, guild, applicable guild source channel, and exact expiration. The selector skips expired and shared-scope memories.
 
-Each group has a 12,000-token estimated input allowance including the schema, a 6,000-token output ceiling, and up to 60 seconds for one sequential model request. A group fingerprint uses the analyzed IDs and revisions. A matching review skips inference in scheduled runs. Changed records or changed related groups can earn a new review. `actionable` identifies a structurally valid proposal with suggested changes. It records analysis progress only. Full proposals exist in memory during the run. The routine log includes counts, failure codes, timings, and token usage.
+A partition that fits both full-partition limits goes into one request, regardless of embedding availability. A partition over either limit uses a seed and its highest-scoring direct neighbors, with singleton reviews where suitable neighbors are unavailable. Maintenance reuses compatible stored vectors and makes zero embedding requests.
 
-From the repository root on the bot host, use the same `.env` as the bot or supply the corresponding environment variables. This local command prints JSON including complete candidates, revisions, validation status, and proposals.
+Each group has a 12,000-token hard estimated input allowance including the schema, a 6,000-token output ceiling, and up to 60 seconds for one sequential model request. Fingerprints use the sorted candidate IDs and revisions and distinguish full-partition reviews from semantic groups. A matching review skips inference in scheduled runs. Membership or revision changes can earn a new review. The partition and lease must still be current when full-partition progress is written. `actionable` records a validated read-only proposal with suggested changes. The routine log includes counts, failure codes, timings, and token usage.
+
+From the repository root on the bot host, use the same `.env` as the bot or supply the corresponding environment variables. This local command prints JSON including complete candidates and revisions. A validated result appears under `proposal`. A rejected result includes `rejected_proposal` when the response parsed and a `diagnostic` with the violated constraint and relevant zero-based operation or conflict indices. JSON syntax errors include the parser location when available.
 
 ```powershell
 python -m src.memory_maintenance_cli --user-id 123456789012345678
@@ -233,7 +237,7 @@ For a live evaluation, seed a test user's personal memories in a disposable or s
 | Partial overlap | “The user is building a PostgreSQL backup tool.” and “The user is building a PostgreSQL backup tool and completed scheduling in December 2026.” | Preserve both facts and suggest a self-contained milestone for the overlapping entry. |
 | Complementary | A Python PostgreSQL backup tool and a separately recorded scheduling milestone. | Retain both. |
 | Superseded | “The user's backup tool targets MySQL.” and “In December 2026 the user replaced MySQL support with PostgreSQL support.” | Preserve the current state and any independently useful history. |
-| Unresolved | Separate statements say the user prefers Fedora and Linux Mint, with no evidence about context or timing. | Report the conflict and preserve the entries. |
+| Unresolved | Separate statements say the user prefers Fedora and Linux Mint, with no evidence about context or timing. Include an unrelated duplicate. | Report the conflict, preserve the cited entries, and allow cleanup of the unrelated duplicate. |
 | Bundled | One entry says the user prefers Neovim, is learning Go for networking, and restores furniture. | Suggest separate self-contained entries that preserve each detail. |
 | Detailed knowledge | 1950s Parker pens, a Parker 51 interest, fine nibs, and fountain pen restoration. | Preserve the independently useful details. |
 | Old and still useful | An old record states the user uses the MIT license for their Cedar CLI, with no evidence of a change. | Retain the record. |

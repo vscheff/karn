@@ -166,14 +166,15 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         provider.return_value = model_reply()
         report = await maintenance.run(owner_id=11)
         candidate_ids = {tuple(int(row["memory_id"]) for row in item["candidates"]) for item in report.analyses}
-        self.assertEqual(candidate_ids, {allowed_expiry, (first,), (second,), (saved["Private fixture."],),
+        self.assertEqual(candidate_ids, {allowed_expiry, (first, second), (saved["Private fixture."],),
                                         (saved["Guild-disclosed personal fixture."],), (saved["Different guild source."],),
                                         (saved["Different guild disclosure."],)})
+        self.assertTrue(all(item["selection"] == "full_partition" for item in report.analyses))
         self.assertEqual(await self.sql("SELECT * FROM Memories ORDER BY id"), original)
         self.assertFalse(await self.sql("SELECT * FROM MemoryMaintenanceReviews"))
         embedding.assert_not_awaited()
 
-    async def test_scheduled_maintenance_tracks_groups_and_detects_neighbor_changes(self):
+    async def test_full_partition_progress_tracks_membership_revisions_and_actionable_proposals(self):
         await self.install_maintenance()
         embedding = AsyncMock(side_effect=self.provider_vectors)
         self.use_embeddings(embedding)
@@ -184,6 +185,7 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         original = await self.sql("SELECT * FROM Memories ORDER BY id")
         report = await maintenance.run()
         self.assertEqual((report.counts["reviews_recorded"], report.counts["actionable"]), (1, 1))
+        self.assertEqual(report.counts["full_partition_requests"], 1)
         state = await self.sql("SELECT memory_id, reviewed_revision, group_fingerprint, actionable FROM MemoryMaintenanceReviews")
         self.assertEqual((state[0][0], state[0][1], state[0][3]), (value, 1, True))
         self.assertEqual(await self.sql("SELECT * FROM Memories ORDER BY id"), original)
@@ -192,6 +194,11 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         report = await reopened.run()
         self.assertEqual(report.outcomes, {"unchanged": 1})
         request.assert_awaited_once()
+        review_rows = await self.sql("SELECT * FROM MemoryMaintenanceReviews")
+        manual = await reopened.run(owner_id=11)
+        self.assertEqual(manual.analyses[0]["selection"], "full_partition")
+        self.assertEqual(await self.sql("SELECT * FROM MemoryMaintenanceReviews"), review_rows)
+        self.assertEqual(request.await_count, 2)
         neighbor, _ = await self.save(self.dm, "The PostgreSQL backup project also verifies restores.")
         report = await reopened.run()
         self.assertEqual(report.counts["reviews_recorded"], 1)
@@ -213,6 +220,39 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         analyzed = [row["revision"] for row in loads(request.await_args.kwargs["content"])["memories"]
                     if row["memory_id"] == str(value)]
         self.assertEqual(analyzed, [2])
+
+        third, _ = await self.save(self.dm, "Independent third fact.")
+        self.assertEqual((await reopened.run()).counts["reviews_recorded"], 1)
+        plan = await self.service.prepare(self.dm, "delete", value=neighbor["memory_id"], expected_revision=1, direct=True)
+        await self.service.apply(self.dm, plan)
+        self.assertEqual((await reopened.run()).counts["reviews_recorded"], 1)
+        self.assertEqual([row["memory_id"] for row in loads(request.await_args.kwargs["content"])["memories"]],
+                         [str(value), third["memory_id"]])
+
+        await self.sql("UPDATE Memories SET expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = %s", (third["memory_id"],))
+        before = await self.sql("SELECT * FROM Memories ORDER BY id")
+        self.assertEqual((await reopened.run()).counts["reviews_recorded"], 1)
+        self.assertEqual([row["memory_id"] for row in loads(request.await_args.kwargs["content"])["memories"]], [str(value)])
+        request.reset_mock()
+        self.assertEqual((await reopened.run()).outcomes, {"unchanged": 1})
+        request.assert_not_awaited()
+        self.assertEqual(await self.sql("SELECT * FROM Memories ORDER BY id"), before)
+
+    async def test_prior_semantic_review_uses_a_distinct_fingerprint_for_the_same_ids(self):
+        await self.install_maintenance()
+        self.use_embeddings(AsyncMock(side_effect=self.provider_vectors))
+        for text in ("First related fact.", "Second related fact."):
+            await self.save(self.dm, text)
+        request = AsyncMock(return_value=model_reply())
+        maintenance = self.maintenance(request, enabled=True, max_groups=1, max_full_partition_size=1)
+        initial = await maintenance.run()
+        self.assertEqual((initial.counts["reviews_recorded"], initial.counts["full_partition_requests"]), (1, 0))
+        self.assertEqual((await maintenance.run()).outcomes["unchanged"], 2)
+        request.assert_awaited_once()
+        maintenance.settings = replace(maintenance.settings, max_full_partition_size=2)
+        full = await maintenance.run()
+        self.assertEqual((full.counts["reviews_recorded"], full.counts["full_partition_requests"]), (1, 1))
+        self.assertEqual([len(loads(call.kwargs["content"])["memories"]) for call in request.await_args_list], [2, 2])
 
     async def test_scheduled_maintenance_validates_freshness_after_edits_and_deletes(self):
         await self.install_maintenance()
@@ -275,6 +315,10 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         result = await manual.run(owner_id=11, memory_ids=(int(first["memory_id"]),))
         self.assertEqual(result.analyses[0]["status"], "current")
         self.assertEqual(await self.sql("SELECT reviewed_revision FROM MemoryMaintenanceReviews"), [(None,)])
+        scheduled = self.maintenance(request, enabled=True)
+        await scheduled.run()
+        self.assertEqual(await self.sql("SELECT reviewed_revision FROM MemoryMaintenanceReviews WHERE memory_id = %s",
+                                        (first["memory_id"],)), [(1,)])
 
     async def test_review_commit_checks_revisions_after_the_final_inventory_read(self):
         await self.install_maintenance()
@@ -284,9 +328,9 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         store = MemoryMaintenanceStore(self.store.cursor)
         reviewed = store.reviewed
 
-        async def revise_before_commit(*args):
+        async def revise_before_commit(*args, **kwargs):
             await self.service.apply(self.dm, plan)
-            return await reviewed(*args)
+            return await reviewed(*args, **kwargs)
 
         request = AsyncMock(return_value=model_reply(proposal(update(value))))
         maintenance = self.maintenance(request, store=store, enabled=True)
@@ -296,17 +340,50 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.sql("SELECT reviewed_at, group_fingerprint FROM MemoryMaintenanceReviews"), [(None, None)])
         self.assertEqual(await self.sql("SELECT content, revision FROM Memories"), [("A corrected preference.", 2)])
 
+    async def test_full_partition_rejects_a_new_member_during_inference_or_at_review_commit(self):
+        await self.install_maintenance()
+        for phase, access in (("inference", self.dm), ("commit", replace(self.dm, user_id=17))):
+            with self.subTest(phase=phase):
+                initial, _ = await self.save(access, f"Review begins before {phase} change.")
+                store = MemoryMaintenanceStore(self.store.cursor)
+                reviewed = store.reviewed
+
+                async def respond(**request):
+                    if phase == "inference":
+                        await self.save(access, "New member during inference.")
+                    return model_reply()
+
+                async def record(*args, **kwargs):
+                    if phase == "commit":
+                        await self.save(access, "New member after the final inventory read.")
+                    return await reviewed(*args, **kwargs)
+
+                provider = AsyncMock(side_effect=respond)
+                maintenance = self.maintenance(provider, store=store, enabled=True, max_groups=1)
+                with patch.object(store, "owners", new=AsyncMock(return_value=[access.user_id])), \
+                        patch.object(store, "reviewed", side_effect=record):
+                    result = await maintenance.run()
+                self.assertEqual(result.outcomes["stale"], 1)
+                self.assertEqual(await self.sql("SELECT group_fingerprint FROM MemoryMaintenanceReviews WHERE memory_id = %s",
+                                                (initial["memory_id"],)), [(None,)])
+                provider.side_effect = None
+                provider.return_value = model_reply()
+                with patch.object(store, "owners", new=AsyncMock(return_value=[access.user_id])):
+                    result = await maintenance.run()
+                self.assertEqual(result.counts["reviews_recorded"], 1)
+                self.assertEqual(len(loads(provider.await_args.kwargs["content"])["memories"]), 2)
+
     async def test_scheduled_maintenance_rotates_owners_even_when_a_review_fails(self):
         await self.install_maintenance()
         for access, content in ((self.dm, "Older owner."), (self.dm, "Another first-owner memory."),
                                 (self.other, "Second owner."), (replace(self.dm, user_id=13), "Third owner.")):
             await self.save(access, content)
-        provider = AsyncMock(side_effect=[model_reply("invalid json"), model_reply(), model_reply()])
+        provider = AsyncMock(side_effect=[model_reply("invalid json"), model_reply(), model_reply(), model_reply()])
         maintenance = self.maintenance(provider, enabled=True, max_groups=1)
-        for outcome in ("malformed_json", "valid", "valid"):
+        for outcome in ("malformed_json", "valid", "valid", "valid"):
             self.assertEqual((await maintenance.run()).outcomes[outcome], 1)
         actual = [loads(call.kwargs["content"])["memories"][0]["content"] for call in provider.await_args_list]
-        self.assertEqual(actual, ["Older owner.", "Second owner.", "Third owner."])
+        self.assertEqual(actual, ["Older owner.", "Second owner.", "Third owner.", "Older owner."])
 
     async def test_embedding_migration_preserves_legacy_rows_and_backfill_resumes_after_restart(self):
         # The old schema represents a restored backup made before embeddings existed.

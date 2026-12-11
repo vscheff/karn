@@ -18,6 +18,15 @@ COLLECTION_FIELDS = ", ".join(f"m.{name}" for name in FIELDS.split(", "))
 LEASE_HELD = "EXISTS (SELECT 1 FROM MemoryMaintenanceLease WHERE id = 1 AND run_id = %s AND expires_at > UTC_TIMESTAMP(6))"
 
 
+def partition_fields(disclosure):
+    fields = ("scope", "owner_id", "disclosure", "guild_id", "expires_at")
+    return fields + ("source_guild_id", "source_channel_id") if disclosure == "guild" else fields
+
+
+def partition(row):
+    return tuple(getattr(row, key) for key in partition_fields(row.disclosure))
+
+
 @dataclass(frozen=True)
 class MaintenanceRow:
     memory: MemoryRecord
@@ -99,17 +108,24 @@ class MemoryMaintenanceStore:
                                  f"AND {ACTIVE} AND {LEASE_HELD} ON DUPLICATE KEY UPDATE checked_at = VALUES(checked_at)",
                                  (seed.id, run_id))
 
-    async def reviewed(self, seed, group, signature, actionable, run_id):
-        # Store progress only while every analyzed revision is still current. This statement runs after inference.
+    async def reviewed(self, seed, group, signature, actionable, run_id, *, full_partition=False):
+        # Check the lease and the analyzed snapshot in the same statement that writes review progress.
         revisions = ", ".join(["(%s, %s, %s)"] * len(group))
         snapshot = tuple(value for row in group for value in (row.id, row.revision, fingerprint(row.content)))
+        matches = f"(id, revision, fingerprint) IN ({revisions})"
+        if full_partition:
+            fields = " AND ".join(f"{name} <=> %s" for name in partition_fields(seed.disclosure))
+            current = f"(SELECT COUNT(*) = %s AND SUM({matches}) = %s FROM Memories WHERE {ACTIVE} AND {fields})"
+            args = (len(group), *snapshot, len(group), *partition(seed))
+        else:
+            current = f"(SELECT COUNT(*) FROM Memories WHERE scope = 'user' AND owner_id = %s AND {ACTIVE} AND {matches}) = %s"
+            args = (seed.owner_id, *snapshot, len(group))
         async with self.cursor() as (_, cursor):
             await cursor.execute("INSERT INTO MemoryMaintenanceReviews (memory_id, checked_at, reviewed_at, reviewed_revision, "
                                  "group_fingerprint, actionable) SELECT %s, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), %s, %s, %s "
-                                 f"WHERE {LEASE_HELD} AND (SELECT COUNT(*) FROM Memories WHERE scope = 'user' "
-                                 f"AND owner_id = %s AND {ACTIVE} AND (id, revision, fingerprint) IN ({revisions})) = %s "
+                                 f"WHERE {LEASE_HELD} AND {current} "
                                  "ON DUPLICATE KEY UPDATE checked_at = VALUES(checked_at), reviewed_at = VALUES(reviewed_at), "
                                  "reviewed_revision = VALUES(reviewed_revision), group_fingerprint = VALUES(group_fingerprint), "
                                  "actionable = VALUES(actionable)",
-                                 (seed.id, seed.revision, signature, actionable, run_id, seed.owner_id, *snapshot, len(group)))
+                                 (seed.id, seed.revision, signature, actionable, run_id, *args))
             return cursor.rowcount > 0

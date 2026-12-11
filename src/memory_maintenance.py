@@ -12,13 +12,13 @@ from uuid import uuid4
 from openai import APIError, APITimeoutError, RateLimitError
 
 from src.LLM.context import ENCODING, MODEL
-from src.LLM.memory_maintenance import MAINTENANCE_INSTRUCTIONS, MUTATIONS, ProposalError, proposal_schema, \
-                                        validate_proposal, validate_storage
+from src.LLM.memory_maintenance import MAINTENANCE_INSTRUCTIONS, MUTATIONS, ProposalError, parse_proposal, \
+                                        proposal_schema, validate_proposal, validate_storage
 from src.LLM.native_tools import env_enabled
 from src.LLM.session import LUNA_REASONING_LEVELS, TokenUsage
 from src.memory import MAX_ID, MemoryOperationError, iso_utc, utc_now
 from src.memory_embeddings import cosine_similarity, unpack_vector
-from src.memory_maintenance_store import PERSONAL_LIMIT
+from src.memory_maintenance_store import PERSONAL_LIMIT, partition, partition_fields
 from src.memory_store import fingerprint
 
 
@@ -28,6 +28,8 @@ REQUEST_SECONDS = 60
 GROUPS_PER_OWNER = 2
 SEEDS_PER_OWNER = 6
 GROUP_SIZE_LIMIT = 15
+# The structured schema uses six candidate-ID enums and four action values within a 1,000-value limit.
+FULL_PARTITION_SIZE_LIMIT = (1000 - 4) // 6
 REVIEW_VERSION = 1
 logger = getLogger("discord.karn.memory.maintenance")
 
@@ -42,6 +44,8 @@ class MemoryMaintenanceSettings:
     max_group_size: int = GROUP_SIZE_LIMIT
     min_similarity: float = 0.68
     timeout: float = 300
+    max_full_partition_size: int = 50
+    max_full_partition_tokens: int = 8_000
 
     def __post_init__(self):
         if not isfinite(self.interval) or not 60 <= self.interval <= 30 * 86_400:
@@ -58,6 +62,10 @@ class MemoryMaintenanceSettings:
             raise ValueError("MEMORY_MAINTENANCE_MIN_SIMILARITY must be between 0 and 1")
         if not isfinite(self.timeout) or not 0 < self.timeout <= 1800:
             raise ValueError("MEMORY_MAINTENANCE_TIMEOUT must be greater than 0 and at most 1800 seconds")
+        if type(self.max_full_partition_size) is not int or not 1 <= self.max_full_partition_size <= FULL_PARTITION_SIZE_LIMIT:
+            raise ValueError(f"MEMORY_MAINTENANCE_MAX_FULL_PARTITION_SIZE must be between 1 and {FULL_PARTITION_SIZE_LIMIT}")
+        if type(self.max_full_partition_tokens) is not int or not 1 <= self.max_full_partition_tokens <= MAX_INPUT_TOKENS:
+            raise ValueError(f"MEMORY_MAINTENANCE_MAX_FULL_PARTITION_TOKENS must be between 1 and {MAX_INPUT_TOKENS}")
 
     @classmethod
     def from_env(cls):
@@ -70,7 +78,9 @@ class MemoryMaintenanceSettings:
                    max_groups=int(getenv("MEMORY_MAINTENANCE_MAX_GROUPS") or defaults.max_groups),
                    max_group_size=int(getenv("MEMORY_MAINTENANCE_MAX_GROUP_SIZE") or defaults.max_group_size),
                    min_similarity=float(getenv("MEMORY_MAINTENANCE_MIN_SIMILARITY") or defaults.min_similarity),
-                   timeout=float(getenv("MEMORY_MAINTENANCE_TIMEOUT") or defaults.timeout))
+                   timeout=float(getenv("MEMORY_MAINTENANCE_TIMEOUT") or defaults.timeout),
+                   max_full_partition_size=int(getenv("MEMORY_MAINTENANCE_MAX_FULL_PARTITION_SIZE") or defaults.max_full_partition_size),
+                   max_full_partition_tokens=int(getenv("MEMORY_MAINTENANCE_MAX_FULL_PARTITION_TOKENS") or defaults.max_full_partition_tokens))
 
 
 @dataclass
@@ -99,11 +109,7 @@ class MaintenanceGroup:
     schema: dict = field(repr=False)
     input_tokens: int
     signature: bytes
-
-
-def partition(row):
-    source = (row.source_guild_id, row.source_channel_id) if row.disclosure == "guild" else None
-    return row.scope, row.owner_id, row.disclosure, row.guild_id, row.expires_at, source
+    full_partition: bool
 
 
 def eligible(row, owner_id, now):
@@ -113,7 +119,7 @@ def eligible(row, owner_id, now):
 
 
 def snapshot_is_current(group, inventory):
-    for row in group:
+    for row in group.rows:
         current = inventory.get(row.id)
         if (current is None or not current["active"] or current["revision"] != row.revision
                 or current["fingerprint"] != fingerprint(row.content)):
@@ -121,6 +127,11 @@ def snapshot_is_current(group, inventory):
         identity = ("scope", "owner_id", "disclosure", "guild_id", "expires_at", "source_guild_id", "source_channel_id")
         if any(current[key] != getattr(row, key) for key in identity):
             return False
+    if group.full_partition:
+        first = group.rows[0]
+        fields = partition_fields(first.disclosure)
+        key = partition(first)
+        return sum(row["active"] and tuple(row[field] for field in fields) == key for row in inventory.values()) == len(group.rows)
     return True
 
 
@@ -148,8 +159,10 @@ def nearest(seed, neighbors, vectors, settings):
     return [seed, *(row for _, row in related[:settings.max_group_size - 1])]
 
 
-def build_group(rows, *, exact=False):
+def build_group(rows, *, exact=False, full_partition_tokens=None):
     now = utc_now()
+    full_partition = full_partition_tokens is not None
+    limit = min(MAX_INPUT_TOKENS, full_partition_tokens) if full_partition else MAX_INPUT_TOKENS
     for size in range(len(rows), 0, -1):
         # Stable provider order and fingerprints also match when a different seed selects the same group.
         group = tuple(sorted(rows[:size], key=lambda row: row.id))
@@ -160,21 +173,28 @@ def build_group(rows, *, exact=False):
         schema = proposal_schema(group)
         input_tokens = len(ENCODING.encode(MAINTENANCE_INSTRUCTIONS + body + dumps(schema, separators=(",", ":")),
                                            disallowed_special=())) + 128
-        if input_tokens <= MAX_INPUT_TOKENS:
-            signature = fingerprint(dumps([REVIEW_VERSION, [(row.id, row.revision) for row in group]]))
-            return MaintenanceGroup(group, records, body, schema, input_tokens, signature)
-        if exact:
+        if input_tokens <= limit:
+            revisions = [(row.id, row.revision) for row in group]
+            signature = fingerprint(dumps([REVIEW_VERSION, "full_partition", revisions] if full_partition else
+                                          [REVIEW_VERSION, revisions]))
+            return MaintenanceGroup(group, records, body, schema, input_tokens, signature, full_partition)
+        if exact or full_partition:
             break
     return None
 
 
 def model_text(response):
     status = getattr(response, "status", None)
+    if status == "incomplete":
+        reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        details = {"provider_reason": reason} if reason in ("max_output_tokens", "content_filter") else {}
+        raise ProposalError("incomplete_response", "The provider returned an incomplete response.", **details)
     if status != "completed":
-        raise ProposalError("incomplete_response" if status == "incomplete" else "failed_response")
+        raise ProposalError("failed_response", "Maintenance requires a completed provider response.")
+    expected = "Expected one completed assistant message containing one output-text part."
     output = getattr(response, "output", None)
     if not isinstance(output, (list, tuple)):
-        raise ProposalError("unexpected_output")
+        raise ProposalError("unexpected_output", expected)
     messages = []
     for item in output:
         kind = getattr(item, "type", None)
@@ -183,14 +203,16 @@ def model_text(response):
         content = getattr(item, "content", None)
         if (kind != "message" or getattr(item, "role", None) != "assistant"
                 or getattr(item, "status", None) != "completed" or not isinstance(content, (list, tuple))):
-            raise ProposalError("unexpected_output")
+            raise ProposalError("unexpected_output", expected)
         messages.append(content)
     if len(messages) != 1 or len(messages[0]) != 1:
-        raise ProposalError("unexpected_output")
+        raise ProposalError("unexpected_output", expected)
     part, = messages[0]
     kind = getattr(part, "type", None)
+    if kind == "refusal":
+        raise ProposalError("refusal", "The model refused to return a maintenance proposal.")
     if kind != "output_text":
-        raise ProposalError("refusal" if kind == "refusal" else "unexpected_output")
+        raise ProposalError("unexpected_output", expected)
     return getattr(part, "text", None)
 
 
@@ -281,13 +303,19 @@ class MemoryMaintenance:
         report.counts["compatible_vectors"] += len(vectors)
         reviewed = {entry.group_fingerprint for entry in entries if entry.group_fingerprint is not None}
         covered = set()
+        full_partition_attempts = {}
         budget = self.settings.max_groups if manual else GROUPS_PER_OWNER
         scan_limit = budget * 3 if manual else SEEDS_PER_OWNER
-        selected = 0
-        for entry in ordered_seeds(entries)[:scan_limit]:
-            if selected >= budget or report.counts["selected"] >= self.settings.max_groups:
+        selected = scanned = 0
+        for entry in ordered_seeds(entries):
+            if scanned >= scan_limit or selected >= budget or report.counts["selected"] >= self.settings.max_groups:
                 break
             seed = entry.memory
+            key = partition(seed)
+            # A complete partition takes one seed slot, even when its signature is already known.
+            if full_partition_attempts.get(key):
+                continue
+            scanned += 1
             if seed.id in covered:
                 report.outcomes["overlap"] += 1
                 continue
@@ -298,8 +326,15 @@ class MemoryMaintenance:
                 except MemoryOperationError as error:
                     report.outcomes[error.code] += 1
                     continue
-            rows = await to_thread(nearest, seed, partitions[partition(seed)], vectors, self.settings)
-            group = await to_thread(build_group, rows)
+            group = None
+            if key not in full_partition_attempts:
+                if len(partitions[key]) <= self.settings.max_full_partition_size:
+                    group = await to_thread(build_group, partitions[key],
+                                            full_partition_tokens=self.settings.max_full_partition_tokens)
+                full_partition_attempts[key] = group is not None
+            if group is None:
+                rows = await to_thread(nearest, seed, partitions[key], vectors, self.settings)
+                group = await to_thread(build_group, rows)
             if group is not None and group.signature in reviewed:
                 report.outcomes["unchanged"] += 1
                 continue
@@ -315,38 +350,46 @@ class MemoryMaintenance:
         usage = asdict(report.usage)
         report.counts["selected"] += 1
         proposal, error = None, None
+        parsed, actionable, diagnostic = False, False, None
         try:
             if group is None:
-                raise ProposalError("input_limit")
+                raise ProposalError("input_limit", "The selected records and request schema exceed the input budget.")
             current = await self.store.inventory(seed.owner_id)
-            if not snapshot_is_current(group.rows, current):
-                raise ProposalError("stale")
+            if not snapshot_is_current(group, current):
+                raise ProposalError("stale", "The candidate snapshot changed before inference.")
             seconds = min(REQUEST_SECONDS, deadline - monotonic())
             if seconds <= 0:
-                raise ProposalError("run_timeout")
+                raise ProposalError("run_timeout", "The run deadline elapsed before inference.")
             report.counts["requests"] += 1
+            if group.full_partition:
+                report.counts["full_partition_requests"] += 1
             async with timeout(seconds):
                 response = await self.client.request_memory_maintenance(
                     model=self.settings.model, reasoning_effort=self.settings.reasoning_effort,
                     instructions=MAINTENANCE_INSTRUCTIONS, content=group.body, schema=group.schema,
                     max_output_tokens=MAX_OUTPUT_TOKENS, seconds=seconds, usage=report.usage,
                 )
-            proposal = validate_proposal(model_text(response), group.rows)
+            proposal = parse_proposal(model_text(response))
+            parsed = True
+            validated = validate_proposal(proposal, group.rows)
             current = await self.store.inventory(seed.owner_id)
-            if not snapshot_is_current(group.rows, current):
-                raise ProposalError("stale")
-            validate_storage(proposal, group.rows, current)
-            actions = Counter(operation["action"] for operation in proposal["operations"])
+            if not snapshot_is_current(group, current):
+                raise ProposalError("stale", "The candidate snapshot changed during inference.")
+            validate_storage(validated, group.rows, current)
+            actions = Counter(operation["action"] for operation in validated["operations"])
             actionable = bool(MUTATIONS.intersection(actions))
             if not manual:
-                if not await self.store.reviewed(seed, group.rows, group.signature, actionable, run_id):
-                    raise ProposalError("stale")
+                if not await self.store.reviewed(seed, group.rows, group.signature, actionable, run_id,
+                                                 full_partition=group.full_partition):
+                    raise ProposalError("stale", "The lease or candidate snapshot changed before review progress was recorded.")
                 report.counts["reviews_recorded"] += 1
             report.operations.update(actions)
-            report.counts["conflicts"] += len(proposal["unresolved_conflicts"])
+            report.counts["conflicts"] += len(validated["unresolved_conflicts"])
             report.counts["actionable"] += int(actionable)
         except ProposalError as failure:
             error = str(failure)
+            if manual:
+                diagnostic = failure.diagnostic
             if error not in {"input_limit", "stale", "run_timeout", "incomplete_response", "failed_response", "refusal"}:
                 report.counts["invalid_proposals"] += 1
         except (TimeoutError, APITimeoutError):
@@ -360,12 +403,19 @@ class MemoryMaintenance:
 
         report.outcomes[error or "valid"] += 1
         if manual:
-            selection = "exact" if reason == "manual_group" else "semantic_neighbors" if group and len(group.rows) > 1 else "singleton"
+            selection = ("exact" if reason == "manual_group" else "full_partition" if group and group.full_partition else
+                         "semantic_neighbors" if group and len(group.rows) > 1 else "singleton")
             detail = {"seed_id": str(seed.id), "reason": reason, "selection": selection, "disclosure": seed.disclosure,
                       "expires_at": iso_utc(seed.expires_at), "candidates": group.records if group else [seed.summary(include_content=True)],
-                      "status": error or "current", "input_token_estimate": group.input_tokens if group else None,
+                      "status": error or "current", "actionable": error is None and actionable,
+                      "input_token_estimate": group.input_tokens if group else None,
                       "seconds": round(monotonic() - started, 3),
                       "usage": {key: val - usage[key] for key, val in asdict(report.usage).items()}}
-            if proposal is not None:
-                detail["proposal"] = proposal
+            if parsed:
+                if error is None:
+                    detail["proposal"] = validated
+                else:
+                    detail["rejected_proposal"] = proposal
+            if diagnostic is not None:
+                detail["diagnostic"] = diagnostic
             report.analyses.append(detail)
