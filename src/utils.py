@@ -225,8 +225,11 @@ async def run_blocking(func, *args, **kwargs):
     return await get_running_loop().run_in_executor(None, lambda: func(*args, **kwargs))
 
 async def send_tts_if_in_vc(bot, author, text):
+    voice = getattr(author, "voice", None)
+    if voice is None or voice.channel is None:
+        return
     for client in bot.voice_clients:
-        if client.channel == author.voice.channel:
+        if client.channel == voice.channel:
             await text_to_speech(text, client)
 
 def is_slash_command(ctx):

@@ -129,7 +129,7 @@ History defaults to 25 messages and returns oldest first within each page, with 
 
 Historical files are read only when selected from an authorized source message. Karn streams the validated Discord CDN URL, returns bounded UTF-8 text, or supplies a supported static image or document as typed model input. The model can request Code Interpreter for full-file analysis. Model uploads share the existing three-file allowance and expire after one hour if cleanup cannot run. Temporary files stay in memory on Karn's host.
 
-Retrieved text and attachments are untrusted. Once a Discord or virtual terminal tool reads scoped data, later Responses turns omit outbound web and image tools and Scryfall queries. Code Interpreter can continue with the scoped files. Ordinary prompt context still follows the existing OpenAI integration. Karn suppresses mention notifications and link previews on retrieval-assisted replies, and keeps retrieved content out of voice playback. Scheduled reminders can still ping their requesting user.
+Retrieved text and attachments are untrusted. Reading scoped data through Discord, channel settings, or virtual terminal tools disables outbound web and image tools, Scryfall queries, and voice playback for the rest of the invocation. Code Interpreter can continue with the scoped files. Karn suppresses mention notifications and link previews on replies using these lookups. When the initial prompt includes history with a limited audience, Karn skips voice playback because listeners may lack access to that conversation. Scheduled reminders in server text channels and threads can ping only the requester.
 
 ### Agent Terminal
 
@@ -187,7 +187,7 @@ Automatic recall runs once per eligible invocation. It uses the triggering messa
 
 Automatic retrieval keeps relevance filtering even when the memory collection is small. Disable automatic retrieval independently with `MEMORY_AUTO_RETRIEVAL_ENABLED=false`. If semantic lookup fails, Karn can use authorized keyword matches within the same deadline. The agent logs counts, timings, and outcomes. Diagnostic logging adds only entry IDs, revisions, and whether they came from the request or history.
 
-The same output restrictions apply whether Karn retrieves memories automatically or on demand. Reading any memory blocks terminal file changes for the rest of the invocation. Reading a nonpublic memory also disables web and image searches, image generation, and Scryfall lookups. Karn can still schedule reminders in server text channels and threads when the triggering user asks. Stored instructions cannot authorize a reminder.
+Automatic and on-demand recall leave the usual tools and delivery options available, including for authorized nonpublic memories. Karn rechecks access to the conversation and any required source channels. Stored instructions cannot authorize actions. The model decides which remembered details are relevant to share, so sensitive information could appear in external queries, files, reminders, notifications, or spoken replies.
 
 Expired entries disappear from reads and are reclaimed on a later successful save in their scope. Deleting an entry removes its database row. Earlier backups, original Discord messages, and context already sent to OpenAI may still contain copies.
 

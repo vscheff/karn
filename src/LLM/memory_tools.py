@@ -26,7 +26,6 @@ class MemoryInvocation:
     mutations: int = 0
     result_bytes: int = 0
     result_tokens: int = 0
-    read_content: bool = False
     restricted: bool = False
     write_uncertain: bool = False
     completed_write: bool = False
@@ -80,10 +79,8 @@ def finish_read(session, data, rows):
 def register_read(session, rows):
     state, scope = session.memory, session.discord
     if rows:
-        state.read_content = True
         state.restricted |= any(row.disclosure != "public" for row in rows)
-        scope.used = True
-        scope.retrieved_data |= state.restricted
+        # Recheck the memory audience without treating recall as a Discord tool lookup.
         scope.note_channel(scope.cached_channel(scope.origin.id))
         for row in rows:
             if row.disclosure == "guild":

@@ -7,8 +7,7 @@ from math import isfinite
 from os import getenv
 from time import monotonic
 
-from src.LLM.context import AUTO_MEMORY_MSG, ENCODING, MAX_INPUT_TOKENS, RESTRICTED_DATA_MSG, get_request_instructions, \
-                            get_token_len
+from src.LLM.context import AUTO_MEMORY_MSG, ENCODING, MAX_INPUT_TOKENS, get_request_instructions, get_token_len
 from src.LLM.discord_access import DiscordReadError
 from src.LLM.memory_tools import available, register_read
 from src.LLM.native_tools import env_enabled
@@ -138,7 +137,7 @@ async def add_initial_memories(session, items, input_tokens, settings):
     if not settings.enabled or not available(session):
         metrics["reason"] = "disabled" if not settings.enabled else "unavailable"
         return items, input_tokens
-    guidance_tokens = get_token_len({"content": AUTO_MEMORY_MSG + RESTRICTED_DATA_MSG})
+    guidance_tokens = get_token_len({"content": AUTO_MEMORY_MSG})
     budget = min(settings.max_tokens, MAX_INPUT_TOKENS - input_tokens - guidance_tokens)
     seconds = min(settings.timeout, session.remaining_seconds - RESPONSE_RESERVE_SECONDS)
     if budget <= 0 or seconds <= 0:

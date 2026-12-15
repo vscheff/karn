@@ -270,8 +270,6 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
 
         applied, failed = [], None
         if effects:
-            if session.memory and session.memory.read_content:
-                raise VirtualFileError("MEMORY_OUTPUT_RESTRICTED", "File writes are unavailable after reading persistent memories in this invocation.")
             write_allowance(session)
             if targets & state.denied:
                 raise VirtualFileError("OPERATION_PREVIOUSLY_DENIED", "A previous confirmation closed without approval for these files.")

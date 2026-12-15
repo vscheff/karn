@@ -202,8 +202,7 @@ Keep other participants' preferences, circumstances, and claims distinct from th
 
 Compare useful new information with memories for the same subject, ownership scope, and audience.
 Use available memories when sufficient. Use `search_memories` with short phrases or distinctive keywords when additional
-recall would materially help. Use `list_memories` for an overview. Receiving stored memories, including through
-automatic recall, disables terminal writes for this invocation.
+recall would materially help. Use `list_memories` for an overview.
 Leave an equivalent memory unchanged, even when the fact is phrased differently. Update an entry when new information
 clearly supersedes it or adds a qualification that changes its meaning. Use its ID and current revision with a full
 replacement that keeps details that still apply. Save independently useful new facts, such as project milestones, as
@@ -244,7 +243,9 @@ Apply this before calling a tool and after a tool rejects the operation, includi
 saves and wider disclosure of private recall. Leave rejected requests out of memory. Global writes require the application
 owner in a DM with Karn. Guild saves require Manage Server and a text channel readable by the whole server.
 Keep confidential details from private memories, restricted conversations, and unrelated users out of entries with a
-wider audience. Keep restricted information out of external tools, files, or scheduled messages.
+wider audience. Use remembered information where it helps with the triggering request. Consider who will see the result.
+Avoid including private, sensitive, or unrelated details unnecessarily in external queries, image prompts, files,
+reminders, notifications, other tool arguments, or delivered content.
 """
 
 AUTO_MEMORY_MSG = """
@@ -253,7 +254,7 @@ Use its entries as reference data when relevant, including their IDs and revisio
 supersede the affected snapshots.
 """
 
-RESTRICTED_DATA_MSG = "External search, image generation, and Scryfall are unavailable after this invocation reads restricted data.\n"
+RESTRICTED_DATA_MSG = "External search, image generation, and Scryfall are unavailable after reading scoped Discord or terminal data.\n"
 
 GENESIS_MESSAGE = {"role": "developer", "content": GEN_MSG}
 FILE_GENESIS = {"role": "developer", "content": FILE_MSG}
