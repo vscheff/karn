@@ -23,6 +23,7 @@ from src.memory_maintenance_execute import MemoryMaintenanceExecutor, recovery_d
 from src.memory_maintenance_journal import MemoryMaintenanceJournal
 from src.memory_maintenance_store import MemoryMaintenanceStore
 from src.memory_store import MemoryStore
+from src.sql import connect_to_sql_database
 
 # Adds each cogs to the bot, this is called once the bot is ready for the first time
 # param   bot - commands.Bot object containing our client
@@ -58,6 +59,7 @@ async def add_cogs(bot, conn):
     await bot.add_cog(Query())
     await bot.add_cog(Random(bot))
     await bot.add_cog(Rating(conn))
-    await bot.add_cog(Reminders(bot, conn))
+    reminder_conn = connect_to_sql_database(connection_timeout=4, read_timeout=4, write_timeout=4)
+    await bot.add_cog(Reminders(bot, reminder_conn))
     await bot.add_cog(Terminal())
     await bot.add_cog(Utility(bot))

@@ -8,9 +8,9 @@ SQL_CONN_PARAMS = {"user": getenv("SQL_USER"),
                    "database": "discord"}
 
 
-def connect_to_sql_database():
+def connect_to_sql_database(**options):
     try:
-        return connection.MySQLConnection(**SQL_CONN_PARAMS)
+        return connection.MySQLConnection(**SQL_CONN_PARAMS, **options)
     except Exception as e:
         print(f"ERROR: Database connection failed with error:\n{e}.")
         raise

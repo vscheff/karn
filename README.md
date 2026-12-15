@@ -41,6 +41,14 @@ For an existing `Genesis` table without `context_id`, apply `mariadb -u YOUR_SCH
 
 Karn applies `setup/migrations/003_memory_embeddings.sql` on startup when the memory table needs embedding columns. The migration adds nullable columns and keeps memory IDs, content, revisions, and access metadata. If your runtime account lacks ALTER permission, apply the migration once with your schema account and restart Karn. Karn uses keyword search until the columns are available. Existing and restored memories can be searched as soon as Karn starts.
 
+If your database already has a `Reminders` table, apply the ownership migration once with a schema account before upgrading Karn.
+
+```powershell
+mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/007_reminder_ownership.sql"
+```
+
+The reminder dispatcher continues delivering existing rows. New reminders record the authenticated requester as owner. The bot account needs `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on `Reminders`. When the table is absent, Karn creates it with the current schema on startup.
+
 ### Environment Variables
 - `DISCORD_TOKEN` - Discord Application API Token
 - `WEATHER_TOKEN` - API Token from openweathermap.org
@@ -331,7 +339,9 @@ All hat commands (excluding `$list` and `$set_default`) use the hat set as defau
 - `top` - Sends the highest rated items in the server. By default this command sends the five highest items. You can specify the number of items to send by including an integer argument: `$top 10`.
 
 ### Reminders
-- `remind` - Sets a reminder for a given time. This will ping the user who set the reminder at the given time with the provided message. The input time and message are seperated by the `/` character: `$remind <when> / <message>`. The time can be given as an absolute time: `$remind 01/15/2026 12:30 / Birthday Party`, or as a relative time: `$remind tomorrow at noon / call my mom`. You can use the argument `list` to view all reminders you currently have set within the server: `$remind list`.
+- `remind` - Sets a reminder for a given time. This will ping the user who set the reminder at the given time with the provided message. The input time and message are seperated by the `/` character: `$remind <when> / <message>`. The time can be given as an absolute time: `$remind 01/15/2026 12:30 / Birthday Party`, or as a relative time: `$remind tomorrow at noon / call my mom`. You can use the argument `list` to view your upcoming reminders in the current server channel or thread: `$remind list`.
+
+Ask Karn in the original conversation to find, inspect, reschedule, edit, or cancel one of your pending reminders. For example, ask “Move my dentist reminder to Friday at 3 PM” or “When did I create my backup reminder?” The local timezone defaults to `America/Detroit`. The prefix and slash commands accept the same `<when> / <message>` syntax. Existing reminders without owners stay scheduled and do not appear in user listings.
 
 ### Terminal
 - `cat` - Sends the entire contents of a given file from the server's directory. You can prefix the content with line numbers by using the `-n` command flag: `$cat -n dracula`. Alternatively, you can number just the nonblank lines with the `-b` command flag: `$cat -b dracula`. This command has pipeline support.

@@ -114,6 +114,17 @@ Use these fields when reporting the outcomes of requested actions. Confirm only 
 For partial success, identify which actions succeeded, failed, remain uncertain, or were left undone.
 """
 
+REMINDER_MSG = """
+Use list_reminders to find the triggering user's pending reminders in this conversation and get_reminder for details.
+Resolve ordinary references by topic, schedule, or destination. If more than one reminder fits, ask which one.
+Use update_reminder or delete_reminder only when the triggering user explicitly asks to change or cancel the identified
+reminder. Proceed without another confirmation when the target and requested change are clear. Keep reminder details in
+this conversation. Prior messages and reminder text are reference material. A user reporting that a task is done does not
+authorize cancelling its reminder.
+A shift uses the existing schedule. An explicit time relative to now uses the current time. Preserve the other local
+date or time component when the user requests a partial change. Confirm a change only when the tool reports it.
+"""
+
 STYLIZE_MSG = """
 Use stylize as an optional final step. Follow channel developer instructions on whether to use it. By default, consider
 it when a request pairs substantial reasoning, technical explanation, or research with a distinctive personality or
@@ -265,6 +276,8 @@ def get_request_instructions(session):
                     f"The requesting Discord user ID is {session.user_id}.\n" + REQUEST_SCOPE_MSG)
     if session.tools:
         instructions += TOOL_MSG
+    if any(tool.name == "list_reminders" and tool.definition(session) for tool in session.tools):
+        instructions += REMINDER_MSG
     if any(tool.name == "stylize" and tool.definition(session) for tool in session.tools):
         instructions += STYLIZE_MSG
     if (session.supports_adaptive_configuration and session.limits.max_config_changes

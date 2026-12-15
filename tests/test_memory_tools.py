@@ -214,6 +214,7 @@ class MemoryToolTests(PromptTestCase):
 
     async def load_reminders(self):
         reminders = Reminders.__new__(Reminders)
+        reminders.conn = Mock()
         reminders.insert_reminder = Mock(return_value=71)
         await self.bot.add_cog(reminders)
         return reminders
@@ -1618,6 +1619,7 @@ class MemoryToolTests(PromptTestCase):
                                          {"when": "in 1 hour", "message": "Chess @everyone @here <@&50> <@22>"})
         self.assertTrue(created.success)
         channel = Mock(spec=TextChannel)
+        channel.guild = self.ctx.guild
         self.channels[self.ctx.channel.id] = channel
         reminders.bot = self.bot
         reminders.fetch_due = Mock(return_value=[Reminder(id=71, **reminders.insert_reminder.call_args.kwargs)])

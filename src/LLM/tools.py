@@ -17,8 +17,9 @@ from src.LLM.stylize import MAX_STYLIZE_INSTRUCTION_CHARS, MAX_STYLIZE_RESPONSE_
 MAX_TOOL_ARGUMENT_CHARS = 16_000
 MAX_TOOL_RESULT_CHARS = 64_000
 MAX_SEARCH_IMAGES_PER_CALL = 10
-# Reminders.dispatch_due only delivers to Discord TextChannel and Thread destinations.
+# Conversational creation uses server text channels and threads.
 REMINDER_CHANNEL_TYPES = THREAD_TYPES | {ChannelType.text, ChannelType.news}
+MAX_REMINDER_MESSAGE = 1900
 CONFIGURATION_REASONS = ("complex programming", "math or logic", "technical investigation", "analysis or synthesis",
                          "competing constraints", "accuracy or reliability", "deliverable detail")
 
@@ -286,7 +287,7 @@ def reminder_properties(session, properties):
 
 
 async def remind(ctx, execution, when, message):
-    from src.Cogs.Reminder import ReminderTimeError
+    from src.Cogs.Reminder import ReminderOperationError, ReminderTimeError
 
     if ctx.channel.type not in REMINDER_CHANNEL_TYPES:
         return execution.result.fail("TOOL_UNAVAILABLE", "Reminders require a server text channel or thread.")
@@ -297,6 +298,9 @@ async def remind(ctx, execution, when, message):
         execution.result.fail("INVALID_REMINDER_TIME", str(error))
         await execution.send(str(error))
         return
+    except ReminderOperationError as error:
+        execution.result.side_effect = "uncertain" if error.uncertain else "none"
+        return execution.result.fail(error.code, str(error))
 
     execution.result.side_effect = "completed"
     execution.result.data = {"reminder_id": reminder_id}
@@ -383,7 +387,8 @@ TOOLS = (
          "before an event or at regular intervals over a specified period.",
          {"when": {"type": "string", "description": "One local date and time (YYYY-MM-DD HH:MM) or time relative to now "
                    "(e.g. in 45 minutes). Convert event offsets to absolute dates and times.", "maxLength": 200},
-          "message": {"type": "string", "description": "Reminder text to post in this channel when due", "maxLength": 1900}},
+          "message": {"type": "string", "description": "Reminder text to post in this channel when due",
+                      "maxLength": MAX_REMINDER_MESSAGE}},
          remind, external_effect=True, available_properties=reminder_properties, required_cog="Reminders"),
     Tool("readme", "Retrieves Karn's README for general documentation and broader feature explanations.",
          {}, readme),

@@ -1,5 +1,6 @@
 import asyncio
 from contextvars import ContextVar
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from json import dumps, loads
@@ -22,7 +23,7 @@ from tests.test_llm_agent import call, completion, response, sdk_mock, typing
 with patch.dict("os.environ", {"CHATGPT_TOKEN": "mock-karn-key"}):
     from src.Cogs.AI import AI, MAX_CHANNEL_CONTEXT_CHARS
     from src.Cogs.Query import Query
-    from src.Cogs.Reminder import Reminders
+    from src.Cogs.Reminder import Reminder, Reminders
     from src.utils import get_json_from_socket
 
 
@@ -526,6 +527,7 @@ class PromptTests(PromptTestCase):
         reminders.parse_when.assert_called_once_with("12/20/2099 4pm", "America/Detroit")
         reminders.insert_reminder.assert_called_once()
         inserted = reminders.insert_reminder.call_args.kwargs
+        self.assertEqual(inserted["owner_id"], self.ctx.author.id)
         self.assertEqual((inserted["guild_id"], inserted["channel_id"], inserted["author_id"], inserted["message"]),
                          (21, 31, 11, "watch | tank"))
         self.assertEqual(self.ctx.send.await_count, 1)
@@ -560,6 +562,76 @@ class PromptTests(PromptTestCase):
         results = [loads(item["output"]) for item in continued["input"]]
         self.assertEqual([r["data"]["reminder_id"] for r in results], list(range(1, 26)))
         self.assertTrue(all(r["success"] and r["delivered"] and not r["replayed"] for r in results))
+
+    async def test_reminder_lifecycle_discovery_and_relative_edit_through_responses(self):
+        self.ctx = self.context_for(self.message(self.author, "Karn, push my dentist reminder back two hours."))
+        self.history_messages = [self.ctx.message]
+        reminders = Reminders.__new__(Reminders)
+        scheduled = datetime(2099, 12, 20, 20, tzinfo=timezone.utc)
+        row = Reminder(847, self.guild.id, self.channel.id, self.author.id, scheduled, "Dentist",
+                       owner_id=self.author.id, created_at_utc="2026-12-01 20:00:00")
+        reminders.fetch_upcoming_for_user = Mock(return_value=[row])
+        reminders.get_pending = Mock(return_value=row)
+        reminders.update_pending = Mock(return_value=(replace(row, remind_at_utc=scheduled + timedelta(hours=2)), True))
+        reminders.cancel_pending = Mock()
+        self.bot.get_cog.return_value = reminders
+        find = {"after": None, "before": None, "query": "dentist", "destination_channel_id": None, "offset": None}
+        move = {"reminder_id": "847", "when": None, "shift_seconds": 7200, "message": None}
+        self.sdk.responses.create.side_effect = [
+            response(call("get_capabilities", '{"category":"custom"}', "capabilities"), response_id="capable"),
+            response(call("list_reminders", dumps(find), "find"), response_id="found"),
+            response(call("get_reminder", '{"reminder_id":"847"}', "get"), response_id="inspected"),
+            response(call("update_reminder", dumps(move), "move"), response_id="moved"),
+            response(text="I moved your dentist reminder back two hours."),
+        ]
+        with patch("src.Cogs.AI.send_tts_if_in_vc", new_callable=AsyncMock) as voice:
+            await self.prompt()
+        voice.assert_not_awaited()
+
+        initial, continued, _, _, final = (item.kwargs for item in self.sdk.responses.create.call_args_list)
+        offered = {tool["name"]: tool for tool in initial["tools"] if tool["type"] == "function"}
+        lifecycle = {"list_reminders", "get_reminder", "update_reminder", "delete_reminder"}
+        self.assertTrue(lifecycle <= offered.keys())
+        update_schema = offered["update_reminder"]["parameters"]
+        self.assertFalse(update_schema["additionalProperties"])
+        self.assertEqual(set(update_schema["properties"]), move.keys())
+        self.assertIn("triggering user explicitly asks", initial["instructions"])
+        self.assertIn("A shift uses the existing schedule", initial["instructions"])
+        discovered = loads(continued["input"][-1]["output"])["data"]["custom_tools"]
+        self.assertTrue(lifecycle <= {tool["name"] for tool in discovered})
+        reminders.update_pending.assert_called_once_with(847, (self.author.id, self.guild.id, self.channel.id),
+                                                         tz_name="America/Detroit", when=None,
+                                                         shift_seconds=7200, message=None)
+        reminders.cancel_pending.assert_not_called()
+        result = loads(final["input"][-1]["output"])
+        self.assertEqual((result["success"], result["side_effect"], result["data"]["status"]), (True, "completed", "updated"))
+        self.ctx.send.assert_awaited_once()
+        self.assertEqual(self.ctx.send.await_args.args, ("I moved your dentist reminder back two hours.",))
+        self.assertEqual(self.ctx.send.await_args.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+
+    async def test_mocked_responses_can_ask_about_an_ambiguous_target_without_attempting_a_write(self):
+        self.ctx = self.context_for(self.message(self.author, "Karn, cancel my dentist reminder."))
+        historical = self.message(self.author, "Once I finish the dentist paperwork, cancel both.", message_id=40)
+        self.history_messages = [historical, self.ctx.message]
+        reminders = Reminders.__new__(Reminders)
+        scheduled = datetime(2099, 12, 20, 20, tzinfo=timezone.utc)
+        first = Reminder(847, self.guild.id, self.channel.id, self.author.id, scheduled, "Dentist cleaning",
+                         owner_id=self.author.id)
+        reminders.fetch_upcoming_for_user = Mock(return_value=[first, replace(first, id=848, message="Dentist follow-up")])
+        reminders.cancel_pending = Mock()
+        self.bot.get_cog.return_value = reminders
+        find = {"after": None, "before": None, "query": "dentist", "destination_channel_id": None, "offset": None}
+        self.sdk.responses.create.side_effect = [
+            response(call("list_reminders", dumps(find), "find"), response_id="found"),
+            response(text="Which one should I cancel, the cleaning or the follow-up?"),
+        ]
+        await self.prompt()
+
+        reminders.cancel_pending.assert_not_called()
+        self.assertIn("If more than one reminder fits, ask which one.",
+                      self.sdk.responses.create.call_args_list[0].kwargs["instructions"])
+        self.ctx.send.assert_awaited_once()
+        self.assertEqual(self.ctx.send.await_args.args, ("Which one should I cancel, the cleaning or the follow-up?",))
 
     async def test_partial_reminder_results_distinguish_a_delivered_error_from_a_created_reminder(self):
         self.ctx = self.context_for(self.message(self.author, "Karn, remind us a week, a day and an hour before "

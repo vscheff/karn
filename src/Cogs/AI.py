@@ -29,6 +29,7 @@ from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.memory_context import AutoMemorySettings, add_initial_memories
 from src.LLM.memory_tools import MEMORY_TOOLS, MemoryInvocation
 from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage
+from src.LLM.reminder_tools import REMINDER_LIFECYCLE_TOOLS
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
 from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation
@@ -362,7 +363,8 @@ class AI(Cog):
                 AI_DESCRIPTOR_FILENAME,
             ))
             terminal = TerminalInvocation(self.confirmation_limits, reserved_files=reserved)
-        tools = () if chat_completion else TOOLS + (DISCORD_TOOLS if discord.enabled else ()) + (SELF_TOOLS if discovery else ())
+        tools = () if chat_completion else (TOOLS + REMINDER_LIFECYCLE_TOOLS + (DISCORD_TOOLS if discord.enabled else ())
+                                            + (SELF_TOOLS if discovery else ()))
         if terminal:
             tools += (TERMINAL_TOOL,)
         memory = None
