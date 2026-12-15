@@ -201,8 +201,10 @@ async def memory_access(scope, *, write=False, global_write=False):
     if not scope.sources and not scope.retrieved_data:
         await scope.verify_origin()
     channel = scope.cached_channel(scope.origin.id)
+    # MemoryAccess grants are checked both when preparing a change and when applying it.
+    shared_writes = not scope.author_is_bot
     if scope.guild_id is None:
-        owner = await scope.request("memory_owner", scope.bot.is_owner, scope.dm_participant) if global_write else False
+        owner = global_write and shared_writes and await scope.request("memory_owner", scope.bot.is_owner, scope.dm_participant)
         return MemoryAccess(scope.user_id, None, channel.id, scope.trigger_id, application_owner=owner)
 
     guild = scope.guild
@@ -215,7 +217,8 @@ async def memory_access(scope, *, write=False, global_write=False):
         raise denied("You cannot manage memories in this conversation.")
     sources = tuple(sorted(source.id for source in guild.channels if public_source(scope, source)))
     return MemoryAccess(scope.user_id, guild.id, channel.id, scope.trigger_id, sources,
-                        permissions.manage_channels, getattr(getattr(member, "guild_permissions", None), "manage_guild", False))
+                        shared_writes and permissions.manage_channels,
+                        shared_writes and getattr(getattr(member, "guild_permissions", None), "manage_guild", False))
 
 
 @dataclass(frozen=True)

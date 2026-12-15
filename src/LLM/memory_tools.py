@@ -65,6 +65,11 @@ def properties(session, schema, *, write=False):
             return None
         if not can_write_in_channel(channel, channel.permissions_for(principals[1])):
             return None
+    if destination.author_is_bot:
+        if "scope" in schema:
+            return {**schema, "scope": {**schema["scope"], "enum": ["user"]}}
+        identifier = {**schema["memory_id"], "description": "ID of a personal memory owned by the requester"}
+        return {**schema, "memory_id": identifier}
     return schema
 
 

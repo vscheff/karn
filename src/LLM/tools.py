@@ -277,9 +277,11 @@ async def show_search_images(session, execution, count, *, can_continue):
         result.fail("NO_IMAGES", "The most recent image search has no usable images left to send.")
 
 
-def reminder_properties(session, properties, *, check_budget=True, lifecycle=False):
+def reminder_properties(session, properties, *, check_budget=True, operation="create"):
     scope = session.discord
     if check_budget and len(session.tool_history) >= session.limits.max_tool_calls:
+        return None
+    if scope and scope.author_is_bot and operation not in ("list", "get"):
         return None
     if scope and (scope.origin.type not in REMINDER_CHANNEL_TYPES
                   or (scope.origin.type == ChannelType.private) != (scope.guild_id is None)
@@ -287,7 +289,7 @@ def reminder_properties(session, properties, *, check_budget=True, lifecycle=Fal
                      (session.user_id, session.guild_id, session.channel_id, session.message_id)):
         return None
     # Keep guild creation independent of read permissions. In DMs every operation requires the verified participant.
-    if lifecycle or session.guild_id is None:
+    if operation != "create" or session.guild_id is None:
         if (scope is None or not scope.prompted or session.chat_completion
                 or not scope.authorized(scope.cached_channel(scope.origin.id), check_private_members=False)):
             return None

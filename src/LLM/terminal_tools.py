@@ -82,6 +82,11 @@ def command_not_allowed():
     return VirtualFileError("COMMAND_NOT_ALLOWED", "Only enabled, reviewed virtual terminal commands can run here.")
 
 
+def require_write_access(scope):
+    if scope.author_is_bot:
+        raise VirtualFileError("PERMISSION_DENIED", "This invocation has read-only terminal access.")
+
+
 async def authorize(session):
     if not terminal_available(session):
         raise VirtualFileError("PERMISSION_DENIED", "Virtual terminal execution is unavailable in this conversation.")
@@ -136,6 +141,8 @@ def parse_operation(scope, command, stdin):
                 raise VirtualFileError("UNSUPPORTED_OPERATION", "Use one input on the first stage and one output on the last stage.")
 
     mutators = [name for name, _ in stages if terminal_policy(name) == "write"]
+    if mutators or output_file:
+        require_write_access(scope)
     if (len(mutators) > 1 or (mutators and (output_file or mutators[0] != stages[-1][0]))
             or (len(stages) > 1 and any(name in AGENT_DIRECT_OPERATIONS for name, _ in stages))
             or ((input_file or stdin is not None) and stages[0][0] in AGENT_DIRECT_OPERATIONS)):
@@ -235,6 +242,7 @@ def append_output(data, state, result):
 
 
 def write_allowance(session):
+    require_write_access(session.discord)
     if session.remaining_seconds < MIN_MUTATION_SECONDS:
         raise VirtualFileError("EXECUTION_LIMIT_EXCEEDED", "The invocation has too little active time for a file mutation.")
 
@@ -367,6 +375,9 @@ async def execute_command(session, execution, command, stdin, *, can_continue):
 
 def terminal_properties(session, properties):
     if terminal_available(session) and session.request_count < session.limits.max_requests:
+        if session.discord.author_is_bot:
+            command = {**properties["command"], "description": "Read-only virtual terminal command or pipeline."}
+            return {**properties, "command": command}
         return properties
     return None
 

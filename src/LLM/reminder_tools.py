@@ -15,9 +15,6 @@ MAX_OFFSET = 1_000
 logger = getLogger("discord.karn.reminders")
 
 
-lifecycle_properties = partial(reminder_properties, lifecycle=True)
-
-
 def range_bound(value, tz):
     from src.Cogs.Reminder import ReminderTimeError
 
@@ -73,7 +70,7 @@ async def run_lifecycle(session, execution, *, can_continue, operation, reminder
     identifier = None
     try:
         # Dispatch already counted this call. Recheck origin and private thread membership before reaching storage.
-        if lifecycle_properties(session, {}, check_budget=False) is None:
+        if reminder_properties(session, {}, check_budget=False, operation=operation) is None:
             raise ReminderOperationError("REMINDER_ACCESS_DENIED", "Reminders are unavailable in this conversation.")
         await scope.verify_origin()
         cog = scope.bot.get_cog("Reminders")
@@ -118,7 +115,8 @@ async def run_lifecycle(session, execution, *, can_continue, operation, reminder
 
 def lifecycle_tool(name, description, schema, operation, *, write=False):
     return Tool(name, description, schema, partial(run_lifecycle, operation=operation), uses_session=True,
-                available_properties=lifecycle_properties, deduplicate=write, required_cog="Reminders")
+                available_properties=partial(reminder_properties, operation=operation),
+                deduplicate=write, required_cog="Reminders")
 
 
 REMINDER_ID = text("Stable reminder ID returned by a reminder tool", 20, required=True)

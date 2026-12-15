@@ -95,6 +95,8 @@ Karn uses GPT-6 Luna through the OpenAI Responses API by default. `$prompt -c` u
 
 When generating a response from the LLM, Karn will include preceeding messages as context for the request. This helps the LLM understand the context of the conversation, allowing for more relevant replies. The exact number of messages included is variable, and depends on the token length of the messages.
 
+When another Discord bot triggers a reply, Karn can read authorized reminders and virtual files but cannot change them or create new ones. The bot can manage personal memories under its own Discord ID. Channel, guild, and global memories are read-only for bots, even with management permissions. These limits apply throughout the request. Bot messages in the history of a human request have no effect on permissions.
+
 On the Responses path, Karn can increase reasoning effort or adjust verbosity when it would materially improve the request. Changes apply to later turns of that invocation and count against the usual execution budgets.
 
 Karn can use the internal `stylize` tool when a complete reply would benefit from focused work on its voice or format. Channel developer messages guide that choice. The rewriter receives the prepared reply and style directions in one independent, tool-free model request. That request counts against the invocation's existing request and time budgets.

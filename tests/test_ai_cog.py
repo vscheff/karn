@@ -510,6 +510,64 @@ class PromptTests(PromptTestCase):
         self.conn.cursor.assert_not_called()
         self.channel.history.assert_not_called()
 
+    async def test_bot_can_inspect_reminders_but_cannot_mutate_them_across_turns(self):
+        author = SimpleNamespace(id=22, bot=True, display_name="Calendar")
+        ctx = self.context_for(self.message(author, "Karn, the meeting is tomorrow."))
+        self.history_messages = [ctx.message, self.message(self.author, "Remind me tomorrow.", message_id=40)]
+        reminders = Reminders.__new__(Reminders)
+        reminders.create_reminder = Mock()
+        reminders.fetch_upcoming_for_user = Mock(return_value=[])
+        reminders.update_pending = Mock()
+        reminders.cancel_pending = Mock()
+        self.bot.get_cog.return_value = reminders
+        find = {"after": None, "before": None, "query": None, "destination_channel_id": None, "offset": None}
+        edit = {"reminder_id": "71", "when": None, "shift_seconds": None, "message": "New title"}
+        self.sdk.responses.create.side_effect = [
+            response(call("get_capabilities", '{"category":"custom"}', "tools"),
+                     call("remind", '{"when":"tomorrow","message":"Meeting"}', "create"), response_id="first"),
+            response(call("list_reminders", dumps(find), "list"),
+                     call("update_reminder", dumps(edit), "edit"),
+                     call("update_reminder", dumps({**edit, "message": None, "shift_seconds": 60}), "shift"),
+                     call("delete_reminder", '{"reminder_id":"71"}', "cancel"),
+                     call("get_channel_info", '{"channel_id":null}', "channel"), response_id="second"),
+            response(text="Tomorrow it is."),
+        ]
+        await self.cog.make_llm_request(ctx)
+
+        first, second, final = [item.kwargs for item in self.sdk.responses.create.await_args_list]
+        self.assertEqual((second["previous_response_id"], final["previous_response_id"]), ("first", "second"))
+        self.assertTrue({"web_search", "image_generation"} <= {tool["type"] for tool in first["tools"]})
+        results = {item["call_id"]: loads(item["output"]) for request in (second, final) for item in request["input"]}
+        for tools in (first["tools"], second["tools"], final["tools"], results["tools"]["data"]["custom_tools"]):
+            names = {tool.get("name") for tool in tools}
+            self.assertTrue({"list_reminders", "get_reminder"} <= names)
+            self.assertTrue(names.isdisjoint({"remind", "update_reminder", "delete_reminder"}))
+        for key in ("create", "edit", "shift", "cancel"):
+            self.assertFalse(results[key]["success"])
+            self.assertEqual(results[key]["side_effect"], "none")
+        self.assertTrue(results["list"]["success"])
+        self.assertEqual(reminders.fetch_upcoming_for_user.call_args.args, (author.id, self.guild.id, self.channel.id))
+        self.assertEqual(results["channel"]["data"]["id"], str(self.channel.id))
+        reminders.create_reminder.assert_not_called()
+        reminders.update_pending.assert_not_called()
+        reminders.cancel_pending.assert_not_called()
+        ctx.send.assert_awaited_once()
+        self.assertEqual(ctx.send.await_args.args, ("Tomorrow it is.",))
+
+    async def test_unprompted_bot_cannot_schedule_even_without_a_cached_member(self):
+        ctx = self.context_for(self.message(SimpleNamespace(id=22, bot=True, display_name="Calendar"), "Tomorrow at noon"))
+        del self.members[ctx.author.id]
+        self.sdk.responses.create.side_effect = [
+            response(call("remind", '{"when":"tomorrow","message":"Meeting"}', "create")),
+            response(text="Tomorrow."),
+        ]
+        await self.cog.make_llm_request(ctx, prompted=False)
+        first, continued = [item.kwargs for item in self.sdk.responses.create.await_args_list]
+        for request in (first, continued):
+            self.assertNotIn("remind", {tool.get("name") for tool in request["tools"]})
+        self.assertEqual(loads(continued["input"][0]["output"])["error"]["code"], "TOOL_UNAVAILABLE")
+        self.bot.get_cog.assert_not_called()
+
     async def test_reminder_tool_creates_one_reminder_and_does_not_repeat_confirmation(self):
         reminders = Reminders.__new__(Reminders)
         reminders.parse_when = Mock(return_value=datetime.now(timezone.utc) + timedelta(days=1))

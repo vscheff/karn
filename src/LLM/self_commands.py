@@ -238,7 +238,8 @@ def describe_command(scope, prefix, app, pipeline_name=None, *, terminal_executi
         {"id": f"{identifier_type}:{name}", "name": name, "aliases": list(prefix.aliases) if prefix else [],
          "category": category, "command_type": command_type, "brief": description, "invocations": invocations,
          "agent_terminal_policy": policy or "unavailable",
-         "agent_terminal_available": bool(policy and terminal_execution and prefix_status == AVAILABLE)},
+         "agent_terminal_available": bool(policy and terminal_execution and prefix_status == AVAILABLE
+                                          and (policy == "read" or not scope.author_is_bot))},
         prefix, app)
 
 

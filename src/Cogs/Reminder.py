@@ -327,7 +327,7 @@ class Reminders(Cog):
         await ctx.send(confirmation)
 
     def create_reminder(self, scope, when_text, message):
-        if scope is None or (scope.guild_id is None and not scope.authorized(scope.origin)):
+        if scope is None or scope.author_is_bot or (scope.guild_id is None and not scope.authorized(scope.origin)):
             raise ReminderOperationError("REMINDER_ACCESS_DENIED", "Reminders are unavailable in this conversation.")
 
         # Add "today" if user only specified a time

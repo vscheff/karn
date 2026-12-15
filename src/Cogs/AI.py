@@ -357,7 +357,7 @@ class AI(Cog):
                                       attachment_limit=getattr(ctx, "filesize_limit", guild_limit), inputs=attachments)
         discovery = None if chat_completion or not prompted else SelfDiscovery(self.build_metadata, self.read_channel_settings)
         terminal = None
-        if not chat_completion and prompted and discord.guild_id is not None and not trigger.author.bot:
+        if not chat_completion and prompted and discord.guild_id is not None:
             reserved = tuple(name.removesuffix(".txt") for name in (
                 RUDE_MESSAGES_FILENAME, RUDE_RESPONSE_FILENAME, NICE_MESSAGES_FILENAME, NICE_RESPONSE_FILENAME,
                 AI_DESCRIPTOR_FILENAME,
@@ -368,7 +368,7 @@ class AI(Cog):
         if terminal:
             tools += (TERMINAL_TOOL,)
         memory = None
-        if self.memory_service and not chat_completion and prompted and not trigger.author.bot:
+        if self.memory_service and not chat_completion and prompted:
             memory = MemoryInvocation(self.memory_service)
             tools += MEMORY_TOOLS
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,

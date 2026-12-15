@@ -207,6 +207,33 @@ class TerminalToolTests(PromptTestCase):
         self.assertEqual(limited.error["code"], "EXECUTION_LIMIT_EXCEEDED")
         self.assertIn("`rules` after checking 1 of 2 files", limited.error["message"])
 
+    async def test_bot_terminal_is_read_only_in_discovery_parsing_and_execution(self):
+        self.author.bot = self.members[self.author.id].bot = True
+        self.reset()
+        self.write_file("notes", "gamma\nalpha\n")
+        self.bot.all_commands["write"] = self.bot.get_command("tee")
+        for command, available in (("cat", True), ("tee", False), ("cp", False), ("mv", False), ("rm", False)):
+            help_result = await self.tool("get_command_help", {"command": command})
+            self.assertEqual(help_result.data["agent_terminal_available"], available)
+        read = await self.execute("cat < notes | sort")
+        self.assertEqual(read.data["stdout"], "alpha\ngamma\n")
+        self.assertEqual((await self.execute('echo "rm notes > file"')).data["stdout"], '"rm notes > file"')
+        with patch("src.LLM.terminal_tools.prepare") as prepare:
+            for command in ("tee new data", "tee notes data", "$write -o notes changed", "cp notes new", "mv notes new",
+                            "rm notes", "rm notes new", "cat notes | tee new", "echo x > new", "sort < notes >> notes"):
+                with self.subTest(command=command):
+                    denied = await self.execute(command)
+                    self.assertEqual((denied.error["code"], denied.side_effect), ("PERMISSION_DENIED", "none"))
+            prepare.assert_not_awaited()
+
+        # Even a misclassified handler cannot commit a planned effect.
+        with patch("src.LLM.terminal_tools.terminal_policy", return_value="read"):
+            self.assertEqual((await self.execute("tee new data")).error["code"], "PERMISSION_DENIED")
+        self.assertEqual((self.state.mutation_attempts, self.state.confirmation_requests, self.state.write_bytes), (0, 0, 0))
+        self.assertEqual(self.read_file("notes"), "gamma\nalpha\n")
+        self.assertFalse(self.exists("new"))
+        self.ctx.send.assert_not_awaited()
+
     async def test_safe_writes_preserve_input_and_repeat_append(self):
         self.assertTrue((await self.execute("tee notes", "  leading ")).success)
         self.assertEqual(self.read_file("notes"), "  leading \n")

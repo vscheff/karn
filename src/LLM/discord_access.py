@@ -70,6 +70,7 @@ class DiscordInvocation:
     trigger_id: int
     trigger_time: object
     prompted: bool
+    author_is_bot: bool
     dm_sender: object = field(default=None, repr=False)
     # Only populated from authorized reads in this invocation.
     sources: dict = field(default_factory=dict, repr=False)
@@ -93,6 +94,7 @@ class DiscordInvocation:
     def from_context(cls, settings, ctx, trigger, prompted):
         guild_id = getattr(ctx.guild, "id", None)
         if (ctx.channel.id != trigger.channel.id or ctx.author.id != trigger.author.id
+                or trigger.author.id == getattr(ctx.bot.user, "id", None)
                 or guild_id != getattr(trigger.guild, "id", None)):
             return None
         dm_sender = None
@@ -103,7 +105,7 @@ class DiscordInvocation:
             # The gateway identifies the sender even when the DM channel has no recipient metadata.
             dm_sender = trigger.author
         return cls(settings, ctx.bot, ctx.channel, guild_id, ctx.author.id, trigger.id, trigger.created_at, prompted,
-                   dm_sender=dm_sender)
+                   author_is_bot=trigger.author.bot, dm_sender=dm_sender)
 
     @property
     def dm_participant(self):
@@ -185,7 +187,7 @@ class DiscordInvocation:
         if not bot_id or not self.bot.intents.members:
             return ()
         bot, requester = guild.get_member(bot_id), guild.get_member(self.user_id)
-        if (bot is None or requester is None or not bot.bot or requester.bot
+        if (bot is None or requester is None or not bot.bot or requester.bot != self.author_is_bot
                 or bot.id != bot_id or requester.id != self.user_id
                 or bot.guild.id != guild.id or requester.guild.id != guild.id):
             return ()
@@ -231,7 +233,7 @@ class DiscordInvocation:
         if self.guild_id is None:
             participant = self.dm_participant
             return (channel is self.origin and channel.type == ChannelType.private
-                    and getattr(participant, "id", None) == self.user_id and not participant.bot)
+                    and getattr(participant, "id", None) == self.user_id and participant.bot == self.author_is_bot)
         guild = self.guild
         if (guild is None or getattr(getattr(channel, "guild", None), "id", None) != guild.id
                 or channel.type not in GUILD_CHANNEL_TYPES):

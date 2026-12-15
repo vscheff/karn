@@ -1065,6 +1065,133 @@ class MemoryToolTests(PromptTestCase):
         dm.channel.recipient = SimpleNamespace(id=23, bot=False)
         self.assertIn("unavailable", await self.conventional(dm, "list"))
 
+    async def test_bot_personal_memories_follow_the_author_through_recall_and_reconciliation(self):
+        self.cog.auto_memory_settings = AutoMemorySettings()
+        author = SimpleNamespace(id=22, bot=True, display_name=self.author.display_name)
+        other_id = await self.record(self.ctx, "I monitor weather in Paris.")
+        ctx = self.context_for(self.message(author, "Karn, I monitor weather in Tokyo."))
+        self.history_messages = [ctx.message]
+        save = self.save_arguments("I monitor weather in Tokyo.")
+        initial, saved = await self.serialized_requests(ctx, [
+            ("save", [custom("save_memory", dumps(save), "create")]), ("done", []),
+        ])
+        self.assertEqual(self.initial_memories(initial), [])
+        value = loads(saved["input"][0]["output"])["data"]["memory_id"]
+        row = self.store.rows[int(value)]
+        self.assertEqual((row.scope, row.owner_id, row.source_message_id), ("user", author.id, ctx.message.id))
+
+        correction = self.context_for(self.message(author, "Karn, I monitor weather in Osaka now.", message_id=42))
+        self.history_messages = [correction.message, ctx.message]
+        edit = {"memory_id": value, "expected_revision": 1, "content": "I monitor weather in Osaka.",
+                "disclosure": None, "expires_at": None, "clear_expiration": False}
+        recalled, continued, final = await self.serialized_requests(correction, [
+            ("lookup", [custom("get_memory", dumps({"memory_id": value}), "get")]),
+            ("updated", [custom("update_memory", dumps(edit), "edit")]), ("done", []),
+        ])
+        self.assertEqual([m["memory_id"] for m in self.initial_memories(recalled)], [value])
+        self.assertEqual(loads(continued["input"][0]["output"])["data"]["content"], save["content"])
+        self.assertEqual(loads(final["input"][0]["output"])["data"]["revision"], 2)
+        for request in (initial, saved, recalled, continued, final):
+            tools = {tool.get("name"): tool for tool in request["tools"]}
+            self.assertEqual(tools["save_memory"]["parameters"]["properties"]["scope"]["enum"], ["user"])
+            self.assertIn("delete_memory", tools)
+            self.assertIn("Read-only", tools["execute_command"]["parameters"]["properties"]["command"]["description"])
+        row = self.store.rows[int(value)]
+        self.assertEqual((row.content, row.revision, row.owner_id), (edit["content"], 2, author.id))
+        session = self.session(correction)
+        for target, revision, error in ((other_id, 1, "MEMORY_NOT_FOUND"), (value, 1, "MEMORY_STATE_CHANGED"), (value, 2, None)):
+            args = {"memory_id": target, "expected_revision": revision}
+            result = await self.invoke_tool(correction, session, "delete_memory", args)
+            self.assertEqual(result.error and result.error["code"], error)
+        self.assertEqual(list(self.store.rows), [int(other_id)])
+
+    async def test_bot_identity_is_rechecked_and_personal_disclosure_is_preserved(self):
+        author = SimpleNamespace(id=22, bot=True, display_name="Calendar")
+        ctx = self.context_for(self.message(author, "Karn, I track events here."))
+        session = self.session(ctx)
+        args = self.save_arguments("I track events here.", disclosure="guild")
+        saved = await self.invoke_tool(ctx, session, "save_memory", args)
+        self.assertEqual((saved.data["scope"], saved.data["disclosure"]), ("user", "guild"))
+        self.members[author.id].bot = False
+        self.assertIsNone(self.tool_definition(session, "get_memory"))
+        blocked = await self.invoke_tool(ctx, session, "get_memory", {"memory_id": saved.data["memory_id"]})
+        self.assertEqual(blocked.error["code"], "MEMORY_UNAVAILABLE")
+        dm = self.dm_context("Karn, what do I track?", author=author)
+        dm.channel.recipient = None
+        session = self.session(dm)
+        hidden = await self.invoke_tool(dm, session, "get_memory", {"memory_id": saved.data["memory_id"]})
+        self.assertEqual(hidden.error["code"], "MEMORY_NOT_FOUND")
+        dm.channel.recipient = SimpleNamespace(id=author.id, bot=False)
+        self.assertIsNone(self.tool_definition(session, "get_memory"))
+
+    async def test_bot_cannot_manage_shared_memories_even_with_manager_or_owner_privileges(self):
+        self.channel.permissions_for.return_value = self.permissions(manage_channels=True)
+        self.members[self.author.id].guild_permissions = Permissions(manage_guild=True)
+        self.bot.owner_id = self.author.id
+        channel = await self.record(self.ctx, "Channel rule", scope="channel")
+        guild = await self.record(self.ctx, "Server rule", scope="guild")
+        public = await self.record(self.dm_context("Set a rule"), "Global rule", scope="global")
+        before = self.store.rows.copy()
+
+        author = SimpleNamespace(id=22, bot=True, display_name="Moderator")
+        ctx = self.context_for(self.message(author, "Karn, change the rules."))
+        self.members[author.id].guild_permissions = Permissions(manage_guild=True)
+        self.bot.owner_id = author.id
+        dm = self.dm_context("Karn, change the rules.", author=author)
+        for scope, value, origin in (("channel", channel, ctx), ("guild", guild, ctx), ("global", public, dm)):
+            session = self.session(origin)
+            read = await self.invoke_tool(origin, session, "get_memory", {"memory_id": value})
+            self.assertEqual(read.data["scope"], scope)
+            target = {"memory_id": value, "expected_revision": 1}
+            edit = {**target, "content": "Changed rule", "disclosure": None, "expires_at": None, "clear_expiration": False}
+            for name, args in (("save_memory", self.save_arguments("New rule", scope)),
+                               ("update_memory", edit), ("delete_memory", target)):
+                with self.subTest(scope=scope, name=name):
+                    denied = await self.invoke_tool(origin, session, name, args)
+                    self.assertEqual((denied.error["code"], denied.side_effect), ("PERMISSION_DENIED", "none"))
+            self.assertEqual(session.memory.mutations, 0)
+        self.assertEqual(self.store.rows, before)
+
+    async def test_only_the_trigger_controls_writes_after_a_terminal_read(self):
+        reminders = await self.load_reminders()
+        self.channel.permissions_for.return_value = self.permissions(manage_channels=True)
+        bot = SimpleNamespace(id=22, bot=True, display_name=self.author.display_name)
+        bot_ctx = self.context_for(self.message(bot, self.ctx.message.content))
+        with TemporaryDirectory() as temp, patch("src.virtual_files.FILE_ROOT_DIR", temp):
+            notes = Path(temp) / str(self.guild.id) / "notes.txt"
+            notes.parent.mkdir()
+            notes.write_text("original\n")
+            for ctx, previous in ((bot_ctx, self.author), (self.ctx, bot)):
+                self.history_messages = [self.message(previous, "Earlier message.", message_id=40)]
+                self.sdk.responses.create.side_effect = [
+                    response(call("execute_command", '{"command":"cat notes","stdin":null}', "read"), response_id="read"),
+                    response(call("execute_command", '{"command":"tee notes extra","stdin":null}', "append"),
+                             call("save_memory", dumps(self.save_arguments("Shared rule", "channel")), "save"),
+                             call("remind", '{"when":"in 1 hour","message":"Meeting"}', "create"), response_id="writes"),
+                    response(text="Finished."),
+                ]
+                await self.cog.make_llm_request(ctx)
+                first, continued, final = [item.kwargs for item in self.sdk.responses.create.await_args_list[-3:]]
+                self.assertEqual(loads(first["input"][-2]["content"][0]["text"])["author_id"], str(previous.id))
+                self.assertEqual(loads(continued["input"][0]["output"])["data"]["stdout"], "original\n")
+                self.assertNotIn("web_search", {tool["type"] for tool in continued["tools"]})
+                for request in (first, continued, final):
+                    tools = {tool.get("name"): tool for tool in request["tools"]}
+                    self.assertEqual("remind" in tools, not ctx.author.bot)
+                    scopes = tools["save_memory"]["parameters"]["properties"]["scope"]["enum"]
+                    self.assertEqual(scopes, ["user"] if ctx.author.bot else EXPECTED_SCOPES)
+                results = [loads(item["output"]) for item in final["input"]]
+                self.assertEqual([r["side_effect"] for r in results], ["none" if ctx.author.bot else "completed"] * 3)
+                if ctx.author.bot:
+                    self.assertTrue(all(r["error"] for r in results))
+                    self.assertEqual(notes.read_text(), "original\n")
+                    self.assertFalse(self.store.rows)
+                    reminders.insert_reminder.assert_not_called()
+            self.assertEqual(notes.read_text(), "original\nextra\n")
+            self.assertEqual(self.store.rows[1].scope, "channel")
+            reminders.insert_reminder.assert_called_once()
+            self.assertEqual(reminders.insert_reminder.call_args.kwargs["owner_id"], self.author.id)
+
     async def test_memory_schemas_are_static_across_guild_permissions(self):
         session = self.session(self.ctx)
         definitions = {tool.name: tool.definition(session) for tool in MEMORY_TOOLS}
