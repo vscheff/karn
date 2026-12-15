@@ -17,8 +17,7 @@ from src.LLM.stylize import MAX_STYLIZE_INSTRUCTION_CHARS, MAX_STYLIZE_RESPONSE_
 MAX_TOOL_ARGUMENT_CHARS = 16_000
 MAX_TOOL_RESULT_CHARS = 64_000
 MAX_SEARCH_IMAGES_PER_CALL = 10
-# Conversational creation uses server text channels and threads.
-REMINDER_CHANNEL_TYPES = THREAD_TYPES | {ChannelType.text, ChannelType.news}
+REMINDER_CHANNEL_TYPES = THREAD_TYPES | {ChannelType.text, ChannelType.news, ChannelType.private}
 MAX_REMINDER_MESSAGE = 1900
 CONFIGURATION_REASONS = ("complex programming", "math or logic", "technical investigation", "analysis or synthesis",
                          "competing constraints", "accuracy or reliability", "deliverable detail")
@@ -278,22 +277,32 @@ async def show_search_images(session, execution, count, *, can_continue):
         result.fail("NO_IMAGES", "The most recent image search has no usable images left to send.")
 
 
-def reminder_properties(session, properties):
-    if len(session.tool_history) >= session.limits.max_tool_calls:
+def reminder_properties(session, properties, *, check_budget=True, lifecycle=False):
+    scope = session.discord
+    if check_budget and len(session.tool_history) >= session.limits.max_tool_calls:
         return None
-    if session.discord and session.discord.origin.type not in REMINDER_CHANNEL_TYPES:
+    if scope and (scope.origin.type not in REMINDER_CHANNEL_TYPES
+                  or (scope.origin.type == ChannelType.private) != (scope.guild_id is None)
+                  or (scope.user_id, scope.guild_id, scope.origin.id, scope.trigger_id) !=
+                     (session.user_id, session.guild_id, session.channel_id, session.message_id)):
         return None
+    # Keep guild creation independent of read permissions. In DMs every operation requires the verified participant.
+    if lifecycle or session.guild_id is None:
+        if (scope is None or not scope.prompted or session.chat_completion
+                or not scope.authorized(scope.cached_channel(scope.origin.id), check_private_members=False)):
+            return None
     return properties
 
 
-async def remind(ctx, execution, when, message):
+async def remind(session, execution, when, message, *, can_continue):
     from src.Cogs.Reminder import ReminderOperationError, ReminderTimeError
 
-    if ctx.channel.type not in REMINDER_CHANNEL_TYPES:
-        return execution.result.fail("TOOL_UNAVAILABLE", "Reminders require a server text channel or thread.")
+    scope = session.discord
+    if scope is None or reminder_properties(session, {}, check_budget=False) is None:
+        return execution.result.fail("TOOL_UNAVAILABLE", "Reminders are unavailable in this conversation.")
 
     try:
-        reminder_id, confirmation = ctx.bot.get_cog("Reminders").create_reminder(ctx, when, message)
+        reminder_id, confirmation = scope.bot.get_cog("Reminders").create_reminder(scope, when, message)
     except ReminderTimeError as error:
         execution.result.fail("INVALID_REMINDER_TIME", str(error))
         await execution.send(str(error))
@@ -382,14 +391,14 @@ TOOLS = (
          {"count": {"type": "integer", "description": "Number of search results requested for Discord delivery", "minimum": 1,
                     "maximum": MAX_SEARCH_IMAGES_PER_CALL}},
          show_search_images, uses_session=True, available_properties=image_delivery_properties, deduplicate=False),
-    Tool("remind", "Creates and schedules one reminder in this channel. Use for both 'remind me' and 'remind us'. "
+    Tool("remind", "Creates and schedules one reminder in this channel, thread, or DM. Use for both 'remind me' and 'remind us'. "
          "Karn posts here and pings only the requester. Call once per requested time, including multiple reminders "
          "before an event or at regular intervals over a specified period.",
          {"when": {"type": "string", "description": "One local date and time (YYYY-MM-DD HH:MM) or time relative to now "
                    "(e.g. in 45 minutes). Convert event offsets to absolute dates and times.", "maxLength": 200},
           "message": {"type": "string", "description": "Reminder text to post in this channel when due",
                       "maxLength": MAX_REMINDER_MESSAGE}},
-         remind, external_effect=True, available_properties=reminder_properties, required_cog="Reminders"),
+         remind, external_effect=True, uses_session=True, available_properties=reminder_properties, required_cog="Reminders"),
     Tool("readme", "Retrieves Karn's README for general documentation and broader feature explanations.",
          {}, readme),
     Tool("configure_response", "Adjusts reasoning effort or verbosity for the next turn of the current invocation.",

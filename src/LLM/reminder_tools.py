@@ -4,29 +4,18 @@ from json import dumps
 from logging import getLogger
 from zoneinfo import ZoneInfo
 
-from discord import ChannelType
-
 from src.LLM.context import get_token_len
 from src.LLM.discord_access import DiscordReadError
 from src.LLM.discord_tools import integer, text
-from src.LLM.tools import MAX_REMINDER_MESSAGE, REMINDER_CHANNEL_TYPES, Tool
+from src.LLM.tools import MAX_REMINDER_MESSAGE, Tool, reminder_properties
 
 
 PAGE_SIZE = 10
 MAX_OFFSET = 1_000
-VALID_ORIGINS = REMINDER_CHANNEL_TYPES | {ChannelType.private}
 logger = getLogger("discord.karn.reminders")
 
 
-def lifecycle_properties(session, properties, *, check_budget=True):
-    scope = session.discord
-    if (scope is None or not scope.prompted or session.chat_completion or scope.origin.type not in VALID_ORIGINS
-            or (scope.user_id, scope.guild_id, scope.origin.id, scope.trigger_id) !=
-               (session.user_id, session.guild_id, session.channel_id, session.message_id)
-            or (check_budget and len(session.tool_history) >= session.limits.max_tool_calls)
-            or not scope.authorized(scope.cached_channel(scope.origin.id), check_private_members=False)):
-        return None
-    return properties
+lifecycle_properties = partial(reminder_properties, lifecycle=True)
 
 
 def range_bound(value, tz):
@@ -64,7 +53,7 @@ def list_pending(cog, scope, destination, tz, *, after, before, query, destinati
     from src.Cogs.Reminder import ReminderOperationError, ReminderTimeError, reminder_id
 
     if destination_channel_id is not None and reminder_id(destination_channel_id) != scope.origin.id:
-        raise ReminderOperationError("REMINDER_ACCESS_DENIED", "You can only find reminders for the current channel or thread.")
+        raise ReminderOperationError("REMINDER_ACCESS_DENIED", "You can only find reminders for the current conversation.")
     start, end = range_bound(after, tz), range_bound(before, tz)
     if start is not None and end is not None and start >= end:
         raise ReminderTimeError("The start of the range must be earlier than the end.")

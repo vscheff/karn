@@ -339,7 +339,7 @@ All hat commands (excluding `$list` and `$set_default`) use the hat set as defau
 - `top` - Sends the highest rated items in the server. By default this command sends the five highest items. You can specify the number of items to send by including an integer argument: `$top 10`.
 
 ### Reminders
-- `remind` - Sets a reminder for a given time. This will ping the user who set the reminder at the given time with the provided message. The input time and message are seperated by the `/` character: `$remind <when> / <message>`. The time can be given as an absolute time: `$remind 01/15/2026 12:30 / Birthday Party`, or as a relative time: `$remind tomorrow at noon / call my mom`. You can use the argument `list` to view your upcoming reminders in the current server channel or thread: `$remind list`.
+- `remind` - Ask Karn “Remind me tomorrow to continue programming” or use `$remind tomorrow at noon / call my mom`. For an exact time, use a date and time such as `$remind 2027-01-15 12:30 / Birthday Party`. Karn posts the reminder in the original server text channel, thread, or one-to-one DM and pings only you. Use `$remind list` to see your pending reminders in that conversation. DM reminders stay out of server listings.
 
 Ask Karn in the original conversation to find, inspect, reschedule, edit, or cancel one of your pending reminders. For example, ask “Move my dentist reminder to Friday at 3 PM” or “When did I create my backup reminder?” The local timezone defaults to `America/Detroit`. The prefix and slash commands accept the same `<when> / <message>` syntax. Existing reminders without owners stay scheduled and do not appear in user listings.
 

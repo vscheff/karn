@@ -321,12 +321,78 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
         identifier, = self.sql("SELECT id FROM Reminders")[0]
         self.assertEqual(self.get_row(identifier, ctx).owner_id, self.owner.id)
         self.assertTrue((await self.invoke("get_reminder", {"reminder_id": str(identifier)}, ctx=ctx)).success)
+        slash = self.context(self.owner, direct, slash=True)
+        await Reminders.remind.callback(self.reminders, slash, args="list")
+        self.assertIn("Direct fixture", slash.send.await_args.args[0])
+        self.assertEqual(slash.send.await_args.kwargs["allowed_mentions"].to_dict(), {"parse": []})
         cached = Mock(spec=DMChannel, recipient=self.owner)
         self.channels[direct.id] = cached
         self.sql("UPDATE Reminders SET remind_at_utc = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND")
         await self.reminders.dispatch_due()
         cached.send.assert_awaited_once()
         self.assertIn("Direct fixture", cached.send.await_args.args[0])
+
+    async def test_dm_reminders_reject_unprompted_creation_and_misdirected_delivery(self):
+        self.reminders.initialize()
+        direct = self.add_channel(37, None, kind=ChannelType.private, recipient=self.owner)
+        dm = self.context(self.owner, direct, slash=True)
+        automatic = self.dispatcher(dm, prompted=False)
+        blocked = await self.invoke("remind", {"when": "tomorrow", "message": "Unrequested"}, ctx=dm, dispatcher=automatic)
+        self.assertEqual(blocked.error["code"], "TOOL_UNAVAILABLE")
+        self.assertEqual(self.sql("SELECT id FROM Reminders"), [])
+        for wrong_channel in (Mock(spec=TextChannel, guild=self.guild), Mock(spec=DMChannel, recipient=self.other)):
+            await Reminders.remind.callback(self.reminders, dm, args="tomorrow / Private fixture")
+            self.assertIn("Reminder #", dm.send.await_args.args[0])
+            self.channels[direct.id] = wrong_channel
+            self.sql("UPDATE Reminders SET remind_at_utc = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND")
+            with self.assertLogs("discord.karn.reminders", level="WARNING"):
+                await self.reminders.dispatch_due()
+            wrong_channel.send.assert_not_awaited()
+
+    async def test_dm_tool_lifecycle_stays_in_the_original_dm_through_delivery(self):
+        self.reminders.initialize()
+        direct = self.add_channel(37, None, kind=ChannelType.private)
+        dm = self.context(self.owner, direct)
+        args = {"when": "tomorrow", "message": "continue programming"}
+        created = await self.invoke("remind", args, ctx=dm)
+        self.assertTrue(created.success, created.error)
+        identifier = created.data["reminder_id"]
+        target = {"reminder_id": str(identifier)}
+        row = self.get_row(identifier, dm)
+        self.assertEqual((row.owner_id, row.author_id, row.guild_id, row.channel_id), (11, 11, 0, direct.id))
+        listed = await self.invoke("list_reminders", LIST, ctx=dm)
+        self.assertEqual([r["reminder_id"] for r in listed.data["reminders"]], [str(identifier)])
+        changed = await self.invoke("update_reminder", {**target, **UPDATE, "shift_seconds": 3600,
+                                                        "message": "Private programming <@12>"}, ctx=dm)
+        self.assertEqual(changed.side_effect, "completed")
+        inspection = (await self.invoke("get_reminder", target, ctx=dm)).data
+        self.assertEqual((inspection["message"], inspection["guild_id"], inspection["channel_id"]),
+                         ("Private programming <@12>", None, str(direct.id)))
+        self.assertEqual(datetime.fromisoformat(inspection["scheduled_at_utc"]), as_utc(row.remind_at_utc) + timedelta(hours=1))
+        await Reminders.remind.callback(self.reminders, dm, args="list")
+        self.assertIn(inspection["message"], dm.send.await_args.args[0])
+
+        self.assertEqual((await self.invoke("list_reminders", LIST)).data["reminders"], [])
+        await Reminders.remind.callback(self.reminders, self.principal, args="list")
+        self.assertNotIn(inspection["message"], self.principal.send.await_args.args[0])
+        for name, fields in (("get_reminder", {}), ("update_reminder", {**UPDATE, "message": "Public"}), ("delete_reminder", {})):
+            rejected = await self.invoke(name, {**target, **fields})
+            self.assertEqual(rejected.error["code"], "REMINDER_NOT_FOUND")
+            self.assertNotIn(inspection["message"], rejected.to_json())
+
+        second = await self.invoke("remind", {**args, "message": "Cancel this"}, ctx=dm)
+        cancelled = await self.invoke("delete_reminder", {"reminder_id": str(second.data["reminder_id"])}, ctx=dm)
+        self.assertEqual(cancelled.data["status"], "cancelled")
+        self.assertEqual(self.sql("SELECT id FROM Reminders"), [(identifier,)])
+        self.sql("UPDATE Reminders SET remind_at_utc = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND")
+        del self.channels[direct.id]
+        destination = self.bot.fetch_channel.return_value = Mock(spec=DMChannel, recipient=self.owner)
+        await self.reminders.dispatch_due()
+        self.bot.fetch_channel.assert_awaited_once_with(direct.id)
+        destination.send.assert_awaited_once()
+        self.assertIn(inspection["message"], destination.send.await_args.args[0])
+        self.assertEqual(destination.send.await_args.kwargs["allowed_mentions"].to_dict(), {"users": [11], "parse": []})
+        self.assertEqual(self.sql("SELECT id FROM Reminders"), [])
 
     async def test_uncertain_commit_is_not_retried_and_persistence_failures_have_safe_results(self):
         self.reminders.initialize()

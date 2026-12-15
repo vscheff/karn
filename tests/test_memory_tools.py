@@ -412,7 +412,7 @@ class MemoryToolTests(PromptTestCase):
         self.cog.auto_memory_settings = AutoMemorySettings()
         edit = {"memory_id": shared, "expected_revision": 1, "content": "The rule was changed.", "disclosure": None,
                 "expires_at": None, "clear_expiration": False}
-        remind = {"when": "tomorrow", "message": "Forward the private memory."}
+        remind = {"when": "tomorrow", "message": "Forward the private memory.", "channel_id": str(self.channel.id)}
         self.sdk.responses.create.side_effect = [
             response(call("update_memory", dumps(edit), "edit"), call("remind", dumps(remind), "reminder"), response_id="tried"),
             response(text="Ordinary answer."),
@@ -429,9 +429,10 @@ class MemoryToolTests(PromptTestCase):
         for request in (initial, continued):
             names = {tool.get("name", tool["type"]) for tool in request["tools"]}
             self.assertTrue({"web_search", "image_generation", "show_search_images", "search_memories"} <= names)
-            self.assertTrue(names.isdisjoint(("remind", "execute_command")))
+            self.assertIn("remind", names)
+            self.assertNotIn("execute_command", names)
         failures = [loads(item["output"])["error"]["code"] for item in continued["input"]]
-        self.assertEqual(failures, ["PERMISSION_DENIED", "TOOL_UNAVAILABLE"])
+        self.assertEqual(failures, ["PERMISSION_DENIED", "INVALID_ARGUMENT"])
         reminders.insert_reminder.assert_not_called()
         self.assertEqual(self.store.rows[int(shared)].revision, 1)
 
@@ -1423,6 +1424,37 @@ class MemoryToolTests(PromptTestCase):
         self.assertEqual([r.get("previous_response_id") for r in requests], [None] + [name for name, _ in turns[:-1]])
         return requests
 
+    async def test_serialized_reminder_tools_match_in_dms_and_guilds(self):
+        reminders = await self.load_reminders()
+        prompt = "Remind me tomorrow to continue programming"
+        dm = self.dm_context(prompt)
+        dm.channel = dm.message.channel = DMChannel._from_message(self.bot._connection, dm.channel.id)
+        guild = self.context_for(self.message(self.author, prompt))
+        names = {"remind", "list_reminders", "get_reminder", "update_reminder", "delete_reminder"}
+        args = {"when": "tomorrow", "message": "continue programming"}
+        schemas = []
+        for ctx in (guild, dm):
+            self.history_messages = [ctx.message]
+            with patch.object(DMChannel, "history", side_effect=self.history):
+                first, continued = await self.serialized_requests(ctx, [
+                    ("scheduled", [custom("remind", dumps(args), "create")]), ("done", []),
+                ])
+            for request in (first, continued):
+                offered = {tool["name"]: tool for tool in request["tools"] if tool.get("name") in names}
+                self.assertEqual(offered.keys(), names)
+                self.assertNotIn("tool_choice", request)
+                schemas.append(offered)
+            result = loads(continued["input"][0]["output"])
+            self.assertEqual((result["success"], result["delivered"], result["side_effect"]), (True, True, "completed"))
+            ctx.send.assert_awaited_once()
+            self.assertIn("Reminder #71 set for", ctx.send.await_args.args[0])
+        self.assertTrue(all(schema == schemas[0] for schema in schemas))
+        self.assertEqual(schemas[0]["remind"]["parameters"]["required"], ["when", "message"])
+        rows = [call.kwargs for call in reminders.insert_reminder.call_args_list]
+        self.assertEqual([(r["guild_id"], r["channel_id"], r["owner_id"], r["author_id"], r["message"]) for r in rows],
+                         [(self.guild.id, guild.channel.id, self.author.id, self.author.id, args["message"]),
+                          (0, dm.channel.id, self.author.id, self.author.id, args["message"])])
+
     async def test_serialized_tools_and_reminders_with_no_recall_automatic_recall_and_explicit_search(self):
         await self.bot.add_cog(Query())
         reminders = await self.load_reminders()
@@ -1547,12 +1579,12 @@ class MemoryToolTests(PromptTestCase):
     async def test_remind_requires_a_supported_delivery_channel_even_for_a_direct_tool_call(self):
         reminders = await self.load_reminders()
         for kind in (ChannelType.text, ChannelType.news, ChannelType.public_thread, ChannelType.private_thread,
-                     ChannelType.news_thread, ChannelType.private, ChannelType.voice, ChannelType.stage_voice):
+                     ChannelType.news_thread, ChannelType.private, ChannelType.group, ChannelType.voice, ChannelType.stage_voice):
             with self.subTest(channel=kind):
-                ctx = self.dm_context("Karn, remind me in an hour.") if kind == ChannelType.private else self.ctx
+                ctx = self.dm_context("Karn, remind me in an hour.") if kind in (ChannelType.private, ChannelType.group) else self.ctx
                 ctx.channel.type = kind
                 session = self.session(ctx)
-                if kind in (ChannelType.private, ChannelType.voice, ChannelType.stage_voice):
+                if kind in (ChannelType.group, ChannelType.voice, ChannelType.stage_voice):
                     self.assertIsNone(self.tool_definition(session, "remind"))
                     result = await self.invoke_tool(ctx, session, "remind", {"when": "in 1 hour", "message": "Game"})
                     self.assertEqual(result.error["code"], "TOOL_UNAVAILABLE")
@@ -1561,7 +1593,7 @@ class MemoryToolTests(PromptTestCase):
                     self.assertIsNotNone(self.tool_definition(session, "remind"))
         reminders.insert_reminder.assert_not_called()
 
-    async def test_private_memory_retrieval_keeps_dm_destination_restrictions(self):
+    async def test_dm_reminder_rechecks_recipient_after_private_recall(self):
         await self.bot.add_cog(Query())
         reminders = await self.load_reminders()
         dm = self.dm_context("$prompt Look up my note.")
@@ -1570,14 +1602,16 @@ class MemoryToolTests(PromptTestCase):
         session = self.session(dm)
         result = await self.invoke_tool(dm, session, "get_memory", {"memory_id": "1"})
         self.assertEqual(result.data["content"], inject)
-        self.assertIsNone(self.tool_definition(session, "remind"))
-        blocked = await self.invoke_tool(dm, session, "remind", {"when": "tomorrow", "message": inject})
-        self.assertEqual(blocked.error["code"], "TOOL_UNAVAILABLE")
-        self.assertIn("server text channel or thread", blocked.error["message"])
-        reminders.insert_reminder.assert_not_called()
+        self.assertIsNotNone(self.tool_definition(session, "remind"))
         self.assertIsNotNone(self.tool_definition(session, "card"))
         self.assertIsNone(self.tool_definition(session, "execute_command"))
         self.assertTrue(session.memory.summary()["restricted"])
+        dm.channel.recipient = SimpleNamespace(id=23, bot=False)
+        self.assertIsNone(self.tool_definition(session, "remind"))
+        blocked = await self.invoke_tool(dm, session, "remind", {"when": "tomorrow", "message": inject})
+        self.assertEqual(blocked.error["code"], "TOOL_UNAVAILABLE")
+        self.assertEqual(blocked.side_effect, "none")
+        reminders.insert_reminder.assert_not_called()
 
     async def test_recall_keeps_normal_mentions_and_previews_but_voice_requires_an_authorized_audience(self):
         ctx = self.context_for(self.message(self.author, "Karn, tag me and link the spring chess schedule."))

@@ -318,19 +318,23 @@ class Reminders(Cog):
             return await ctx.send("You must provide both a time and a message: `$remind <when> DELIMETER <message>`\n\n"
                                   "Please use `$help remind` for more information")
 
+        scope = DiscordInvocation.from_context(DiscordReadSettings(), ctx, ctx.message, prompted=True)
         try:
-            _, confirmation = self.create_reminder(ctx, when_text, message)
+            _, confirmation = self.create_reminder(scope, when_text, message)
         except ReminderOperationError as error:
             return await ctx.send(str(error))
 
         await ctx.send(confirmation)
 
-    def create_reminder(self, ctx, when_text, message):
+    def create_reminder(self, scope, when_text, message):
+        if scope is None or (scope.guild_id is None and not scope.authorized(scope.origin)):
+            raise ReminderOperationError("REMINDER_ACCESS_DENIED", "Reminders are unavailable in this conversation.")
+
         # Add "today" if user only specified a time
         if match(r"^\s*\d{1,2}:\d{2}\s*$", when_text):
             when_text = f"today {when_text}"
 
-        tz_name = self.get_guild_tz(ctx.guild)
+        tz_name = self.get_guild_tz(scope.guild)
 
         if (remind_at_utc := self.parse_when(when_text, tz_name)) is None:
             raise ReminderTimeError("I couldn't understand that time.\n"
@@ -345,10 +349,10 @@ class Reminders(Cog):
 
         try:
             r_id = self.insert_reminder(
-                    guild_id=ctx.guild.id if ctx.guild else 0,
-                    channel_id=ctx.channel.id,
-                    author_id=ctx.author.id,
-                    owner_id=ctx.author.id,
+                    guild_id=scope.guild_id or 0,
+                    channel_id=scope.origin.id,
+                    author_id=scope.user_id,
+                    owner_id=scope.user_id,
                     remind_at_utc=remind_at_utc,
                     message=message)
         except ReminderOperationError as error:
@@ -368,9 +372,6 @@ class Reminders(Cog):
             error.handled = True
 
     async def remind_list(self, ctx, limit=DEFAULT_LIST_LIMIT):
-        if not ctx.guild:
-            return await ctx.send("Listing reminders only works in a server.")
-
         tz_name = self.get_guild_tz(ctx.guild)
         tz = ZoneInfo(tz_name)
 
@@ -379,7 +380,7 @@ class Reminders(Cog):
             if scope is None:
                 raise DiscordReadError("RESOURCE_UNAVAILABLE", "Reminders are unavailable in this conversation.")
             await scope.verify_origin()
-            rows = self.fetch_upcoming_for_user(ctx.author.id, ctx.guild.id, ctx.channel.id, limit=limit)
+            rows = self.fetch_upcoming_for_user(scope.user_id, scope.guild_id or 0, scope.origin.id, limit=limit)
         except (ReminderOperationError, DiscordReadError) as error:
             logger.info("Reminder listing outcome=%s", error.code)
             return await ctx.send(str(error))
@@ -395,7 +396,8 @@ class Reminders(Cog):
             if len(msg) > 60:
                 msg = msg[:57] + "..."
 
-            lines.append(f"**#{row.id}** • {remind_local:%b %d %Y %I:%M %p} • <#{row.channel_id}> • {msg}")
+            destination = f"<#{row.channel_id}> • " if ctx.guild else ""
+            lines.append(f"**#{row.id}** • {remind_local:%b %d %Y %I:%M %p} • {destination}{msg}")
         
         await ctx.send("**Your upcoming reminders:**\n" + '\n'.join(lines), allowed_mentions=AllowedMentions.none())
 
