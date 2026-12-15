@@ -20,6 +20,7 @@ from tests.test_llm_agent import call, completion, response
 from tests.test_memory_embeddings import embedding_response
 
 from src.Cogs.Memory import Memory, command_arguments
+from src.Cogs.Reminder import Reminders
 from src.Cogs.Terminal import Terminal
 from src.LLM.client import OpenAIClient
 from src.LLM.confirmation import ConfirmationLimits
@@ -1391,6 +1392,64 @@ class MemoryToolTests(PromptTestCase):
         blocked = await self.invoke_tool(thread_ctx, state, "get_memory", {"memory_id": value})
         self.assertFalse(blocked.success)
         self.assertNotIn("Private thread house rule", blocked.to_json())
+
+    async def test_public_memory_hides_remind_on_initial_or_subsequent_requests_with_cog_loaded(self):
+        reminders = Reminders.__new__(Reminders)
+        reminders.create_reminder = Mock()
+        await self.bot.add_cog(reminders)
+        ctx = self.context_for(self.message(self.author, "Karn, remind us in an hour about the spring chess tournament."))
+        self.history_messages = [ctx.message]
+        memory_id = await self.record(ctx, "The spring chess tournament is a team event.", disclosure="public")
+        for automatic in (False, True):
+            with self.subTest(automatic=automatic):
+                self.cog.auto_memory_settings = AutoMemorySettings(enabled=automatic)
+                requests = []
+
+                def provider(request):
+                    requests.append(loads(request.content))
+                    if not automatic and len(requests) == 1:
+                        name, args = "get_memory", {"memory_id": memory_id}
+                    elif len(requests) == (1 if automatic else 2):
+                        name, args = "remind", {"when": "in 1 hour", "message": "Tournament"}
+                    else:
+                        output = {"type": "message", "role": "assistant", "id": "msg_done", "status": "completed",
+                                  "content": [{"type": "output_text", "text": "No reminder was set.", "annotations": []}]}
+                        return Response(200, json={"id": "done", "status": "completed", "output": [output]})
+                    output = {"type": "function_call", "name": name, "call_id": name, "status": "completed", "arguments": dumps(args)}
+                    return Response(200, json={"id": name, "status": "completed", "output": [output]})
+
+                async with AsyncOpenAI(api_key="mock-karn-key", base_url="https://example.test/v1", max_retries=0,
+                                       http_client=AsyncClient(transport=MockTransport(provider))) as sdk:
+                    self.cog.agent.client = OpenAIClient(sdk)
+                    await self.cog.make_llm_request(ctx)
+
+                self.assertEqual(bool(self.initial_memories(requests[0])), automatic)
+                names = [{tool.get("name", tool["type"]) for tool in req["tools"]} for req in requests]
+                self.assertEqual(["remind" in tools for tools in names], [False, False] if automatic else [True, False, False])
+                self.assertTrue(all("web_search" in tools for tools in names))
+                self.assertIn("disables reminder creation", requests[-1]["instructions"])
+                result = loads(requests[-1]["input"][0]["output"])
+                self.assertEqual(result["error"]["code"], "MEMORY_OUTPUT_RESTRICTED")
+                reminders.create_reminder.assert_not_called()
+
+    async def test_remind_requires_a_supported_delivery_channel_even_for_a_direct_tool_call(self):
+        reminders = Reminders.__new__(Reminders)
+        reminders.create_reminder = Mock()
+        await self.bot.add_cog(reminders)
+        for kind in (ChannelType.text, ChannelType.news, ChannelType.public_thread, ChannelType.private_thread,
+                     ChannelType.news_thread, ChannelType.private, ChannelType.voice, ChannelType.stage_voice):
+            with self.subTest(channel=kind):
+                ctx = self.dm_context("Karn, remind me in an hour.") if kind == ChannelType.private else self.ctx
+                ctx.channel.type = kind
+                session = self.session(ctx)
+                if kind in (ChannelType.private, ChannelType.voice, ChannelType.stage_voice):
+                    self.assertIsNone(self.tool_definition(session, "remind"))
+                    result = await self.invoke_tool(ctx, session, "remind", {"when": "in 1 hour", "message": "Game"})
+                    self.assertEqual(result.error["code"], "TOOL_UNAVAILABLE")
+                    self.assertEqual(result.side_effect, "none")
+                else:
+                    self.assertIsNotNone(self.tool_definition(session, "remind"))
+        reminders.create_reminder.assert_not_called()
 
     async def test_private_memory_retrieval_keeps_outbound_and_persistent_tool_restrictions(self):
         dm = self.dm_context("$prompt Look up my note.")

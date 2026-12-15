@@ -2,12 +2,13 @@ from asyncio import CancelledError
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from discord import AllowedMentions
+from discord import AllowedMentions, ChannelType
 from functools import partial
 from json import dumps, loads
 from time import monotonic
 from typing import Callable, Optional
 
+from src.LLM.discord_access import THREAD_TYPES
 from src.LLM.session import ADAPTIVE_REASONING_LEVELS, LUNA_REASONING_LEVELS, VERBOSITY_LEVELS
 from src.LLM.stylize import MAX_STYLIZE_INSTRUCTION_CHARS, MAX_STYLIZE_RESPONSE_CHARS, StylizeRequest, \
                            prepare_stylization, stylize_properties
@@ -16,6 +17,8 @@ from src.LLM.stylize import MAX_STYLIZE_INSTRUCTION_CHARS, MAX_STYLIZE_RESPONSE_
 MAX_TOOL_ARGUMENT_CHARS = 16_000
 MAX_TOOL_RESULT_CHARS = 64_000
 MAX_SEARCH_IMAGES_PER_CALL = 10
+# Reminders.dispatch_due only delivers to Discord TextChannel and Thread destinations.
+REMINDER_CHANNEL_TYPES = THREAD_TYPES | {ChannelType.text, ChannelType.news}
 CONFIGURATION_REASONS = ("complex programming", "math or logic", "technical investigation", "analysis or synthesis",
                          "competing constraints", "accuracy or reliability", "deliverable detail")
 
@@ -282,8 +285,19 @@ async def show_search_images(session, execution, count, *, can_continue):
         result.fail("NO_IMAGES", "The most recent image search has no usable images left to send.")
 
 
+def reminder_properties(session, properties):
+    if len(session.tool_history) >= session.limits.max_tool_calls:
+        return None
+    if session.discord and session.discord.origin.type not in REMINDER_CHANNEL_TYPES:
+        return None
+    return properties
+
+
 async def remind(ctx, execution, when, message):
     from src.Cogs.Reminder import ReminderTimeError
+
+    if ctx.channel.type not in REMINDER_CHANNEL_TYPES:
+        return execution.result.fail("TOOL_UNAVAILABLE", "Reminders require a server text channel or thread.")
 
     try:
         reminder_id, confirmation = ctx.bot.get_cog("Reminders").create_reminder(ctx, when, message)
@@ -372,10 +386,13 @@ TOOLS = (
          {"count": {"type": "integer", "description": "Number of search results requested for Discord delivery", "minimum": 1,
                     "maximum": MAX_SEARCH_IMAGES_PER_CALL}},
          show_search_images, uses_session=True, available_properties=image_delivery_properties, deduplicate=False),
-    Tool("remind", "Sets a reminder in this channel for the requesting user at the specified time",
-         {"when": {"type": "string", "description": "Absolute or relative time, e.g. tomorrow at 4:20pm", "maxLength": 200},
-          "message": {"type": "string", "description": "Message that will be sent with the reminder", "maxLength": 1900}},
-         remind, external_effect=True, required_cog="Reminders", persists_conversation=True),
+    Tool("remind", "Creates and schedules one reminder in this channel. Use for both 'remind me' and 'remind us'. "
+         "Karn posts here and pings only the requester. Call once per requested time, including multiple reminders "
+         "before an event or at regular intervals over a specified period.",
+         {"when": {"type": "string", "description": "One local date and time (YYYY-MM-DD HH:MM) or time relative to now "
+                   "(e.g. in 45 minutes). Convert event offsets to absolute dates and times.", "maxLength": 200},
+          "message": {"type": "string", "description": "Reminder text to post in this channel when due", "maxLength": 1900}},
+         remind, external_effect=True, available_properties=reminder_properties, required_cog="Reminders", persists_conversation=True),
     Tool("readme", "Retrieves Karn's README for general documentation and broader feature explanations.",
          {}, readme),
     Tool("configure_response", "Adjusts reasoning effort or verbosity for the next turn of the current invocation.",
