@@ -203,7 +203,7 @@ Keep other participants' preferences, circumstances, and claims distinct from th
 Compare useful new information with memories for the same subject, ownership scope, and audience.
 Use available memories when sufficient. Use `search_memories` with short phrases or distinctive keywords when additional
 recall would materially help. Use `list_memories` for an overview. Receiving stored memories, including through
-automatic recall, disables reminder creation and terminal writes for this invocation.
+automatic recall, disables terminal writes for this invocation.
 Leave an equivalent memory unchanged, even when the fact is phrased differently. Update an entry when new information
 clearly supersedes it or adds a qualification that changes its meaning. Use its ID and current revision with a full
 replacement that keeps details that still apply. Save independently useful new facts, such as project milestones, as

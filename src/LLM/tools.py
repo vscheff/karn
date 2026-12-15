@@ -97,10 +97,6 @@ class Tool:
     required_cog: Optional[str] = None
     verbatim_properties: tuple = ()
     resource_scoped_effects: bool = False
-    persists_conversation: bool = False
-
-    def blocked_after_memory(self, session):
-        return bool(self.persists_conversation and session.memory and session.memory.read_content)
 
     def cog_loaded(self, session):
         if self.required_cog and session.discord:
@@ -110,8 +106,7 @@ class Tool:
         return True
 
     def definition(self, session):
-        if (not self.cog_loaded(session) or self.blocked_after_memory(session)
-                or (self.outbound and session.discord and session.discord.retrieved_data)):
+        if not self.cog_loaded(session) or (self.outbound and session.discord and session.discord.retrieved_data):
             return None
         properties = self.available_properties(session, self.properties) if self.available_properties else self.properties
         if properties is None:
@@ -194,9 +189,6 @@ class ToolDispatcher:
                 if not standalone:
                     result.fail("STYLIZE_MIXED_CALLS", "Complete the other tools first. Use stylize as the only call in the final turn.")
                     return result
-            if tool.blocked_after_memory(self.session):
-                result.fail("MEMORY_OUTPUT_RESTRICTED", "That persistent action is unavailable after reading memories in this invocation.")
-                return result
             if tool.outbound and scope and scope.retrieved_data:
                 result.fail("TOOL_UNAVAILABLE", "External lookups are unavailable after retrieving Discord data.")
                 return result
@@ -392,7 +384,7 @@ TOOLS = (
          {"when": {"type": "string", "description": "One local date and time (YYYY-MM-DD HH:MM) or time relative to now "
                    "(e.g. in 45 minutes). Convert event offsets to absolute dates and times.", "maxLength": 200},
           "message": {"type": "string", "description": "Reminder text to post in this channel when due", "maxLength": 1900}},
-         remind, external_effect=True, available_properties=reminder_properties, required_cog="Reminders", persists_conversation=True),
+         remind, external_effect=True, available_properties=reminder_properties, required_cog="Reminders"),
     Tool("readme", "Retrieves Karn's README for general documentation and broader feature explanations.",
          {}, readme),
     Tool("configure_response", "Adjusts reasoning effort or verbosity for the next turn of the current invocation.",
