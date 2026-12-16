@@ -76,13 +76,18 @@ class OpenAIClient:
             else:
                 turn.status = "incomplete_response"
             return turn
-        if response.status not in (None, "completed"):
+        if response.status not in (None, "completed") or getattr(response, "error", None) is not None:
             turn.status = "failed_response"
             return turn
 
         turn.calls = tuple(ToolCall(item.call_id, item.name, item.arguments if item.status in (None, "completed") else None)
                            for item in turn.output if item.type == "function_call")
         turn.text = response.output_text
+        # Silence after delivery is meaningful only on a completed final turn.
+        if not turn.calls and not turn.text.strip() and (
+                response.status is None or any(item.type == "message" and getattr(item, "status", None) != "completed"
+                                               for item in turn.output)):
+            turn.status = "incomplete_response"
         return turn
 
     async def request_stylization(self, session, response, instructions, settings, seconds):

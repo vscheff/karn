@@ -659,6 +659,75 @@ class PromptTests(PromptTestCase):
         self.assertEqual(result["data"]["recurrence"]["remaining_count"], 6)
         self.ctx.send.assert_awaited_once()
 
+    async def test_annual_reminder_corrected_after_validation_needs_no_second_confirmation(self):
+        self.ctx = self.context_for(self.message(self.author, "Karn, remind me every May 1 at 9am to renew my pass."))
+        self.history_messages = [self.ctx.message]
+        reminders = Reminders.__new__(Reminders)
+        reminders.has_recurrence = True
+        reminders.fetch_upcoming_for_user = Mock(return_value=[])
+        reminders.insert_reminder = Mock(return_value=88)
+        self.bot.get_cog.return_value = reminders
+        find = dict(after=None, before=None, query=None, destination_channel_id=None, offset=None, recurring=True)
+        annual = dict(frequency="annual", month=5, day_of_month=1, local_time="09:00", timezone=None,
+                      interval_seconds=None, weekdays=None, last_day=None, end=None)
+        arguments = dict(when=None, message="Renew my pass", recurrence=annual)
+        invalid = dict(arguments, recurrence=dict(annual, last_day=False))
+        self.sdk.responses.create.side_effect = [
+            response(call("list_reminders", dumps(find), "lookup"), response_id="listed"),
+            response(call("remind", dumps(invalid), "first"), response_id="rejected"),
+            response(call("remind", dumps(arguments), "retry"), response_id="created"),
+            response(status="completed", text=""),
+        ]
+        with patch("src.Cogs.Reminder.utc_now", return_value=datetime(2027, 1, 1, tzinfo=timezone.utc)), \
+                self.assertLogs("discord.karn.agent", level="INFO") as logs:
+            await self.prompt()
+
+        initial, listed, rejected, created = (item.kwargs for item in self.sdk.responses.create.await_args_list)
+        tools = {tool["name"]: tool for tool in initial["tools"] if tool["type"] == "function"}
+        schema = tools["remind"]["parameters"]["properties"]["recurrence"]
+        self.assertIn("month, day_of_month and local_time", schema["description"])
+        self.assertIn("use null, never false", schema["properties"]["last_day"]["description"])
+        self.assertNotIn(None, schema["properties"]["frequency"]["enum"])
+        update = tools["update_reminder"]["parameters"]["properties"]["recurrence"]
+        self.assertIn(None, update["properties"]["frequency"]["enum"])
+        self.assertTrue(loads(listed["input"][0]["output"])["success"])
+        failure = loads(rejected["input"][0]["output"])
+        self.assertEqual((failure["error"]["code"], failure["delivered"], failure["side_effect"]),
+                         ("INVALID_REMINDER_RECURRENCE", False, "none"))
+        self.assertIn("last_day", failure["error"]["message"])
+        result = loads(created["input"][0]["output"])
+        self.assertEqual((result["success"], result["delivered"], result["side_effect"], result["delivery_uncertain"]),
+                         (True, True, "completed", False))
+        self.assertEqual(result["data"]["recurrence"]["frequency"], "annual")
+        reminders.insert_reminder.assert_called_once()
+        self.assertEqual(reminders.insert_reminder.call_args.kwargs["remind_at_utc"], datetime(2027, 5, 1, 13, tzinfo=timezone.utc))
+        self.ctx.send.assert_awaited_once()
+        self.assertIn("Recurring reminder #88", self.ctx.send.await_args.args[0])
+        self.assertIn("status=completed", logs.output[0])
+        self.assertIn("INVALID_REMINDER_RECURRENCE", logs.output[0])
+        self.assertIn("Return an empty reply when everything has been delivered", initial["instructions"])
+
+    async def test_distinct_annual_dates_with_the_same_message_do_not_resolve_each_other(self):
+        reminders = Reminders.__new__(Reminders)
+        reminders.has_recurrence = True
+        reminders.insert_reminder = Mock(return_value=89)
+        self.bot.get_cog.return_value = reminders
+        may = dict(frequency="annual", month=5, day_of_month=1, local_time="09:00", last_day=False)
+        june = dict(may, month=6, last_day=None)
+        self.sdk.responses.create.side_effect = [
+            response(call("remind", dumps(dict(when=None, message="Renew pass", recurrence=may)), "may")),
+            response(call("remind", dumps(dict(when=None, message="Renew pass", recurrence=june)), "june")),
+            response(),
+        ]
+        with self.assertLogs("discord.karn.agent", level="WARNING") as logs:
+            await self.prompt()
+
+        reminders.insert_reminder.assert_called_once()
+        confirmation, warning = self.ctx.send.await_args_list
+        self.assertIn("Recurring reminder #89", confirmation.args[0])
+        self.assertIn("I couldn't finish", warning.args[0])
+        self.assertIn("status=blank_response", logs.output[0])
+
     async def test_reminder_lifecycle_discovery_and_relative_edit_through_responses(self):
         self.ctx = self.context_for(self.message(self.author, "Karn, push my dentist reminder back two hours."))
         self.history_messages = [self.ctx.message]

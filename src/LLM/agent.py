@@ -117,11 +117,7 @@ class Agent:
                 session.status = turn.status
                 return
             if not turn.calls:
-                delivered = bool(session.native and session.native.delivered) or any(tool.result.delivered for tool in session.tool_history)
-                memory_write = session.memory and session.memory.completed_write
-                unresolved = any(tool.result.delivery_uncertain or tool.result.side_effect == "uncertain"
-                                 or (tool.result.error and not tool.result.delivered) for tool in session.tool_history)
-                session.status = "completed" if session.reply.strip() or ((delivered or memory_write) and not unresolved) else "blank_response"
+                session.status = "completed" if session.reply.strip() or self.can_finish_silently(session) else "blank_response"
                 return
 
             call_ids = [call.call_id for call in turn.calls]
@@ -152,6 +148,28 @@ class Agent:
                     results.extend(grouped_removal_results(session, ctx.send, call, grouped_calls, result))
 
             input_items, previous_response_id = self.client.continuation(session, input_items, turn, results)
+
+    @staticmethod
+    def can_finish_silently(session):
+        history = session.tool_history
+        if any(tool.result.delivery_uncertain or tool.result.side_effect == "uncertain"
+               or (tool.result.side_effect == "completed" and not tool.result.delivered and tool.memory is None)
+               for tool in history):
+            return False
+
+        failures = [tool for tool in history if tool.result.error and not tool.result.delivered]
+        if not failures:
+            return (any(tool.result.delivered for tool in history) or bool(session.native and session.native.delivered)
+                    or bool(session.memory and session.memory.completed_write))
+
+        # Only a fresh, matching final delivery can resolve a rejected input. Keep the failed attempt in the audit log.
+        if len(failures) != 1 or len(history) < 2 or failures[0] is not history[-2]:
+            return False
+        rejected, retry = history[-2:]
+        return (rejected.retry_key is not None and rejected.retry_key == retry.retry_key
+                and rejected.result.side_effect == "none" and rejected.result.error["code"].startswith("INVALID_")
+                and retry.result.success and retry.result.delivered and not retry.result.replayed
+                and all(tool.result.success for tool in history[:-2]))
 
     @staticmethod
     def check_duration(session):

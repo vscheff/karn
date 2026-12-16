@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
-from json import loads
+from json import dumps, loads
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -170,6 +170,83 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "can only be run once"):
             await self.agent.run(session, self.ctx, self.build_context)
         self.ctx.send.assert_awaited_once_with("Delivered output")
+
+    async def test_empty_reply_only_accepts_a_matching_direct_correction(self):
+        async def post(ctx, execution, target, value):
+            result = execution.result
+            if value == "invalid":
+                return result.fail("INVALID_ARGUMENT", "Choose another value.")
+            if value == "denied":
+                return result.fail("PERMISSION_DENIED", "Access denied.")
+            if value == "uncertain":
+                result.side_effect = "uncertain"
+                return result.fail("INVALID_ARGUMENT", "Change uncertain.")
+            if value == "data":
+                result.data = target
+                return
+            if value == "change":
+                result.side_effect = "completed"
+                return
+            await execution.send(target)
+            if value == "partial":
+                result.delivery_uncertain = True
+            if value == "error":
+                result.fail("TOOL_FAILED", "Only an error was posted.")
+
+        fields = {"target": {"type": "string"}, "value": {"type": "string"}}
+        tools = tuple(Tool(name, "Post a value", fields, post, retry_key=lambda args: args["target"])
+                      for name in ("post", "other"))
+
+        def attempt(value, call_id, target="A", name="post"):
+            return call(name, dumps({"target": target, "value": value}), call_id)
+
+        bad, good = attempt("invalid", "bad"), attempt("ok", "ok")
+        cases = (
+            ("no tools", [], "blank_response"),
+            ("read only", [response(attempt("data", "read"))], "blank_response"),
+            ("corrected", [response(bad), response(good)], "completed"),
+            ("different target", [response(bad), response(attempt("ok", "other", target="B"))], "blank_response"),
+            ("different tool", [response(bad), response(attempt("ok", "other", name="other"))], "blank_response"),
+            ("same batch", [response(bad, good)], "blank_response"),
+            ("unresolved earlier failure", [response(attempt("denied", "a", "B")), response(bad), response(good)], "blank_response"),
+            ("unresolved later failure", [response(good), response(bad)], "blank_response"),
+            ("replayed delivery", [response(attempt("ok", "first")), response(bad), response(good)], "blank_response"),
+            ("denied", [response(attempt("denied", "a")), response(good)], "blank_response"),
+            ("uncertain change", [response(attempt("uncertain", "a")), response(good)], "blank_response"),
+            ("uncertain delivery", [response(bad), response(attempt("partial", "b"))], "blank_response"),
+            ("posted error", [response(bad), response(attempt("error", "b"))], "blank_response"),
+            ("unreported change", [response(attempt("change", "a", "B")), response(good)], "blank_response"),
+            ("data only", [response(bad), response(attempt("data", "b"))], "blank_response"),
+        )
+        for label, turns, expected in cases:
+            with self.subTest(label=label):
+                session = self.session(tools=tools)
+                self.sdk.responses.create.side_effect = [*turns, response(text="  ")]
+                with self.assertLogs("discord.karn.agent", level="INFO"):
+                    await self.agent.run(session, self.ctx, self.build_context)
+                self.assertEqual((session.status, session.request_count), (expected, len(turns) + 1))
+
+    async def test_delivery_does_not_hide_provider_failure_or_incomplete_response(self):
+        async def handler(ctx, execution, value):
+            await execution.send(value)
+
+        sent = response(call("example", '{"value":"delivered"}', "send"))
+        provider_error = response()
+        provider_error.error = SimpleNamespace(code="server_error")
+        incomplete_message = SimpleNamespace(type="message", role="assistant", status="incomplete", content=[])
+        for final, expected in ((response(status="failed"), "failed_response"),
+                                (provider_error, "failed_response"),
+                                (response(status=None), "incomplete_response"),
+                                (response(incomplete_message), "incomplete_response"),
+                                (response(status="incomplete"), "incomplete_response"),
+                                (response(status="incomplete", incomplete_reason="max_output_tokens"), "output_limit")):
+            with self.subTest(final=final):
+                session = self.session(tools=(make_tool(handler),))
+                self.sdk.responses.create.side_effect = [sent, final]
+                with self.assertLogs("discord.karn.agent", level="WARNING"):
+                    await self.agent.run(session, self.ctx, self.build_context)
+                self.assertEqual((session.status, session.request_count), (expected, 2))
+                self.assertTrue(session.tool_history[0].result.delivered)
 
     async def test_tool_budget_stops_partway_through_batch(self):
         handler = AsyncMock()

@@ -196,8 +196,9 @@ def build_recurrence(options, zone, *, previous=None, anchor=None, clock=None):
         return None
     if not isinstance(frequency, str) or frequency not in PATTERN_FIELDS:
         raise RecurrenceError("Choose an interval, daily, weekly, monthly, or annual recurrence.")
-    if extra - PATTERN_FIELDS[frequency] - {"timezone", "end"}:
-        raise RecurrenceError(f"Some recurrence parameters do not apply to {frequency} reminders.")
+    unused = extra - PATTERN_FIELDS[frequency] - {"timezone", "end"}
+    if unused:
+        raise RecurrenceError(f"Set {', '.join(sorted(unused))} to null for {frequency} reminders.")
 
     until, count = ending(options, previous)
     parameters = {"until": until, "remaining_count": count}

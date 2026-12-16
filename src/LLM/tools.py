@@ -76,6 +76,7 @@ class ToolExecution:
     memory: Optional[dict] = None
     stylization: Optional[dict] = None
     sdk: object = field(default=None, repr=False)
+    retry_key: object = field(default=None, repr=False)
 
     async def send(self, *args, **kwargs):
         self.result.delivery_uncertain = True
@@ -99,6 +100,7 @@ class Tool:
     verbatim_properties: tuple = ()
     resource_scoped_effects: bool = False
     optional_arguments: tuple = ()
+    retry_key: Optional[Callable] = None
 
     def cog_loaded(self, session):
         if self.required_cog and session.discord:
@@ -242,6 +244,9 @@ class ToolDispatcher:
                 if not tool.resource_scoped_effects and (result.delivery_uncertain or result.side_effect == "uncertain"):
                     self.uncertain_tools.add(tool.name)
 
+            # A sibling call in the same batch cannot have seen the rejection. A write needs a confirmed change.
+            if standalone and tool.retry_key and (result.error or not tool.external_effect or result.side_effect == "completed"):
+                execution.retry_key = (tool.name, tool.retry_key(arguments))
             return result
         finally:
             execution.duration = monotonic() - started
@@ -308,6 +313,15 @@ def reminder_properties(session, properties, *, check_budget=True, operation="cr
     return properties
 
 
+def reminder_retry_key(arguments):
+    rule = arguments["recurrence"]
+    if rule is None:
+        return arguments["message"], arguments["when"]
+    # The first occurrence and inapplicable parameters can be corrected without changing the requested series.
+    fields = PATTERN_FIELDS[rule["frequency"]] | {"frequency", "timezone", "end"}
+    return arguments["message"], {name: rule[name] for name in fields}
+
+
 async def remind(session, execution, when, message, *, can_continue, recurrence=None):
     from src.Cogs.Reminder import ReminderOperationError, ReminderTimeError
     from src.LLM.reminder_tools import reminder_details
@@ -339,21 +353,23 @@ def optional_object(description, properties):
 
 
 def recurrence_schema(*, update=False):
-    choices = list(PATTERN_FIELDS)
+    frequency = {"type": "string", "description": "Recurrence pattern", "enum": list(PATTERN_FIELDS)}
     if update:
-        choices.append("once")
+        frequency = {"type": ["string", "null"], "description": "Null retains the current pattern.",
+                     "enum": [*PATTERN_FIELDS, "once", None]}
     return optional_object(
         ("Recurrence changes. Null keeps the existing rule. Use frequency 'once' with all other fields null to keep only one delivery."
-         if update else "Structured recurrence. Use null for one delivery. Supply the fields for the selected pattern."),
-        {"frequency": {"type": ["string", "null"], "description": "Recurrence pattern. Null retains the current pattern on update.",
-                       "enum": [*choices, None]},
+         if update else "Use null for one delivery. Set unused fields to null. For annual, supply month, day_of_month "
+                        "and local_time. Set interval_seconds, weekdays and last_day to null."),
+        {"frequency": frequency,
          "interval_seconds": {"type": ["integer", "null"], "description": "Elapsed seconds between fixed-interval deliveries",
                               "minimum": MIN_INTERVAL_SECONDS, "maximum": MAX_INTERVAL_SECONDS},
          "weekdays": {"type": ["array", "null"], "description": "One to seven weekdays for weekly reminders",
                       "items": {"type": "string", "enum": list(WEEKDAYS)}, "minItems": 1, "maxItems": 7},
          "day_of_month": {"type": ["integer", "null"], "description": "Calendar day for monthly or annual reminders",
                           "minimum": 1, "maximum": 31},
-         "last_day": {"type": ["boolean", "null"], "description": "True for the last day of each month"},
+         "last_day": {"type": ["boolean", "null"], "description": "Monthly only. Use true for the last day instead of "
+                      "day_of_month. For all other frequencies use null, never false."},
          "month": {"type": ["integer", "null"], "description": "Calendar month for annual reminders", "minimum": 1, "maximum": 12},
          "local_time": {"type": ["string", "null"], "description": "Calendar delivery time as HH:MM, such as 08:00",
                         "maxLength": 15},
@@ -444,13 +460,13 @@ TOOLS = (
     Tool("remind", "Creates and schedules one reminder or recurring series in this channel, thread, or DM. "
          "Use for 'remind me' and 'remind us'. Karn pings only the requester. "
          "Use one series for a regular schedule and separate calls for distinct one-time reminders.",
-         {"when": {"type": ["string", "null"], "description": "First scheduled time, expressed as a local date and time, "
-                   "an ISO timestamp, or time relative to now. Null starts a recurrence at its first future occurrence.", "maxLength": 200},
+         {"when": {"type": ["string", "null"], "description": "First delivery as a local date and time, ISO timestamp or relative time. "
+                   "For a series use null for the next occurrence or a future time matching the rule.", "maxLength": 200},
           "message": {"type": "string", "description": "Reminder text to post in this channel when due",
                       "maxLength": MAX_REMINDER_MESSAGE},
           "recurrence": recurrence_schema()},
          remind, external_effect=True, uses_session=True, available_properties=reminder_properties, required_cog="Reminders",
-         optional_arguments=("recurrence",)),
+         optional_arguments=("recurrence",), retry_key=reminder_retry_key),
     Tool("readme", "Retrieves Karn's README for general documentation and broader feature explanations.",
          {}, readme),
     Tool("configure_response", "Adjusts reasoning effort or verbosity for the next turn of the current invocation.",
