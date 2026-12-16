@@ -15,6 +15,7 @@ from src.LLM.discord_access import DiscordInvocation, DiscordReadSettings
 from src.LLM.reminder_tools import REMINDER_LIFECYCLE_TOOLS
 from src.LLM.session import AgentSession
 from src.LLM.tools import TOOLS, ToolCall, ToolDispatcher
+from src.reminder_recurrence import build_recurrence
 
 with patch.dict(environ, {"CHATGPT_TOKEN": "mock-karn-key"}):
     from src.Cogs.Reminder import DEFAULT_TZ, Reminders, as_utc
@@ -23,6 +24,7 @@ with patch.dict(environ, {"CHATGPT_TOKEN": "mock-karn-key"}):
 LIST = {"after": None, "before": None, "query": None, "destination_channel_id": None, "offset": None}
 UPDATE = {"when": None, "shift_seconds": None, "message": None}
 MIGRATION = Path(__file__).resolve().parents[1] / "setup" / "migrations" / "007_reminder_ownership.sql"
+RECURRENCE_MIGRATION = MIGRATION.with_name("008_reminder_recurrence.sql")
 
 
 @skipUnless(getenv("KARN_TEST_MYSQL_PORT"), "disposable MariaDB integration port not configured")
@@ -109,6 +111,218 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
     def get_row(self, identifier, ctx=None):
         ctx = ctx or self.principal
         return self.reminders.get_pending(identifier, (ctx.author.id, ctx.guild.id if ctx.guild else 0, ctx.channel.id))
+
+    def seed_interval(self, scheduled, *, end=None, seconds=600, message="Recurring fixture"):
+        rule = build_recurrence({"frequency": "interval", "interval_seconds": seconds, "end": end}, ZoneInfo("UTC"))
+        identifier = self.reminders.insert_reminder(self.guild.id, self.channel.id, self.owner.id, self.owner.id,
+                                                    scheduled, message, recurrence_json=rule.serialize())
+        return identifier, rule
+
+    def dispatch_channel(self):
+        channel = Mock(spec=TextChannel, guild=self.guild)
+        self.bot.get_channel = {self.channel.id: channel}.get
+        return channel
+
+    async def test_recurrence_migration_preserves_existing_reminders_and_enables_series(self):
+        self.reminders.initialize()
+        self.sql("ALTER TABLE Reminders DROP COLUMN recurrence_json")
+        with self.assertLogs("discord.karn.reminders", level="WARNING"):
+            self.reminders.initialize()
+        one = self.seed(message="Existing one-time reminder")
+        due = datetime.now(timezone.utc) - timedelta(minutes=1)
+        self.sql("INSERT INTO Reminders (guild_id, channel_id, author_id, remind_at_utc, message, created_at_utc) "
+                 "VALUES (21, 31, 11, %s, 'Ownerless', UTC_TIMESTAMP(6))", (due,))
+        options = {"when": None, "message": "Take a break", "recurrence": {"frequency": "interval", "interval_seconds": 1800}}
+        refused = await self.invoke("remind", options)
+        self.assertEqual((refused.error["code"], refused.side_effect), ("REMINDER_SCHEMA_REQUIRED", "none"))
+        self.assertIsNone((await self.invoke("get_reminder", {"reminder_id": str(one)})).data["recurrence"])
+
+        self.sql(RECURRENCE_MIGRATION.read_text(encoding="utf-8"))
+        self.reminders.initialize()
+        self.assertEqual(self.sql("SELECT owner_id, recurrence_json FROM Reminders ORDER BY id"), [(11, None), (None, None)])
+        created = await self.invoke("remind", options)
+        self.assertTrue(created.success, created.error)
+        self.assertEqual(created.data["recurrence"]["interval_seconds"], 1800)
+        channel = self.dispatch_channel()
+        await self.reminders.dispatch_due()
+        channel.send.assert_awaited_once()
+        self.assertIn("Ownerless", channel.send.await_args.args[0])
+        listed = await self.invoke("list_reminders", LIST)
+        self.assertEqual({item["message"] for item in listed.data["reminders"]}, {"Existing one-time reminder", "Take a break"})
+        series = await self.invoke("list_reminders", {**LIST, "recurring": True})
+        single = await self.invoke("list_reminders", {**LIST, "recurring": False})
+        self.assertEqual([item["message"] for item in series.data["reminders"]], ["Take a break"])
+        self.assertEqual([item["message"] for item in single.data["reminders"]], ["Existing one-time reminder"])
+
+    async def test_series_create_discovery_update_conversion_and_cancellation_keep_ownership(self):
+        self.reminders.initialize()
+        created = await self.invoke("remind", {"when": None, "message": "Submit my timesheet",
+                                               "recurrence": {"frequency": "weekly", "weekdays": ["friday", "monday"],
+                                                              "local_time": "07:00", "timezone": "America/Detroit",
+                                                              "end": {"count": 6}}})
+        self.assertTrue(created.success, created.error)
+        identifier = created.data["reminder_id"]
+        before = self.get_row(int(identifier))
+        first = as_utc(before.remind_at_utc).astimezone(ZoneInfo(DEFAULT_TZ))
+        self.assertIn(first.weekday(), (0, 4))
+        self.assertEqual((first.hour, first.minute), (7, 0))
+        self.assertEqual((before.owner_id, before.guild_id, before.channel_id), (11, 21, 31))
+        inspected = await self.invoke("get_reminder", {"reminder_id": identifier})
+        self.assertEqual(inspected.data["recurrence"]["weekdays"], ["monday", "friday"])
+        self.assertEqual(inspected.data["recurrence"]["remaining_count"], 6)
+        listed = await self.invoke("list_reminders", {**LIST, "query": "timesheet"})
+        self.assertEqual([item["reminder_id"] for item in listed.data["reminders"]], [identifier])
+        later = await self.invoke("list_reminders", {**LIST, "after": (first.date() + timedelta(days=1)).isoformat()})
+        self.assertEqual(later.data["reminders"], [])
+        denied = await self.invoke("get_reminder", {"reminder_id": identifier}, ctx=self.context(self.other, self.channel))
+        self.assertEqual(denied.error["code"], "REMINDER_NOT_FOUND")
+        another_channel = self.context(self.owner, self.add_channel(37, self.guild))
+        denied = await self.invoke("delete_reminder", {"reminder_id": identifier}, ctx=another_channel)
+        self.assertEqual(denied.error["code"], "REMINDER_NOT_FOUND")
+
+        async def edit(**changes):
+            return await self.invoke("update_reminder", {"reminder_id": identifier, **UPDATE, **changes})
+
+        text_edit = await edit(message="Submit the approved timesheet")
+        self.assertTrue(text_edit.success, text_edit.error)
+        retained = self.get_row(int(identifier))
+        self.assertEqual((retained.remind_at_utc, retained.recurrence_json), (before.remind_at_utc, before.recurrence_json))
+        monthly = await edit(recurrence={"frequency": "monthly", "last_day": True})
+        self.assertTrue(monthly.success, monthly.error)
+        self.assertEqual(monthly.data["recurrence"]["remaining_count"], 6)
+        self.assertTrue(monthly.data["recurrence"]["last_day"])
+        moved = await edit(when="09:45")
+        self.assertTrue(moved.success, moved.error)
+        self.assertEqual(moved.data["recurrence"]["local_time"], "09:45:00")
+        count = await edit(recurrence={"end": {"count": 1}})
+        self.assertEqual(count.data["recurrence"]["remaining_count"], 1)
+        indefinite = await edit(recurrence={"end": {"until": None, "count": None}})
+        self.assertNotIn("remaining_count", indefinite.data["recurrence"])
+        final_series = self.get_row(int(identifier))
+        single = await edit(recurrence={"frequency": "once"})
+        self.assertTrue(single.success, single.error)
+        self.assertIsNone(single.data["recurrence"])
+        self.assertEqual(self.get_row(int(identifier)).remind_at_utc, final_series.remind_at_utc)
+        new_series = await edit(recurrence={"frequency": "interval", "interval_seconds": 1800})
+        self.assertTrue(new_series.success, new_series.error)
+        self.assertEqual(new_series.data["recurrence"]["interval_seconds"], 1800)
+        row = self.get_row(int(identifier))
+        self.assertEqual((row.id, row.owner_id, row.author_id, row.guild_id, row.channel_id, row.created_at_utc, row.message),
+                         (before.id, before.owner_id, before.author_id, before.guild_id, before.channel_id,
+                          before.created_at_utc, "Submit the approved timesheet"))
+        cancelled = await self.invoke("delete_reminder", {"reminder_id": identifier})
+        self.assertEqual((cancelled.side_effect, cancelled.data["status"]), ("completed", "cancelled"))
+        await self.reminders.dispatch_due()
+        self.assertEqual(self.sql("SELECT id FROM Reminders"), [])
+
+    async def test_conventional_interval_and_daily_creation_and_listing_share_the_service(self):
+        self.reminders.initialize()
+        await Reminders.remind.callback(self.reminders, self.principal, args="every 30m / Stretch")
+        slash = self.context(self.owner, self.channel, slash=True)
+        await Reminders.remind.callback(self.reminders, slash, args="daily at 8:00 / Check the tank")
+        self.assertIn("Recurring reminder #", self.principal.send.await_args.args[0])
+        self.assertIn("Recurring reminder #", slash.send.await_args.args[0])
+        records = self.reminders.fetch_upcoming_for_user(11, 21, 31)
+        self.assertEqual({row.recurrence.frequency for row in records}, {"daily", "interval"})
+        self.assertEqual({row.owner_id for row in records}, {11})
+        await Reminders.remind.callback(self.reminders, self.principal, args="list")
+        listed = self.principal.send.await_args.args[0]
+        self.assertIn("interval series", listed)
+        self.assertIn("daily series", listed)
+
+    async def test_invalid_recurrence_and_inconsistent_first_occurrence_never_write(self):
+        self.reminders.initialize()
+        for options in (
+            {"frequency": "daily", "local_time": "08:00", "interval_seconds": 300},
+            {"frequency": "daily", "local_time": "08:00", "timezone": "Invalid/Timezone"},
+            {"frequency": "weekly", "weekdays": ["monday", "monday"], "local_time": "08:00"},
+            {"frequency": "monthly", "day_of_month": 31, "last_day": True, "local_time": "08:00"},
+            {"frequency": "daily", "local_time": "08:00", "end": {"until": "2030-01-01", "count": 1}},
+        ):
+            with self.subTest(options=options):
+                result = await self.invoke("remind", {"when": None, "message": "Fixture", "recurrence": options})
+                self.assertEqual((result.error["code"], result.side_effect), ("INVALID_REMINDER_RECURRENCE", "none"))
+        inconsistent = await self.invoke("remind", {"when": self.local.isoformat(), "message": "Fixture",
+                                                     "recurrence": {"frequency": "daily", "local_time": "07:00"}})
+        self.assertEqual(inconsistent.error["code"], "INVALID_REMINDER_RECURRENCE")
+        malformed = await self.invoke("remind", {"when": None, "message": "Fixture",
+                                                  "recurrence": {"frequency": "daily", "local_time": "08:00", "owner_id": 12}})
+        self.assertEqual(malformed.error["code"], "INVALID_ARGUMENT")
+        self.assertEqual(self.sql("SELECT id FROM Reminders"), [])
+
+    async def test_overdue_interval_delivers_once_and_counts_only_successful_attempts(self):
+        self.reminders.initialize()
+        cutoff = datetime.now(timezone.utc)
+        scheduled = cutoff - timedelta(days=23, seconds=317)
+        identifier, rule = self.seed_interval(scheduled, end={"count": 2})
+        channel = self.dispatch_channel()
+        channel.send.side_effect = OSError("Delivery could not be confirmed")
+        with (self.assertLogs("discord.karn.reminders", level="INFO") as logs,
+              patch("src.Cogs.Reminder.utc_now", return_value=cutoff)):
+            await self.reminders.dispatch_due()
+        channel.send.assert_awaited_once()
+        self.assertNotIn("Recurring fixture", "\n".join(logs.output))
+        row = self.get_row(identifier)
+        self.assertEqual(as_utc(row.remind_at_utc), rule.next_after(cutoff, scheduled=scheduled))
+        self.assertEqual(row.recurrence.remaining_count, 2)
+        await self.reminders.dispatch_due()
+        channel.send.assert_awaited_once()
+
+        channel.send.side_effect = None
+        for count in (1, 0):
+            row = self.get_row(identifier)
+            later = as_utc(row.remind_at_utc) + timedelta(seconds=29)
+            with (patch.object(self.reminders, "fetch_due", return_value=[row]),
+                  patch("src.Cogs.Reminder.utc_now", return_value=later)):
+                await self.reminders.dispatch_due()
+            if count:
+                next_row = self.get_row(identifier)
+                self.assertEqual(next_row.recurrence.remaining_count, count)
+                self.assertEqual(as_utc(next_row.remind_at_utc), as_utc(row.remind_at_utc) + timedelta(seconds=600))
+        self.assertEqual(channel.send.await_count, 3)
+        self.assertEqual(self.sql("SELECT id FROM Reminders"), [])
+
+    async def test_date_limited_catch_up_excludes_expired_series_and_future_occurrences_past_the_end(self):
+        self.reminders.initialize()
+        cutoff = datetime.now(timezone.utc)
+        self.seed_interval(cutoff - timedelta(hours=1), end={"until": (cutoff - timedelta(seconds=60)).isoformat()},
+                           message="Expired series")
+        self.seed_interval(cutoff - timedelta(minutes=30), end={"until": (cutoff + timedelta(seconds=60)).isoformat()},
+                           message="One permitted catch-up")
+        channel = self.dispatch_channel()
+        with patch("src.Cogs.Reminder.utc_now", return_value=cutoff):
+            await self.reminders.dispatch_due()
+        channel.send.assert_awaited_once()
+        self.assertIn("One permitted catch-up", channel.send.await_args.args[0])
+        self.assertEqual(self.sql("SELECT id FROM Reminders"), [])
+
+    async def test_in_flight_dispatch_respects_cancellation_and_reconfiguration(self):
+        self.reminders.initialize()
+        cutoff = datetime.now(timezone.utc)
+        updated, _ = self.seed_interval(cutoff - timedelta(minutes=3), message="Change my schedule", end={"count": 3})
+        cancelled, _ = self.seed_interval(cutoff - timedelta(minutes=2), message="Cancel my schedule")
+        content, _ = self.seed_interval(cutoff - timedelta(minutes=1), message="Change my text", end={"count": 3})
+        channel = self.dispatch_channel()
+
+        async def concurrent_edit(message, **options):
+            if "Change my schedule" in message:
+                changed = await self.invoke("update_reminder", {"reminder_id": str(updated), **UPDATE,
+                                                               "recurrence": {"frequency": "daily", "local_time": "08:30"}})
+                self.assertTrue(changed.success, changed.error)
+            elif "Cancel my schedule" in message:
+                removed = await self.invoke("delete_reminder", {"reminder_id": str(cancelled)})
+                self.assertTrue(removed.success, removed.error)
+            else:
+                changed = await self.invoke("update_reminder", {"reminder_id": str(content), **UPDATE, "message": "Revised text"})
+                self.assertTrue(changed.success, changed.error)
+
+        channel.send.side_effect = concurrent_edit
+        await self.reminders.dispatch_due()
+        self.assertEqual(channel.send.await_count, 3)
+        self.assertEqual(self.sql("SELECT id FROM Reminders ORDER BY id"), [(updated,), (content,)])
+        new, edited = self.get_row(updated), self.get_row(content)
+        self.assertEqual((new.recurrence.frequency, new.recurrence.remaining_count), ("daily", 3))
+        self.assertEqual((edited.message, edited.recurrence.remaining_count), ("Revised text", 2))
 
     async def test_additive_migration_leaves_legacy_rows_unowned_and_deliverable(self):
         self.sql("""CREATE TABLE Reminders (

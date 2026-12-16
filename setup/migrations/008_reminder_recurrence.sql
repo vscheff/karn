@@ -1,0 +1,2 @@
+ALTER TABLE Reminders
+  ADD COLUMN recurrence_json TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL;

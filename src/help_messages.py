@@ -381,7 +381,9 @@ REMIND_FULL = \
 \t`$remind tomorrow at this time {delimeter} time to raid`
 \t`$remind 2026-01-15 14:30 {delimeter} party time!`
 
-You can use `$remind list` to view your current reminders.'''
+Use `$remind every 30m {delimeter} stand up` or `$remind daily at 08:00 {delimeter} check the tank` for a recurring reminder.
+Elapsed intervals accept `m`, `h`, or `d` with a five-minute minimum. Ask Karn conversationally for weekly, monthly, or yearly rules and end conditions.
+Use `$remind list` to see your pending reminders and recurring series.'''
 
 REMOVE_FULL = \
 '''Remove an item at a given index from the hat.

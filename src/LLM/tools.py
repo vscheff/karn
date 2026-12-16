@@ -12,6 +12,7 @@ from src.LLM.discord_access import THREAD_TYPES
 from src.LLM.session import ADAPTIVE_REASONING_LEVELS, LUNA_REASONING_LEVELS, VERBOSITY_LEVELS
 from src.LLM.stylize import MAX_STYLIZE_INSTRUCTION_CHARS, MAX_STYLIZE_RESPONSE_CHARS, StylizeRequest, \
                            prepare_stylization, stylize_properties
+from src.reminder_recurrence import MAX_INTERVAL_SECONDS, MAX_OCCURRENCES, MIN_INTERVAL_SECONDS, PATTERN_FIELDS, RecurrenceError, WEEKDAYS
 
 
 MAX_TOOL_ARGUMENT_CHARS = 16_000
@@ -97,6 +98,7 @@ class Tool:
     required_cog: Optional[str] = None
     verbatim_properties: tuple = ()
     resource_scoped_effects: bool = False
+    optional_arguments: tuple = ()
 
     def cog_loaded(self, session):
         if self.required_cog and session.discord:
@@ -130,37 +132,47 @@ class Tool:
         except (ValueError, RecursionError):
             raise ValueError("Expected a JSON object with the tool's arguments.") from None
 
-        if not isinstance(arguments, dict) or arguments.keys() != self.properties.keys():
+        if (not isinstance(arguments, dict) or arguments.keys() - self.properties.keys()
+                or self.properties.keys() - arguments.keys() - set(self.optional_arguments)):
             raise ValueError("Supply exactly the arguments defined for this tool.")
 
-        # Strict schemas use required properties with null for a setting the caller can leave unchanged.
-        for name, schema in self.properties.items():
-            value = arguments[name]
-            value_type = schema["type"]
-            if isinstance(value_type, list):
-                if value is None and "null" in value_type:
-                    continue
-                value_type = next(item for item in value_type if item != "null")
+        return {name: parse_argument(name, arguments.get(name), schema, verbatim=name in self.verbatim_properties)
+                for name, schema in self.properties.items()}
 
-            if value_type == "string":
-                max_length = schema.get("maxLength", MAX_TOOL_ARGUMENT_CHARS)
-                verbatim = name in self.verbatim_properties
-                if not isinstance(value, str) or len(value) > max_length or (not verbatim and not value.strip()):
-                    raise ValueError(f"{name} must be nonblank text of at most {max_length} characters.")
-                arguments[name] = value if verbatim else value.strip()
-            elif value_type == "integer":
-                if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
-                    raise ValueError(f"{name} must be an integer from {schema['minimum']} to {schema['maximum']}.")
-            elif value_type == "boolean":
-                if type(value) is not bool:
-                    raise ValueError(f"{name} must be true or false.")
-            else:
-                raise ValueError("This tool has an unsupported parameter type.")
 
-            if "enum" in schema and arguments[name] not in schema["enum"]:
-                raise ValueError(f"{name} must be one of the allowed values.")
+def parse_argument(name, value, schema, *, verbatim=False):
+    value_type = schema["type"]
+    if isinstance(value_type, list):
+        if value is None and "null" in value_type:
+            return None
+        value_type = next(item for item in value_type if item != "null")
 
-        return arguments
+    if value_type == "string":
+        max_length = schema.get("maxLength", MAX_TOOL_ARGUMENT_CHARS)
+        if not isinstance(value, str) or len(value) > max_length or (not verbatim and not value.strip()):
+            raise ValueError(f"{name} must be nonblank text of at most {max_length} characters.")
+        value = value if verbatim else value.strip()
+    elif value_type == "integer":
+        if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
+            raise ValueError(f"{name} must be an integer from {schema['minimum']} to {schema['maximum']}.")
+    elif value_type == "boolean":
+        if type(value) is not bool:
+            raise ValueError(f"{name} must be true or false.")
+    elif value_type == "object":
+        properties = schema["properties"]
+        if not isinstance(value, dict) or value.keys() - properties.keys():
+            raise ValueError(f"{name} must be an object containing its defined fields.")
+        value = {key: parse_argument(f"{name}.{key}", value.get(key), prop) for key, prop in properties.items()}
+    elif value_type == "array":
+        if not isinstance(value, list) or not schema["minItems"] <= len(value) <= schema["maxItems"]:
+            raise ValueError(f"{name} must contain between {schema['minItems']} and {schema['maxItems']} items.")
+        value = [parse_argument(name, item, schema["items"]) for item in value]
+    else:
+        raise ValueError("This tool has an unsupported parameter type.")
+
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{name} must be one of the allowed values.")
+    return value
 
 
 class ToolDispatcher:
@@ -296,26 +308,62 @@ def reminder_properties(session, properties, *, check_budget=True, operation="cr
     return properties
 
 
-async def remind(session, execution, when, message, *, can_continue):
+async def remind(session, execution, when, message, *, can_continue, recurrence=None):
     from src.Cogs.Reminder import ReminderOperationError, ReminderTimeError
+    from src.LLM.reminder_tools import reminder_details
 
     scope = session.discord
     if scope is None or reminder_properties(session, {}, check_budget=False) is None:
         return execution.result.fail("TOOL_UNAVAILABLE", "Reminders are unavailable in this conversation.")
 
     try:
-        reminder_id, confirmation = scope.bot.get_cog("Reminders").create_reminder(scope, when, message)
+        row, confirmation = scope.bot.get_cog("Reminders").create_reminder(scope, when, message, recurrence=recurrence)
     except ReminderTimeError as error:
         execution.result.fail("INVALID_REMINDER_TIME", str(error))
         await execution.send(str(error))
         return
-    except ReminderOperationError as error:
-        execution.result.side_effect = "uncertain" if error.uncertain else "none"
+    except (ReminderOperationError, RecurrenceError) as error:
+        execution.result.side_effect = "uncertain" if getattr(error, "uncertain", False) else "none"
         return execution.result.fail(error.code, str(error))
 
     execution.result.side_effect = "completed"
-    execution.result.data = {"reminder_id": reminder_id}
+    execution.result.data = {"reminder_id": row.id}
+    if row.recurrence_json is not None:
+        execution.result.data.update(reminder_details(row))
     await execution.send(confirmation)
+
+
+def optional_object(description, properties):
+    return {"type": ["object", "null"], "description": description, "properties": properties,
+            "required": list(properties), "additionalProperties": False}
+
+
+def recurrence_schema(*, update=False):
+    choices = list(PATTERN_FIELDS)
+    if update:
+        choices.append("once")
+    return optional_object(
+        ("Recurrence changes. Null keeps the existing rule. Use frequency 'once' with all other fields null to keep only one delivery."
+         if update else "Structured recurrence. Use null for one delivery. Supply the fields for the selected pattern."),
+        {"frequency": {"type": ["string", "null"], "description": "Recurrence pattern. Null retains the current pattern on update.",
+                       "enum": [*choices, None]},
+         "interval_seconds": {"type": ["integer", "null"], "description": "Elapsed seconds between fixed-interval deliveries",
+                              "minimum": MIN_INTERVAL_SECONDS, "maximum": MAX_INTERVAL_SECONDS},
+         "weekdays": {"type": ["array", "null"], "description": "One to seven weekdays for weekly reminders",
+                      "items": {"type": "string", "enum": list(WEEKDAYS)}, "minItems": 1, "maxItems": 7},
+         "day_of_month": {"type": ["integer", "null"], "description": "Calendar day for monthly or annual reminders",
+                          "minimum": 1, "maximum": 31},
+         "last_day": {"type": ["boolean", "null"], "description": "True for the last day of each month"},
+         "month": {"type": ["integer", "null"], "description": "Calendar month for annual reminders", "minimum": 1, "maximum": 12},
+         "local_time": {"type": ["string", "null"], "description": "Calendar delivery time as HH:MM, such as 08:00",
+                        "maxLength": 15},
+         "timezone": {"type": ["string", "null"], "description": "IANA time zone. Null uses the existing or default time zone.",
+                      "maxLength": 64},
+         "end": optional_object("Use null to keep the current end or start indefinitely. Two null fields explicitly remove the end.",
+                                {"until": {"type": ["string", "null"], "description": "Inclusive local YYYY-MM-DD or timestamp with offset",
+                                           "maxLength": 40},
+                                 "count": {"type": ["integer", "null"], "description": "Number of future successful deliveries",
+                                           "minimum": 1, "maximum": MAX_OCCURRENCES}})})
 
 
 async def readme(ctx, execution):
@@ -393,14 +441,16 @@ TOOLS = (
          {"count": {"type": "integer", "description": "Number of search results requested for Discord delivery", "minimum": 1,
                     "maximum": MAX_SEARCH_IMAGES_PER_CALL}},
          show_search_images, uses_session=True, available_properties=image_delivery_properties, deduplicate=False),
-    Tool("remind", "Creates and schedules one reminder in this channel, thread, or DM. Use for both 'remind me' and 'remind us'. "
-         "Karn posts here and pings only the requester. Call once per requested time, including multiple reminders "
-         "before an event or at regular intervals over a specified period.",
-         {"when": {"type": "string", "description": "One local date and time (YYYY-MM-DD HH:MM) or time relative to now "
-                   "(e.g. in 45 minutes). Convert event offsets to absolute dates and times.", "maxLength": 200},
+    Tool("remind", "Creates and schedules one reminder or recurring series in this channel, thread, or DM. "
+         "Use for 'remind me' and 'remind us'. Karn pings only the requester. "
+         "Use one series for a regular schedule and separate calls for distinct one-time reminders.",
+         {"when": {"type": ["string", "null"], "description": "First scheduled time, expressed as a local date and time, "
+                   "an ISO timestamp, or time relative to now. Null starts a recurrence at its first future occurrence.", "maxLength": 200},
           "message": {"type": "string", "description": "Reminder text to post in this channel when due",
-                      "maxLength": MAX_REMINDER_MESSAGE}},
-         remind, external_effect=True, uses_session=True, available_properties=reminder_properties, required_cog="Reminders"),
+                      "maxLength": MAX_REMINDER_MESSAGE},
+          "recurrence": recurrence_schema()},
+         remind, external_effect=True, uses_session=True, available_properties=reminder_properties, required_cog="Reminders",
+         optional_arguments=("recurrence",)),
     Tool("readme", "Retrieves Karn's README for general documentation and broader feature explanations.",
          {}, readme),
     Tool("configure_response", "Adjusts reasoning effort or verbosity for the next turn of the current invocation.",

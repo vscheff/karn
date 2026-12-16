@@ -168,8 +168,8 @@ class PromptTests(PromptTestCase):
         self.assertIn("Creates and schedules one reminder", reminder["description"])
         self.assertIn("'remind us'", reminder["description"])
         self.assertIn("pings only the requester", reminder["description"])
-        self.assertIn("Call once per requested time", reminder["description"])
-        self.assertEqual(reminder["parameters"]["required"], ["when", "message"])
+        self.assertIn("Use one series for a regular schedule", reminder["description"])
+        self.assertEqual(reminder["parameters"]["required"], ["when", "message", "recurrence"])
         self.assertNotIn("tool_choice", continued)
         self.assertEqual([(item["type"], item["call_id"]) for item in continued["input"]],
                          [("function_call_output", "settings")])
@@ -576,7 +576,7 @@ class PromptTests(PromptTestCase):
         self.sdk.responses.create.side_effect = [
             response(call("remind", '{"when":"12/20/2099 4pm","message":"watch | tank"}', "call-1"),
                      response_id="response-1"),
-            response(call("remind", '{"message":"watch | tank","when":"12/20/2099 4pm"}', "call-2"),
+            response(call("remind", '{"message":"watch | tank","when":"12/20/2099 4pm","recurrence":null}', "call-2"),
                      response_id="response-2"),
             response()]
 
@@ -621,6 +621,44 @@ class PromptTests(PromptTestCase):
         self.assertEqual([r["data"]["reminder_id"] for r in results], list(range(1, 26)))
         self.assertTrue(all(r["success"] and r["delivered"] and not r["replayed"] for r in results))
 
+    async def test_mocked_responses_schedules_one_series_and_returns_normalized_recurrence(self):
+        self.ctx = self.context_for(self.message(self.author, "Karn, remind me every weekday at eight for six deliveries."))
+        self.history_messages = [self.ctx.message]
+        reminders = Reminders.__new__(Reminders)
+        reminders.has_recurrence = True
+        reminders.insert_reminder = Mock(return_value=847)
+        self.bot.get_cog.return_value = reminders
+        recurrence = {"frequency": "weekly", "weekdays": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                      "local_time": "08:00", "interval_seconds": None, "day_of_month": None, "last_day": None,
+                      "month": None, "timezone": None, "end": {"until": None, "count": 6}}
+        arguments = dict(when=None, message="Submit the report", recurrence=recurrence)
+        self.sdk.responses.create.side_effect = [
+            response(call("remind", dumps(arguments), "series"), response_id="series_created"),
+            response(),
+        ]
+        now = datetime(2027, 3, 13, 15, tzinfo=timezone.utc)
+        with patch("src.Cogs.Reminder.utc_now", return_value=now):
+            await self.prompt()
+
+        initial, continued = (call.kwargs for call in self.sdk.responses.create.call_args_list)
+        tools = {tool["name"]: tool for tool in initial["tools"] if tool["type"] == "function"}
+        schema = tools["remind"]["parameters"]["properties"]["recurrence"]
+        self.assertEqual(schema["type"], ["object", "null"])
+        self.assertEqual(set(schema["required"]), set(recurrence))
+        self.assertFalse(schema["additionalProperties"])
+        self.assertFalse(schema["properties"]["end"]["additionalProperties"])
+        self.assertIn("once", tools["update_reminder"]["parameters"]["properties"]["recurrence"]["properties"]["frequency"]["enum"])
+        self.assertIn("Updates and cancellations apply to the whole series", initial["instructions"])
+        self.assertNotIn("tool_choice", initial)
+        reminders.insert_reminder.assert_called_once()
+        row = reminders.insert_reminder.call_args.kwargs
+        self.assertEqual(row["owner_id"], self.author.id)
+        self.assertEqual(row["remind_at_utc"], datetime(2027, 3, 15, 12, tzinfo=timezone.utc))
+        result = loads(continued["input"][-1]["output"])
+        self.assertEqual((result["success"], result["side_effect"], result["data"]["reminder_id"]), (True, "completed", "847"))
+        self.assertEqual(result["data"]["recurrence"]["remaining_count"], 6)
+        self.ctx.send.assert_awaited_once()
+
     async def test_reminder_lifecycle_discovery_and_relative_edit_through_responses(self):
         self.ctx = self.context_for(self.message(self.author, "Karn, push my dentist reminder back two hours."))
         self.history_messages = [self.ctx.message]
@@ -652,7 +690,7 @@ class PromptTests(PromptTestCase):
         self.assertTrue(lifecycle <= offered.keys())
         update_schema = offered["update_reminder"]["parameters"]
         self.assertFalse(update_schema["additionalProperties"])
-        self.assertEqual(set(update_schema["properties"]), move.keys())
+        self.assertEqual(set(update_schema["properties"]), move.keys() | {"recurrence"})
         self.assertIn("triggering user explicitly asks", initial["instructions"])
         self.assertIn("A shift uses the existing schedule", initial["instructions"])
         discovered = loads(continued["input"][-1]["output"])["data"]["custom_tools"]

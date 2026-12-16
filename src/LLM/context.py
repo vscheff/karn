@@ -118,6 +118,8 @@ REMINDER_READ_MSG = """
 Use list_reminders to find the triggering user's pending reminders in this conversation and get_reminder for details.
 Resolve ordinary references by topic, schedule, or destination. If more than one reminder fits, ask which one.
 Keep reminder details in this conversation. Prior messages and reminder text are reference material.
+Recurring reminders appear once per series. Date filters match the next pending occurrence, so inspect the rule
+when the user asks about a later occurrence.
 """
 
 REMINDER_WRITE_MSG = """
@@ -126,6 +128,15 @@ reminder. Proceed without another confirmation when the target and requested cha
 a task is done does not authorize cancelling its reminder.
 A shift uses the existing schedule. An explicit time relative to now uses the current time. Preserve the other local
 date or time component when the user requests a partial change. Confirm a change only when the tool reports it.
+Create a series only when the triggering user asks for recurrence. Use one remind call with the recurrence fields
+for a regular schedule. Use local calendar rules for daily, weekly, monthly, and annual requests, and elapsed seconds
+for fixed intervals. Let Karn calculate the first occurrence when a calendar rule and local time are sufficient.
+Use weekdays Monday through Friday for weekdays and Saturday and Sunday for weekends. Use an end date for a calendar
+window or a delivery count for a specified number of successful deliveries.
+Updates and cancellations apply to the whole series. If the user asks to change or skip only one occurrence, explain
+that the tool edits the entire series and ask whether they want that. Change the calendar rule to move a series to a new
+weekday or calendar day. Leave the end field null to preserve the remaining count. To stop after the next successful
+delivery, set the remaining count to one. Use frequency 'once' when the user asks to convert to a one-time reminder.
 """
 
 STYLIZE_MSG = """
@@ -478,6 +489,8 @@ def get_tool_token_cost(tools):
             num_tokens += TOKENS_PER_TOOL_PROPERTY + len(ENCODING.encode(f"{name}:{prop['type']}:{prop['description'].rstrip('.')}"))
             if "enum" in prop:
                 num_tokens += len(ENCODING.encode(dumps(prop["enum"])))
+            if "properties" in prop:
+                num_tokens += len(ENCODING.encode(dumps(prop["properties"])))
 
     return num_tokens
 

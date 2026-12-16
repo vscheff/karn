@@ -1576,7 +1576,9 @@ class MemoryToolTests(PromptTestCase):
             ctx.send.assert_awaited_once()
             self.assertIn("Reminder #71 set for", ctx.send.await_args.args[0])
         self.assertTrue(all(schema == schemas[0] for schema in schemas))
-        self.assertEqual(schemas[0]["remind"]["parameters"]["required"], ["when", "message"])
+        self.assertEqual(schemas[0]["remind"]["parameters"]["required"], ["when", "message", "recurrence"])
+        recurrence = schemas[0]["remind"]["parameters"]["properties"]["recurrence"]
+        self.assertEqual(recurrence["type"], ["object", "null"])
         rows = [call.kwargs for call in reminders.insert_reminder.call_args_list]
         self.assertEqual([(r["guild_id"], r["channel_id"], r["owner_id"], r["author_id"], r["message"]) for r in rows],
                          [(self.guild.id, guild.channel.id, self.author.id, self.author.id, args["message"]),
