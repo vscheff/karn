@@ -66,6 +66,13 @@ def utc_now():
     return datetime.now(timezone.utc)
 
 
+def parse_schedule_time(when_text, tz_name):
+    tz = ZoneInfo(tz_name)
+    parsed = parse(when_text, settings={"RELATIVE_BASE": datetime.now(tz), "PREFER_DATES_FROM": "future",
+                                       "RETURN_AS_TIMEZONE_AWARE": True, "TIMEZONE": tz_name})
+    return parsed.astimezone(timezone.utc) if parsed is not None else None
+
+
 @dataclass
 class Reminder:
     id: int
@@ -171,18 +178,7 @@ class Reminders(Cog):
     def get_guild_tz(self, guild):
         return DEFAULT_TZ
 
-    def parse_when(self, when_text, tz_name):
-        tz = ZoneInfo(tz_name)
-        now_local = datetime.now(tz)
-
-        dt = parse(
-                when_text,
-                settings={"RELATIVE_BASE": now_local, "PREFER_DATES_FROM": "future", "RETURN_AS_TIMEZONE_AWARE": True, "TIMEZONE": tz_name})
-
-        if dt is None:
-            return None
-
-        return dt.astimezone(timezone.utc)
+    parse_when = staticmethod(parse_schedule_time)
 
     def rescheduled_time(self, current, when, shift_seconds, tz_name):
         if when is None and shift_seconds is None:

@@ -6,12 +6,14 @@ from os import getenv
 from typing import Optional
 
 from discord import ChannelType, ClientException, HTTPException, RateLimited
+from discord.utils import time_snowflake
 
 from src.LLM.native_tools import MIB, env_enabled
 
 
 THREAD_TYPES = frozenset((ChannelType.news_thread, ChannelType.public_thread, ChannelType.private_thread))
 VOICE_TYPES = frozenset((ChannelType.voice, ChannelType.stage_voice))
+SCHEDULED_DESTINATIONS = frozenset((ChannelType.text, ChannelType.news, ChannelType.private)) | THREAD_TYPES
 MESSAGE_TYPES = frozenset((ChannelType.text, ChannelType.news)) | THREAD_TYPES | VOICE_TYPES
 GUILD_CHANNEL_TYPES = MESSAGE_TYPES | frozenset((ChannelType.category, ChannelType.forum, ChannelType.media))
 
@@ -67,7 +69,7 @@ class DiscordInvocation:
     origin: object = field(repr=False)
     guild_id: Optional[int]
     user_id: int
-    trigger_id: int
+    trigger_id: Optional[int]
     trigger_time: object
     prompted: bool
     author_is_bot: bool
@@ -89,6 +91,8 @@ class DiscordInvocation:
     used: bool = False
     retrieved_data: bool = False
     restricted_history: bool = False
+    scheduled_channels: dict = field(default_factory=dict, repr=False)
+    scheduled_members: tuple = field(default=(), repr=False)
 
     @classmethod
     def from_context(cls, settings, ctx, trigger, prompted):
@@ -107,6 +111,63 @@ class DiscordInvocation:
         return cls(settings, ctx.bot, ctx.channel, guild_id, ctx.author.id, trigger.id, trigger.created_at, prompted,
                    author_is_bot=trigger.author.bot, dm_sender=dm_sender)
 
+    @classmethod
+    async def from_scheduled_task(cls, settings, bot, *, owner_id, guild_id, channel_id, started_at):
+        scope = cls(settings, bot, None, guild_id, owner_id, None, started_at, prompted=False, author_is_bot=False)
+        await scope.refresh_scheduled_destination(channel_id)
+        return scope
+
+    @property
+    def scheduled(self):
+        return self.trigger_id is None
+
+    async def refresh_scheduled_destination(self, channel_id):
+        if not self.scheduled or not self.bot.is_ready() or (self.origin is not None and self.origin.id != channel_id):
+            raise unavailable()
+        guild = self.guild
+        if self.guild_id is not None and (guild is None or not self.bot.intents.members):
+            raise unavailable()
+        channel = await self.request("task_destination", self.bot.fetch_channel, channel_id)
+        if (channel.id != channel_id or channel.type not in SCHEDULED_DESTINATIONS
+                or getattr(getattr(channel, "guild", None), "id", None) != self.guild_id
+                or (channel.type == ChannelType.private) != (guild is None)):
+            raise unavailable()
+
+        self.origin = channel
+        self.scheduled_channels = {channel_id: channel}
+        try:
+            if guild is not None:
+                bot = await self.request("task_bot_member", guild.fetch_member, self.bot.user.id)
+                owner = await self.request("task_owner", guild.fetch_member, self.user_id)
+                self.scheduled_members = (bot, owner)
+                if channel.type in THREAD_TYPES:
+                    parent = await self.request("task_thread_parent", self.bot.fetch_channel, channel.parent_id)
+                    if parent.id != channel.parent_id or getattr(getattr(parent, "guild", None), "id", None) != guild.id:
+                        raise unavailable()
+                    self.scheduled_channels[parent.id] = parent
+            if self.sources or self.retrieved_data:
+                await self.verify_sources()
+            else:
+                await self.verify_origin()
+            self.require_scheduled_posting()
+        finally:
+            # Retrieval uses the same live gateway state as conversation between explicit remote checks.
+            self.scheduled_channels.clear()
+            self.scheduled_members = ()
+
+    def require_scheduled_posting(self):
+        if self.guild_id is not None:
+            principals = self.principals(self.guild) if self.guild else ()
+            if not principals:
+                raise unavailable()
+            channel = self.origin
+            permissions = channel.permissions_for(principals[0])
+            if channel.type in THREAD_TYPES:
+                if channel.archived or not permissions.send_messages_in_threads:
+                    raise unavailable()
+            elif not permissions.send_messages:
+                raise unavailable()
+
     @property
     def dm_participant(self):
         recipient = getattr(self.origin, "recipient", None)
@@ -114,7 +175,7 @@ class DiscordInvocation:
 
     @property
     def enabled(self):
-        return self.settings.enabled and self.prompted
+        return self.settings.enabled and (self.prompted or self.scheduled)
 
     @property
     def guild(self):
@@ -148,6 +209,8 @@ class DiscordInvocation:
         return {key: items, "returned_count": len(items), "truncated": len(items) < len(rows)}
 
     def cutoff(self, channel_id):
+        if self.scheduled:
+            return time_snowflake(self.trigger_time)
         # Across channels, exclude the triggering millisecond as worker IDs need not be ordered.
         return self.trigger_id if channel_id == self.origin.id else self.trigger_id & ~((1 << 22) - 1)
 
@@ -177,7 +240,7 @@ class DiscordInvocation:
         if self.guild_id is None:
             return self.origin if channel_id == self.origin.id else None
         guild = self.guild
-        return guild.get_channel_or_thread(channel_id) if guild else None
+        return (self.scheduled_channels.get(channel_id) or guild.get_channel_or_thread(channel_id)) if guild else None
 
     def current_channel(self, channel_id):
         return self.cached_channel(channel_id) or self.archives.get(channel_id)
@@ -186,7 +249,10 @@ class DiscordInvocation:
         bot_id = getattr(self.bot.user, "id", None)
         if not bot_id or not self.bot.intents.members:
             return ()
-        bot, requester = guild.get_member(bot_id), guild.get_member(self.user_id)
+        if self.scheduled_members:
+            bot, requester = self.scheduled_members
+        else:
+            bot, requester = guild.get_member(bot_id), guild.get_member(self.user_id)
         if (bot is None or requester is None or not bot.bot or requester.bot != self.author_is_bot
                 or bot.id != bot_id or requester.id != self.user_id
                 or bot.guild.id != guild.id or requester.guild.id != guild.id):

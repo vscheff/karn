@@ -14,6 +14,7 @@ from src.Cogs.Query import Query
 from src.Cogs.Random import Random
 from src.Cogs.Rating import Rating
 from src.Cogs.Reminder import Reminders
+from src.Cogs.ScheduledTasks import ScheduledTasks
 from src.Cogs.Terminal import Terminal
 from src.Cogs.Utility import Utility
 from src.memory import MemoryService
@@ -23,6 +24,8 @@ from src.memory_maintenance_execute import MemoryMaintenanceExecutor, recovery_d
 from src.memory_maintenance_journal import MemoryMaintenanceJournal
 from src.memory_maintenance_store import MemoryMaintenanceStore
 from src.memory_store import MemoryStore
+from src.scheduled_task_store import ScheduledTaskStore
+from src.scheduled_tasks import ScheduledTaskRunner, ScheduledTaskSettings
 from src.sql import connect_to_sql_database
 
 # Adds each cogs to the bot, this is called once the bot is ready for the first time
@@ -61,5 +64,11 @@ async def add_cogs(bot, conn):
     await bot.add_cog(Rating(conn))
     reminder_conn = connect_to_sql_database(connection_timeout=4, read_timeout=4, write_timeout=4)
     await bot.add_cog(Reminders(bot, reminder_conn))
+    try:
+        task_settings = ScheduledTaskSettings.from_env()
+    except ValueError:
+        getLogger("discord.karn.scheduled").warning("Invalid scheduled task settings")
+        task_settings = ScheduledTaskSettings()
+    await bot.add_cog(ScheduledTasks(ScheduledTaskRunner(bot, ScheduledTaskStore(store), ai, task_settings)))
     await bot.add_cog(Terminal())
     await bot.add_cog(Utility(bot))

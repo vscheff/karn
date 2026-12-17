@@ -36,8 +36,7 @@ class OpenAIClient:
         kwargs = {"model": session.model, "input": input_items, "instructions": instructions,
                   "max_output_tokens": max_output_tokens, "timeout": session.remaining_seconds}
         native = session.native
-        allow_outbound = not session.discord or not session.discord.retrieved_data
-        hosted, include = native.request_tools(allow_outbound=allow_outbound) if native else ([], [])
+        hosted, include = native.request_tools(allow_outbound=session.allow_native_search) if native else ([], [])
         if hosted:
             tools.extend(hosted)
             kwargs["max_tool_calls"] = native.remaining_calls

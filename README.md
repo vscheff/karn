@@ -352,6 +352,10 @@ Calendar rules use an IANA time zone, defaulting to `America/Detroit`. A missing
 
 After downtime, Karn attempts at most one catch-up per series and advances to the next future slot. End dates include the entire specified local day. A date-limited series stops sending when its deadline passes. Skipped slots and failed Discord sends leave the remaining successful-delivery count intact. Those sends advance on the regular cadence. A send already in progress can finish during an edit or cancellation.
 
+### Scheduled Agent Tasks
+
+Use `$schedule <when> / <objective>` to run a one-time agent task. See the [scheduled tasks guide](docs/scheduled_tasks.md) for migration, configuration, and commands.
+
 ### Terminal
 - `cat` - Sends the entire contents of a given file from the server's directory. You can prefix the content with line numbers by using the `-n` command flag: `$cat -n dracula`. Alternatively, you can number just the nonblank lines with the `-b` command flag: `$cat -b dracula`. This command has pipeline support.
 - `dig` - Performs a domain lookup on a given URL. By default, this command only searches for `A` records. To search for other record types, include the desired record type as an argument: `$dig protonmail.com MX`. To query a nameserver other than the default nameserver, include the desired nameserver as an argument with a leading `@` symbol: `$dig @8.8.8.8 protonmail.com`. To perform a reverse domain lookup, use the `-x` command flag: `$dig -x 1.1.1.1`. To specify a port for the query, use the `-p` command flag: `$dig -p 5353 linux.die.net`. The following command options are implemented: `+aaflag, +noaaflag, +aaonly, +noaaonly, +additional, +noadditional, +adflag, +noadflag, +all, +noall, +answer, +noanswer, +authority, +noauthority, +cd, +cdflag, +nocdflag, +cmd, +nocmd, +comments, +nocomments, +dnssec, +do, +nodnssec, +nodo, +question, +noquestion, +recurse, +norecurse, +short, +noshort, +stats, +nostats, +tcp, +notcp, +trace, +notrace`. Refer to the Linux Man pages for more information on these options. This command has pipeline support.

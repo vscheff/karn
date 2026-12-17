@@ -1,6 +1,7 @@
 from asyncio import get_running_loop
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from math import isfinite
 from os import getenv
 from time import monotonic
@@ -60,12 +61,20 @@ class TokenUsage:
     reasoning: int = 0
 
 
+@dataclass(frozen=True)
+class ScheduledInvocation:
+    task_id: int
+    objective: str = field(repr=False)
+    scheduled_at: datetime
+    started_at: datetime
+
+
 @dataclass
 class AgentSession:
     user_id: int
     guild_id: Optional[int]
     channel_id: int
-    message_id: int
+    message_id: Optional[int]
     model: str
     chat_completion: bool = False
     reasoning_effort: str = DEFAULT_REASONING
@@ -79,6 +88,7 @@ class AgentSession:
     terminal: Optional["TerminalInvocation"] = None
     memory: Optional["MemoryInvocation"] = None
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
+    scheduled: Optional[ScheduledInvocation] = None
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)
     confirmation_wait: float = field(init=False, default=0)
@@ -114,6 +124,10 @@ class AgentSession:
     @property
     def supports_adaptive_configuration(self):
         return self.supports_model_settings and not self.chat_completion
+
+    @property
+    def allow_native_search(self):
+        return self.scheduled is not None or not self.discord or not self.discord.retrieved_data
 
     @property
     def remaining_seconds(self):

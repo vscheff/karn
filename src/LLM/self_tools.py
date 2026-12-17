@@ -140,7 +140,7 @@ async def get_capabilities(session, category):
     if category in (None, "native"):
         native = []
         if session.native and remaining_requests and not session.chat_completion:
-            hosted, _ = session.native.request_tools(allow_outbound=not scope.retrieved_data)
+            hosted, _ = session.native.request_tools(allow_outbound=session.allow_native_search)
             for tool in hosted:
                 native.append(tool["type"])
                 if tool["type"] == "web_search" and "image" in tool.get("search_content_types", ()):
@@ -195,7 +195,7 @@ async def get_server_settings(session, category):
 
 
 def discovery_properties(session, properties):
-    if (session.self_discovery and session.discord and session.discord.prompted and not session.chat_completion
+    if (session.self_discovery and session.discord and (session.discord.prompted or session.scheduled) and not session.chat_completion
             and session.request_count < session.limits.max_requests
             and len(session.tool_history) < session.limits.max_tool_calls
             and session.self_discovery.remaining_result_chars > RESULT_OVERHEAD * 2):
@@ -207,7 +207,7 @@ def discovery_tool(name, description, properties, read):
     async def run(session, execution, *, can_continue, **arguments):
         result = execution.result
         state = session.self_discovery
-        if not state or not session.discord or not session.discord.prompted or session.chat_completion:
+        if not state or not session.discord or not (session.discord.prompted or session.scheduled) or session.chat_completion:
             return result.fail("RESOURCE_UNAVAILABLE", "Self-discovery is unavailable in this invocation.")
         if not can_continue or state.remaining_result_chars <= RESULT_OVERHEAD * 2:
             return result.fail("RESULT_LIMIT", "The remaining invocation budget cannot accommodate a discovery result.")

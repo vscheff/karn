@@ -248,7 +248,7 @@ async def search_messages(session, _execution, query, channel_id, author_id, bef
     offset = offset or 0
     author = snowflake(author_id) if author_id else None
     lower = search_boundary(after, after=True) or 0
-    upper = search_boundary(before) or scope.trigger_id
+    upper = search_boundary(before) or scope.cutoff(scope.origin.id)
     if lower >= upper:
         raise DiscordReadError("INVALID_ARGUMENT", "The search time range is empty.")
     if channel_id:

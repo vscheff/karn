@@ -206,11 +206,13 @@ class Agent:
             tools.append(details)
 
         level = INFO if session.status in ("completed", "context_missing", "cancelled") else WARNING
-        logger.log(level, "Agent %s user=%s guild=%s channel=%s message=%s model=%s api=%s status=%s detail=%s "
+        logger.log(level, "Agent %s origin=%s task=%s user=%s guild=%s channel=%s message=%s model=%s api=%s status=%s detail=%s "
                           "seconds=%.3f requests=%d tool_calls=%d tool_executions=%d input_tokens=%d output_tokens=%d "
                           "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s native=%s "
                           "discord=%s terminal=%s memory=%s active_seconds=%.3f confirmation_wait=%.3f",
-                   session.invocation_id, session.user_id, session.guild_id, session.channel_id, session.message_id,
+                   session.invocation_id, "scheduled" if session.scheduled else "conversation",
+                   session.scheduled.task_id if session.scheduled else None,
+                   session.user_id, session.guild_id, session.channel_id, session.message_id,
                    session.model, "chat_completions" if session.chat_completion else "responses", session.status,
                    session.detail, session.duration, session.request_count, len(tools),
                    sum(tool.executed for tool in session.tool_history), session.usage.input, session.usage.output,
