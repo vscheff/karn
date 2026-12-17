@@ -22,7 +22,7 @@ The saved objective carries the context needed for future runs. Use `$schedule s
 | Tool | Arguments and behavior |
 |---|---|
 | `schedule_task` | `objective`, `when`, `recurrence`. Supply a future time for a one-time run. A series can start at the next matching slot or at an explicit matching ISO date or timestamp. |
-| `list_tasks` | Optional `query` for a literal objective substring, `state` (including `active`), and `before_id` from the preceding page. Returns up to ten newest matches with previews and a continuation cursor. |
+| `list_tasks` | Optional `query` for a literal objective substring, `state`, and `before_id` from the preceding page. Returns up to ten matches with previews and a cursor. If the first text search misses, `without_query` can show a separate page under the same state filter. Use `paused` for resumption. The `active` filter excludes paused tasks. |
 | `get_task` | `task_id`. Returns the full objective, schedule, remaining attempts, latest recorded outcome and available result link. |
 | `update_task` | `task_id`, `expected_version` and any of `objective`, `when`, `recurrence`. Replaces the supplied objective and applies schedule changes together. |
 | `pause_task` | `task_id`, `expected_version`. Suspends an active series. |

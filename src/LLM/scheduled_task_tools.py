@@ -95,11 +95,21 @@ def task_details(task, *, objective_chars=0):
     return data
 
 
+def task_page(scope, rows):
+    data = scope.page("tasks", [task_details(row, objective_chars=350) for row in rows], PAGE_SIZE)
+    data["next_before_id"] = data["tasks"][-1]["task_id"] if data["truncated"] else None
+    return data
+
+
 async def list_tasks(cog, scope, destination, *, query, state, before_id):
     before = task_id_value(cog, before_id) if before_id is not None else None
     rows = await cog.store.list_owned(destination, query=query, state=state, before_id=before, limit=PAGE_SIZE + 1)
-    data = scope.page("tasks", [task_details(row, objective_chars=350) for row in rows], PAGE_SIZE)
-    data["next_before_id"] = data["tasks"][-1]["task_id"] if data["truncated"] else None
+    data = task_page(scope, rows)
+    if not rows and query is not None and before is None:
+        # A conversational label may never appear verbatim in the stored objective.
+        others = await cog.store.list_owned(destination, state=state, limit=PAGE_SIZE + 1)
+        if others:
+            data["without_query"] = task_page(scope, others)
     return data
 
 
@@ -149,7 +159,7 @@ async def run_task_tool(session, execution, *, can_continue, operation, task_id=
             if size > scope.result_limit:
                 raise ScheduledTaskError("result_limit", "Task details exceed the remaining retrieval allowance.")
             scope.returned_bytes += size
-            if operation == "get" or result.data["tasks"]:
+            if operation == "get" or result.data["tasks"] or "without_query" in result.data:
                 scope.note_channel(scope.origin)
                 scope.used = True
                 scope.restricted_history = True
@@ -163,8 +173,13 @@ async def run_task_tool(session, execution, *, can_continue, operation, task_id=
         result.fail("INVALID_TASK_SCHEDULE", str(error))
     except DiscordReadError as error:
         result.fail(error.code, str(error))
-    logger.info("Scheduled task operation=%s id=%s frequency=%s outcome=%s", operation, identifier, frequency,
-                result.error["code"] if result.error else result.data.get("status", "read"))
+    if operation == "list" and not result.error:
+        logger.info("Scheduled task operation=list outcome=read state=%s query_supplied=%s cursor_supplied=%s returned=%s without_query=%s",
+                    options["state"], options["query"] is not None, options["before_id"] is not None,
+                    result.data["returned_count"], result.data.get("without_query", {}).get("returned_count", 0))
+    else:
+        logger.info("Scheduled task operation=%s id=%s frequency=%s outcome=%s", operation, identifier, frequency,
+                    result.error["code"] if result.error else result.data.get("status", "read"))
 
 
 def task_tool(name, description, properties, operation):
@@ -187,9 +202,11 @@ TASK_TOOLS = (
                             "future ISO start date or timestamp.", 200),
                "recurrence": task_recurrence_schema()}, "create"),
     task_tool("list_tasks", "Find the requester's scheduled agent tasks in this conversation. One record per series. "
-              "Page through results before narrowing an ambiguous match.",
-              {"query": text("Literal substring of the objective, or null", 200),
-               "state": text("Null for all. Active includes pending, running and delivering.", 20, choices=TASK_STATES),
+              "Page through results before narrowing an ambiguous match. On a first-page text miss, without_query "
+              "shows other tasks under the same state filter. Use query=null to page through those tasks.",
+              {"query": text("Literal substring of the stored objective. Use null for conversational references.", 200),
+               "state": text("Null for all. Use paused to resume. Active includes only pending, running and delivering.",
+                             20, choices=TASK_STATES),
                "before_id": text("Use next_before_id to continue, or null for the newest tasks.", 20)}, "list"),
     task_tool("get_task", "Inspect a task here, including its full objective, schedule, latest outcome and result link.",
               {"task_id": TASK_ID}, "get"),

@@ -315,6 +315,52 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         self.assertIsNone(await self.store.claim_due(60, 1))
         self.assertEqual((await self.invoke("resume_task", target(cancelled))).error["code"], "TASK_INVALID_STATE")
 
+    async def test_resume_after_literal_search_misses_paused_report(self):
+        self.now = STARTED.replace(year=2026, month=12, day=17, hour=18, minute=17)
+        objective = "Research and summarize the three most notable recent Linux news items as bullets with sources."
+        created = await self.success("schedule_task", {"objective": objective, "recurrence": {
+            "frequency": "weekly", "weekdays": ["tuesday"], "local_time": "09:00", "end": {"count": 4}}})
+        paused = await self.success("pause_task", target(created))
+        await self.cog.schedule.callback(self.cog, self.ctx, args="list")
+        self.assertIn(f"**#{paused['task_id']}** · paused", self.ctx.send.await_args.args[0])
+        self.ctx.send.reset_mock()
+        self.ctx.message.created_at = self.now
+        self.ctx.message.id = time_snowflake(self.now)
+        self.ctx.message.content = self.ctx.message.clean_content = "$prompt Resume it next week."
+        filters = {"query": "Linux report", "state": "paused", "before_id": None}
+
+        async def provider(**request):
+            if not request.get("previous_response_id"):
+                return response(call("list_tasks", dumps(filters), "list"), response_id="lookup")
+            if request["previous_response_id"] == "lookup":
+                data = loads(request["input"][0]["output"])["data"]
+                if "without_query" not in data:
+                    return response(text="No report found.")
+                report, = data["without_query"]["tasks"]
+                args = {**target(report), "not_before": "2026-12-21"}
+                return response(call("resume_task", dumps(args), "resume"), response_id="resumed")
+            return response(text="Resumed for Tuesday, December 22 at 9 AM.")
+
+        self.sdk.responses.create.side_effect = provider
+        with self.assertLogs("discord.karn", level="INFO") as logs:
+            await self.conversation.make_llm_request(self.ctx)
+        self.ctx.send.assert_awaited_once()
+        first, lookup, *later = [entry.kwargs for entry in self.sdk.responses.create.await_args_list]
+        page = loads(lookup["input"][0]["output"])["data"]
+        self.assertEqual((page["tasks"], page["returned_count"]), ([], 0))
+        self.assertIn("without_query", page)
+        self.assertEqual(page["without_query"]["tasks"][0]["task_id"], paused["task_id"])
+        self.assertIn("state='paused'", first["instructions"])
+        self.assertIn("without_query", lookup["instructions"])
+        resumed = loads(later[0]["input"][0]["output"])["data"]
+        self.assertEqual((resumed["status"], resumed["next_at_local"]), ("resumed", "2026-12-22T09:00:00-05:00"))
+        row, = await self.store.list_owned(self.scope)
+        self.assertEqual((str(row.id), row.state, row.objective, row.attempts_remaining), (paused["task_id"], "pending", objective, 4))
+        self.assertEqual(as_utc(row.scheduled_at), self.now.replace(day=22, hour=14, minute=0))
+        self.assertIn("state=paused query_supplied=True cursor_supplied=False returned=0 without_query=1", str(logs.output))
+        self.assertNotIn(filters["query"], str(logs.output))
+        self.assertNotIn(objective, str(logs.output))
+
     async def test_no_op_preserves_active_lease_and_concurrent_edits_fence_old_claim(self):
         created = await self.success("schedule_task", {**DAILY, "recurrence": {**DAILY["recurrence"], "end": {"count": 2}}})
         self.now += timedelta(hours=1)
@@ -375,6 +421,41 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         scope.returned_bytes = scope.settings.total_result_bytes
         limited = await self.invoke("get_task", lookup, dispatcher=dispatcher)
         self.assertEqual(limited.error["code"], "TASK_RESULT_LIMIT")
+        self.assertIsNone(limited.data)
+
+    async def test_text_miss_preserves_state_scope_paging_and_read_limits(self):
+        elsewhere = self.add_channel(32, self.guild, permissions=self.channel.permissions_for.return_value)
+        for ctx in (self.command_context(self.other), self.command_context(channel=elsewhere)):
+            private = await self.success("schedule_task", {**DAILY, "objective": "Unrelated private task."}, ctx=ctx)
+            await self.success("pause_task", target(private), ctx=ctx)
+        await self.success("schedule_task", {**DAILY, "objective": "Still active."})
+        for topic in ("Linux news", "Linux releases"):
+            created = await self.success("schedule_task", {**DAILY, "objective": topic})
+            await self.success("pause_task", target(created))
+        dispatcher = self.dispatcher()
+        filters = {"query": "Linux report", "state": "paused"}
+        page = await self.success("list_tasks", filters, dispatcher=dispatcher)
+        self.assertEqual(page["tasks"], [])
+        others = page["without_query"]["tasks"]
+        self.assertEqual([row["objective"] for row in others], ["Linux releases", "Linux news"])
+        self.assertTrue(all(row["state"] == "paused" for row in others))
+        scope = dispatcher.session.discord
+        self.assertIn(self.channel.id, scope.sources)
+        self.assertTrue(scope.used and scope.restricted_history and scope.result_tokens and scope.returned_bytes)
+        exact = await self.success("list_tasks", {"query": "Linux news", "state": "paused"})
+        self.assertNotIn("without_query", exact)
+        self.assertEqual(exact["tasks"], others[1:])
+        with patch("src.LLM.scheduled_task_tools.PAGE_SIZE", 1):
+            first = (await self.success("list_tasks", filters))["without_query"]
+            self.assertTrue(first["truncated"])
+            next_page = await self.success("list_tasks", {"state": "paused", "before_id": first["next_before_id"]})
+        self.assertEqual(first["tasks"] + next_page["tasks"], others)
+        older = await self.success("list_tasks", {**filters, "before_id": others[0]["task_id"]})
+        self.assertEqual(older["tasks"], [])
+        self.assertNotIn("without_query", older)
+        scope.returned_bytes = scope.settings.total_result_bytes - 400
+        limited = await self.invoke("list_tasks", filters, dispatcher=dispatcher)
+        self.assertEqual(limited.error["code"], "RETRIEVAL_LIMIT")
         self.assertIsNone(limited.data)
 
     async def test_authenticated_concurrent_owners_destination_and_dm_isolation(self):

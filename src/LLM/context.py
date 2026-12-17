@@ -150,9 +150,11 @@ Preserve scope, tone, format and constraints. Keep rolling time windows relative
 Use the triggering timestamp and applicable preferences. Local times default to America/Detroit. Pick and mention
 reasonable minor defaults. Clarify material ambiguities. Create clearly requested tasks directly without listing
 unrelated tasks or asking for confirmation. For existing tasks use list_tasks or get_task to identify the target
-and current version. Ask which task if several fit a singular request. Change only requested fields.
-Use one call per requested task. Confirm actual changes from results, including the first run, cadence, limits and
-destination as relevant. A count limits attempts, including unsuccessful runs.
+and current version. To resume, start with list_tasks(state='paused', query=null, before_id=null). A filtered miss
+doesn't mean the task list is empty. Check without_query or broaden the search. Verify the objective and schedule
+against the request before acting. Ask which task if several fit a singular request. Resume the existing task without
+recreating it. Change only requested fields. Use one call per requested task. Confirm actual changes from results,
+including the first run, cadence, limits and destination as relevant. A count limits attempts, including unsuccessful runs.
 """
 
 REMINDER_WRITE_MSG = """
