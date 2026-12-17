@@ -245,7 +245,7 @@ def build_recurrence(options, zone, *, previous=None, anchor=None, clock=None, m
         raise RecurrenceError("Choose an interval, daily, weekly, monthly, or annual recurrence.")
     unused = extra - PATTERN_FIELDS[frequency] - {"timezone", "end"}
     if unused:
-        raise RecurrenceError(f"Set {', '.join(sorted(unused))} to null for {frequency} reminders.")
+        raise RecurrenceError(f"Set {', '.join(sorted(unused))} to null for {frequency} schedules.")
 
     until, count = ending(options, previous)
     parameters = {"until": until, "remaining_count": count}
@@ -265,7 +265,7 @@ def build_recurrence(options, zone, *, previous=None, anchor=None, clock=None, m
                 days = previous.weekdays
             if (not isinstance(days, (list, tuple)) or not days or any(day not in WEEKDAYS for day in days)
                     or len(set(days)) != len(days)):
-                raise RecurrenceError("Choose one or more distinct weekdays for a weekly reminder.")
+                raise RecurrenceError("Choose one or more distinct weekdays for a weekly schedule.")
             parameters["weekdays"] = tuple(day for day in WEEKDAYS if day in days)
         elif frequency in ("monthly", "annual"):
             day, last_day = options.get("day_of_month"), options.get("last_day")

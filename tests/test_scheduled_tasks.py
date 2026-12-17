@@ -100,7 +100,7 @@ class ScheduledFixture(IsolatedAsyncioTestCase):
 
         def message(text, delta):
             stamp = STARTED + timedelta(seconds=delta)
-            return SimpleNamespace(id=time_snowflake(stamp), content=text, created_at=stamp, edited_at=None,
+            return SimpleNamespace(id=time_snowflake(stamp), content=text, clean_content=text, created_at=stamp, edited_at=None,
                                    author=self.owner, channel=channel, guild=channel.guild, reference=None, attachments=[])
 
         async def history(**parameters):

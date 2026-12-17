@@ -121,6 +121,11 @@ class DiscordInvocation:
     def scheduled(self):
         return self.trigger_id is None
 
+    @property
+    def can_manage_tasks(self):
+        return (self.prompted and not self.scheduled and not self.author_is_bot and self.origin.type in SCHEDULED_DESTINATIONS
+                and (self.origin.type == ChannelType.private) == (self.guild_id is None))
+
     async def refresh_scheduled_destination(self, channel_id):
         if not self.scheduled or (self.origin is not None and self.origin.id != channel_id):
             raise unavailable()
@@ -163,7 +168,9 @@ class DiscordInvocation:
             principals = self.principals(self.guild) if self.guild else ()
             if not principals:
                 raise unavailable()
-            channel = self.origin
+            channel = self.cached_channel(self.origin.id)
+            if channel is None:
+                raise unavailable()
             permissions = channel.permissions_for(principals[0])
             if channel.type in THREAD_TYPES:
                 if channel.archived or not permissions.send_messages_in_threads:

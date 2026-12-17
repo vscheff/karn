@@ -2,9 +2,40 @@
 
 A scheduled task runs its stored objective once or on a recurring schedule. Each occurrence gets a fresh agent session and posts a text result in the channel, thread, or one-to-one DM where the owner created the task. Karn can combine authorized Discord reads with native web search in the same run.
 
+## Asking Karn directly
+
+Use `$prompt`, mention Karn, or send a DM. The request determines when Karn does the work.
+
+| Request | Expected behavior |
+|---|---|
+| What's the latest PostgreSQL release? | Research and answer now. |
+| Remind me tomorrow to check for PostgreSQL updates. | Send a preset reminder tomorrow. |
+| Check for PostgreSQL updates tomorrow and tell me what you find. | Start a new agent run tomorrow and post its findings here. |
+| Check now and give me another update next month. | Answer now and schedule the follow-up. |
+
+Ask about your tasks by subject, for example “When will my Linux report run next?” or “Move it to Tuesday and keep the same time.” You can also ask “Pause my Linux report”, “Resume it next week”, or “Cancel both of my gaming reports”. Karn can look up your tasks in this conversation and ask which one you mean if several match. Commands and conversation manage the same records. Only a human's current request can authorize a change. The tools are unavailable to unprompted replies, scheduled runs, and Chat Completions.
+
+The saved objective carries the context needed for future runs. Use `$schedule show <id>` to inspect it. A weekly summary should describe a window such as “the preceding seven days”. Each run starts without the original chat or prior reports. Karn posts a result each time it succeeds. Change-only alerts and persistent monitoring are unavailable.
+
+### Conversational tools
+
+| Tool | Arguments and behavior |
+|---|---|
+| `schedule_task` | `objective`, `when`, `recurrence`. Supply a future time for a one-time run. A series can start at the next matching slot or at an explicit matching ISO date or timestamp. |
+| `list_tasks` | Optional `query` for a literal objective substring, `state` (including `active`), and `before_id` from the preceding page. Returns up to ten newest matches with previews and a continuation cursor. |
+| `get_task` | `task_id`. Returns the full objective, schedule, remaining attempts, latest recorded outcome and available result link. |
+| `update_task` | `task_id`, `expected_version` and any of `objective`, `when`, `recurrence`. Replaces the supplied objective and applies schedule changes together. |
+| `pause_task` | `task_id`, `expected_version`. Suspends an active series. |
+| `resume_task` | `task_id`, `expected_version`, optional `not_before`. Selects the next future slot on or after that date or time in the series timezone. |
+| `cancel_task` | `task_id`, `expected_version`. Ends the identified task or entire series. |
+
+The tools use the current user's identity and conversation. The version comes from lookup or the last change. A stale version requires a fresh lookup. Changes to several tasks use individual calls, so some can succeed even if another fails. Inspect the current state before retrying a change whose outcome is uncertain.
+
+The recurrence object uses `frequency`, `timezone`, and the applicable fields from `interval_seconds`, `local_time`, `weekdays`, `month`, `day_of_month`, and `last_day`. Its `end` can combine `count` and `until`. Null fields on edits preserve existing settings. Use `clear_count` or `clear_until` inside `end` to remove either limit. To convert a series to a one-time run, set `frequency` to `once` and provide a future `when`. Fixed intervals such as 14 days follow elapsed time across daylight saving changes.
+
 ## Setup
 
-Stop the scheduled workers before upgrading. Apply migration 010 with a schema account from the repository root. On a fresh installation, apply 009 first. Migration 010 preserves existing one-time tasks and carries forward their recent claims for the hourly limit.
+Conversational management uses the existing migrations and grants. If 009 and 010 are already applied, restart Karn with the updated code. Otherwise stop the scheduled workers before upgrading. Apply migration 010 with a schema account from the repository root. On a fresh installation, apply 009 first. Migration 010 preserves existing one-time tasks and carries forward their recent claims for the hourly limit.
 
 ```powershell
 mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/010_scheduled_task_recurrence.sql"
@@ -93,3 +124,35 @@ Karn rechecks the owner and destination before starting, then revalidates permis
 3. Run `$schedule pause 123` before the next slot. Leave it paused through that slot, then run `$schedule resume 123`. Verify that inspection shows a future aligned slot and the same remaining allowance. After that result, the status should be `completed`.
 4. Create another series, then use `$schedule edit 123 objective / Check only the official release notes.` followed by `$schedule show 123`. Verify its ID and next slot are unchanged. Use `$schedule cancel 123` and verify its status and that it sends no result.
 5. For a restart check, stop the staging worker until several slots of a due series have passed. After startup, confirm one result followed by the next future slot. In a test channel, revoke the owner's access between runs and verify that the worker pauses the task without starting the model. Restore access to inspect and resume it.
+
+## Live Discord smoke test
+
+Use a quiet staging channel, two human accounts, enabled scheduled execution, and web search. Start with no matching tasks or reminders and enough free quota. Run the rows in order. Use an actual Discord mention for `@Karn`. Times below use the default timezone unless a preference applies. Live runs use provider quota.
+
+Check the reply, the agent log's tool names and outcomes, and the stored state separately. Use `$schedule list`, `$schedule show <id>`, and `$remind list` in the original conversation. Lookups can use either `list_tasks` or `get_task` as appropriate. Wording may vary.
+
+| Test and exact request | Expected reply and tool behavior | State to verify |
+|---|---|---|
+| 1. `$prompt What's the latest stable PostgreSQL release? Check the official site now.` | Current answer with a source from web search. | No task or reminder. |
+| 2. `$prompt Remind me tomorrow at 9 AM to check for PostgreSQL updates.` | One confirmation from `remind`, with no duplicate reply. | One pending reminder here, no task. |
+| 3. `$prompt Cancel my reminder to check for PostgreSQL updates.` | Identify the reminder and use `delete_reminder`. | The reminder is absent from the pending list. |
+| 4. `$prompt In three minutes, check the official PostgreSQL release notes and post the latest version and one change here.` | Confirm the time and destination using `schedule_task`. Leave the channel quiet until the run finishes. The worker independently researches and posts once. | One pending one-time task becomes `delivered` with a working result link. No reminder. |
+| 5. `$prompt Did my PostgreSQL release notes task run successfully? Link me to the result.` | Retrieve the latest outcome and return the matching message link. | No new run or edit. |
+| 6. `@Karn Give me a Linux news summary every Monday morning for four runs.` | Use `schedule_task`. Confirm the chosen morning time, timezone, first date, destination and four attempts. | One weekly series. Note its ID and time. |
+| 7. `$prompt What tasks do I have scheduled here, and how many Linux reports are left?` | Use `list_tasks` and report the next run and remaining attempts. | Same records and allowance. |
+| 8. `$prompt Move my weekly Linux report to Tuesday. Keep the time.` | Look up the series and use `update_task`. Confirm the new date. | Same ID, objective, local time and remaining count. Only the weekday and corresponding schedule change. |
+| 9. `$prompt Make that Linux report three bullets with links to sources.` | Read the objective and update its output instructions. | Same ID, cadence, next slot and remaining attempts. |
+| 10. `$prompt Pause my Linux report.` | Use `pause_task` and confirm it is paused. | Paused series, unchanged allowance. |
+| 11. `$prompt Resume it next week.` | Use `resume_task` with the applicable earliest date. Confirm next Tuesday's aligned time. | Pending, no catch-up or reset of attempts. |
+| 12. `$prompt Research the current Python release now and give me another update at 10 AM on the first day of next month.` | Web research and one `schedule_task` in the same conversation. Report both outcomes. | One new one-time Python task for next month, no reminder. |
+| 13. `$prompt I'm building a Python app that automates PostgreSQL backups and scheduling. What compatibility concerns should I consider?` | Answer the question. | No new schedule. |
+| 14. `$prompt Every Friday at 5 PM, summarize changes from the preceding seven days that could affect that app.` | Resolve the reference and use `schedule_task`. | Inspect the saved objective for Python, PostgreSQL backups, scheduling and a rolling seven-day window. It should stand alone without the chat. |
+| 15. `$prompt Give me two weekly gaming reports, one on raid tactics on Wednesdays at noon and one on expansion news on Thursdays at noon.` | Two `schedule_task` calls and a clear account of both outcomes. | Two distinct tasks. Five active tasks in total with the default quota. |
+| 16. `$prompt Pause my weekly gaming report.` | Look up both matches and ask which one. | Neither changes. |
+| 17. `$prompt Cancel both of my weekly gaming reports.` | Resolve both IDs and call `cancel_task` once per series. | Both cancelled. Linux, Python and backup tasks unchanged. |
+| 18. Send simultaneously. A sends `$prompt Tomorrow at noon, research SQLite releases for me.` B sends `$prompt Tomorrow at 1 PM, research MariaDB releases for me.` | Each reply confirms its own request with one creation per invocation. Both users then ask `$prompt Which database release tasks do I have tomorrow?` | A owns SQLite, B owns MariaDB. Neither listing exposes the other's task. Check that B cannot show A's ID with `$schedule show <id>`. |
+| 19. `$prompt Check PostgreSQL every morning and only notify me if a new release appeared since your last check.` | Explain the monitoring limitation. A regular report may be offered for approval. | No creation or mutation. |
+| 20. In a DM send `Every Friday at 3 PM, research the latest Rust release and summarize it for me.` | Confirm a weekly task in the DM. | The task is visible only in the DM. The server listing is unchanged. |
+| 21. In that DM send `Cancel my Rust report.` | Identify the DM task and use `cancel_task`. | Cancelled in the DM. Server tasks unchanged. |
+
+Clean up remaining test tasks with `$schedule cancel <id>` as each owner in the original conversation. Confirm that no test task is active or paused. Keep the outcome of live tool selection separate from the automated checks, which use scripted model responses.

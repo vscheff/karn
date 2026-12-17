@@ -364,13 +364,13 @@ def recurrence_schema(*, update=False):
         {"frequency": frequency,
          "interval_seconds": {"type": ["integer", "null"], "description": "Elapsed seconds between fixed-interval deliveries",
                               "minimum": MIN_INTERVAL_SECONDS, "maximum": MAX_INTERVAL_SECONDS},
-         "weekdays": {"type": ["array", "null"], "description": "One to seven weekdays for weekly reminders",
+         "weekdays": {"type": ["array", "null"], "description": "One to seven weekdays for weekly schedules",
                       "items": {"type": "string", "enum": list(WEEKDAYS)}, "minItems": 1, "maxItems": 7},
-         "day_of_month": {"type": ["integer", "null"], "description": "Calendar day for monthly or annual reminders",
+         "day_of_month": {"type": ["integer", "null"], "description": "Calendar day for monthly or annual schedules",
                           "minimum": 1, "maximum": 31},
          "last_day": {"type": ["boolean", "null"], "description": "Monthly only. Use true for the last day instead of "
                       "day_of_month. For all other frequencies use null, never false."},
-         "month": {"type": ["integer", "null"], "description": "Calendar month for annual reminders", "minimum": 1, "maximum": 12},
+         "month": {"type": ["integer", "null"], "description": "Calendar month for annual schedules", "minimum": 1, "maximum": 12},
          "local_time": {"type": ["string", "null"], "description": "Calendar delivery time as HH:MM, such as 08:00",
                         "maxLength": 15},
          "timezone": {"type": ["string", "null"], "description": "IANA time zone. Null uses the existing or default time zone.",
@@ -458,7 +458,7 @@ TOOLS = (
                     "maximum": MAX_SEARCH_IMAGES_PER_CALL}},
          show_search_images, uses_session=True, available_properties=image_delivery_properties, deduplicate=False),
     Tool("remind", "Creates and schedules one reminder or recurring series in this channel, thread, or DM. "
-         "Use for 'remind me' and 'remind us'. Karn pings only the requester. "
+         "Use for 'remind me' and 'remind us' when the user wants a notification with preset text. Karn pings only the requester. "
          "Use one series for a regular schedule and separate calls for distinct one-time reminders.",
          {"when": {"type": ["string", "null"], "description": "First delivery as a local date and time, ISO timestamp or relative time. "
                    "For a series use null for the next occurrence or a future time matching the rule.", "maxLength": 200},

@@ -9,8 +9,9 @@ from mysql.connector.errorcode import ER_BAD_FIELD_ERROR, ER_NO_SUCH_TABLE
 
 from src.memory import MemoryOperationError
 from src.memory_store import commit_write
-from src.reminder_recurrence import Recurrence, RecurrenceError
-from src.scheduled_task_recurrence import MIN_TASK_INTERVAL_SECONDS, next_occurrence, parse_task_schedule, validate_interval
+from src.reminder_recurrence import DEFAULT_TZ, Recurrence, RecurrenceError, local_anchor, recurrence_zone
+from src.scheduled_task_recurrence import MIN_TASK_INTERVAL_SECONDS, build_task_schedule, command_schedule, next_occurrence, \
+                                          validate_interval
 
 
 MAX_OBJECTIVE = 1500
@@ -75,10 +76,36 @@ def as_utc(stamp):
     return stamp.replace(tzinfo=timezone.utc)
 
 
+def validate_objective(objective):
+    if not objective or not objective.strip() or len(objective) > MAX_OBJECTIVE:
+        raise ScheduledTaskError("invalid_objective", f"Supply an objective of 1 to {MAX_OBJECTIVE} characters.")
+
+
 def schedule_fields(scheduled_at, anchor_at, rule):
     return {"scheduled_at": scheduled_at, "anchor_at": anchor_at, "ends_at": rule.deadline() if rule else None,
             "recurrence_json": replace(rule, remaining_count=None).serialize() if rule else None,
             "attempts_remaining": rule.remaining_count if rule else None}
+
+
+def schedule_changes(task, now, minimum_interval, *, command, when, recurrence):
+    if command is not None:
+        when, recurrence = command_schedule(command)
+    elif task.recurring and recurrence is None:
+        # A structured edit to the first occurrence keeps the series unless explicitly converted to 'once'.
+        recurrence = {}
+    try:
+        previous = task.recurrence
+    except RecurrenceError:
+        if command is None:
+            raise
+        previous = None
+    anchor = as_utc(task.anchor_at) if task.anchor_at else None
+    pending = as_utc(task.scheduled_at) if task.state == "pending" else None
+    occurrence, anchor, rule = build_task_schedule(when, recurrence, as_utc(now), minimum_interval,
+                                                  previous=previous, anchor=anchor, pending_at=pending)
+    if command is None and rule == previous and (when is None or occurrence == pending):
+        return {}
+    return schedule_fields(occurrence, anchor, rule)
 
 
 def completion_reason(task, now):
@@ -101,6 +128,26 @@ def next_slot(task, now):
         return None, "invalid_recurrence"
     if occurrence is None:
         return None, "end_reached" if task.ends_at else "schedule_exhausted"
+    return occurrence, None
+
+
+def resume_slot(task, now, not_before, minimum_interval):
+    occurrence, reason = next_slot(task, now)
+    if reason == "invalid_recurrence":
+        raise RecurrenceError("Edit the recurrence before resuming this task.")
+    if occurrence is None:
+        return None, reason
+    rule = task.recurrence
+    validate_interval(rule, minimum_interval)
+    if not_before is not None:
+        try:
+            earliest, _ = local_anchor(not_before, recurrence_zone(None, rule, DEFAULT_TZ))
+        except (ValueError, OverflowError):
+            raise RecurrenceError("Use an ISO date or date and time for the earliest occurrence.") from None
+        if earliest > occurrence:
+            occurrence = next_occurrence(rule, as_utc(task.anchor_at), earliest - timedelta(microseconds=1))
+            if occurrence is None:
+                raise RecurrenceError("There are no eligible occurrences on or after that date.")
     return occurrence, None
 
 
@@ -153,6 +200,11 @@ class ScheduledTaskStore:
             await commit_write(conn)
 
     async def create(self, destination, objective, scheduled_at, limit, *, anchor_at=None, rule=None):
+        task = await self.create_owned(destination, objective, scheduled_at, limit, anchor_at=anchor_at, rule=rule)
+        return task.id
+
+    async def create_owned(self, destination, objective, scheduled_at, limit, *, anchor_at=None, rule=None):
+        validate_objective(objective)
         owner_id, guild_id, channel_id = destination
         async with self.transaction(lock=("scheduled-task-owner", owner_id)) as cursor:
             await require_capacity(cursor, owner_id, limit)
@@ -160,12 +212,26 @@ class ScheduledTaskStore:
             await cursor.execute("INSERT INTO ScheduledAgentTasks (owner_id, guild_id, channel_id, objective, created_at, "
                                  f"{', '.join(schedule)}) VALUES (%s, %s, %s, %s, UTC_TIMESTAMP(6), %s, %s, %s, %s, %s)",
                                  (owner_id, guild_id, channel_id, objective, *schedule.values()))
-            return cursor.lastrowid
+            await cursor.execute(f"SELECT {FIELDS} FROM ScheduledAgentTasks WHERE id = %s", (cursor.lastrowid,))
+            return ScheduledTask(**(await cursor.fetchone()))
 
-    async def list_owned(self, destination, *, limit=10):
+    async def list_owned(self, destination, *, limit=10, query=None, state=None, before_id=None):
+        where = [OWNED]
+        params = list(destination)
+        if query is not None:
+            where.append("LOCATE(%s, objective) > 0")
+            params.append(query)
+        if state == "active":
+            where.append("state IN ('pending', 'running', 'delivering')")
+        elif state is not None:
+            where.append("state = %s")
+            params.append(state)
+        if before_id is not None:
+            where.append("id < %s")
+            params.append(before_id)
         async with self.cursor() as (_, cursor):
-            await cursor.execute(f"SELECT {FIELDS} FROM ScheduledAgentTasks WHERE {OWNED} "
-                                 "ORDER BY id DESC LIMIT %s", (*destination, limit))
+            await cursor.execute(f"SELECT {FIELDS} FROM ScheduledAgentTasks WHERE {' AND '.join(where)} "
+                                 "ORDER BY id DESC LIMIT %s", (*params, limit))
             return [ScheduledTask(**row) for row in await cursor.fetchall()]
 
     async def get_owned(self, destination, identifier):
@@ -180,8 +246,14 @@ class ScheduledTaskStore:
 
     async def change(self, destination, identifier, operation, *, value=None, minimum_interval=MIN_TASK_INTERVAL_SECONDS,
                      owner_limit=5):
+        task = await self.change_owned(destination, identifier, operation, value=value, minimum_interval=minimum_interval,
+                                       owner_limit=owner_limit)
+        return task.state if task else None
+
+    async def change_owned(self, destination, identifier, operation, *, minimum_interval, owner_limit, value=None,
+                           expected_version=None, objective=None, when=None, recurrence=None, not_before=None):
         owner_id = destination[0]
-        lock = ("scheduled-task-owner", owner_id) if operation in ("resume", "schedule") else None
+        lock = ("scheduled-task-owner", owner_id) if operation in ("resume", "schedule", "update") else None
         async with self.transaction(lock=lock) as cursor:
             await cursor.execute(f"SELECT {FIELDS} FROM ScheduledAgentTasks WHERE id = %s AND {OWNED} FOR UPDATE",
                                  (identifier, *destination))
@@ -189,7 +261,11 @@ class ScheduledTaskStore:
             if row is None:
                 return None
             task = ScheduledTask(**row)
+            if expected_version is not None and task.version != expected_version:
+                raise ScheduledTaskError("stale_version", "The task changed. Retrieve it again before applying the requested change.")
             if task.state not in EDITABLE or (task.state == "delivering" and not task.recurring):
+                if expected_version is not None:
+                    raise ScheduledTaskError("invalid_state", f"A {task.state} task cannot be changed.")
                 return None
             now = await database_now(cursor)
             reason = completion_reason(task, now)
@@ -204,28 +280,32 @@ class ScheduledTaskStore:
                 values["state"] = "completed" if reason else "paused"
                 reason = reason or "owner_paused"
             elif operation == "resume" and task.state == "paused":
-                occurrence, reason = next_slot(task, now)
-                if reason == "invalid_recurrence":
-                    raise RecurrenceError("Edit the recurrence before resuming this task.")
+                occurrence, reason = resume_slot(task, now, not_before, minimum_interval)
                 if occurrence is not None:
-                    validate_interval(task.recurrence, minimum_interval)
                     values["scheduled_at"] = occurrence
                 values["state"] = "pending" if occurrence else "completed"
-            elif operation == "objective":
-                if value == task.objective:
-                    return task.state
-                values.update(objective=value, state="completed" if reason else state)
-            elif operation == "schedule":
-                try:
-                    previous = task.recurrence
-                except RecurrenceError:
-                    previous = None
-                occurrence, anchor, rule = parse_task_schedule(value, as_utc(now), minimum_interval, previous=previous,
-                                                                anchor=as_utc(task.anchor_at) if task.anchor_at else None)
-                values.update(schedule_fields(occurrence, anchor, rule))
-                reason = "attempts_exhausted" if rule and rule.remaining_count == 0 else None
-                values["state"] = "completed" if reason else (state if rule else "pending")
+            elif operation in ("update", "objective", "schedule"):
+                if operation == "objective":
+                    objective = value
+                if operation == "update" and objective is None and when is None and recurrence is None:
+                    raise ScheduledTaskError("invalid_update", "Supply an objective or schedule change.")
+                if objective is not None:
+                    validate_objective(objective)
+                    if objective != task.objective:
+                        values["objective"] = objective
+                if operation == "schedule" or when is not None or recurrence is not None:
+                    values.update(schedule_changes(task, now, minimum_interval, command=value if operation == "schedule" else None,
+                                                   when=when, recurrence=recurrence))
+                if not values:
+                    return task
+                if "recurrence_json" in values:
+                    reason = "attempts_exhausted" if values["attempts_remaining"] == 0 else None
+                    if not values["recurrence_json"]:
+                        state = "pending"
+                values["state"] = "completed" if reason else state
             else:
+                if expected_version is not None:
+                    raise ScheduledTaskError("invalid_state", "Pause an active recurring task or resume a paused task.")
                 return None
 
             if task.state == "paused" and values["state"] == "pending":
@@ -235,9 +315,10 @@ class ScheduledTaskStore:
                 values.update(last_run_state=last_state, outcome="configuration_changed", finished_at=now)
             # Keep an active lease until the old worker stops or it expires, even after invalidating its version.
             reason = reason or (task.state_reason if values["state"] == "paused" else None)
-            await update_task(cursor, task.id, version=task.version + 1, state_reason=reason, **values)
+            values.update(version=task.version + 1, state_reason=reason)
+            await update_task(cursor, task.id, **values)
         logger.info("Scheduled task id=%s change=%s state=%s reason=%s", identifier, operation, values["state"], reason)
-        return values["state"]
+        return replace(task, **values)
 
     async def claim_due(self, lease_seconds, hourly_limit, *, minimum_interval=MIN_TASK_INTERVAL_SECONDS):
         # Keep the deployment-wide hourly allowance exact even if the same task runs more than once.

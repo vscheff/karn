@@ -8,10 +8,10 @@ from discord import AllowedMentions
 from discord.ext.commands import Cog, hybrid_command
 from discord.ext.tasks import loop
 
-from src.LLM.discord_access import DiscordInvocation, DiscordReadError, SCHEDULED_DESTINATIONS, unavailable
+from src.LLM.discord_access import DiscordInvocation, DiscordReadError, unavailable
 from src.reminder_recurrence import RecurrenceError
-from src.scheduled_task_recurrence import parse_task_schedule, recurrence_description
-from src.scheduled_task_store import MAX_OBJECTIVE, ScheduledTaskError
+from src.scheduled_task_recurrence import build_task_schedule, command_schedule, recurrence_description
+from src.scheduled_task_store import ScheduledTaskError
 from src.scheduled_tasks import VERIFY_SECONDS
 from src.utils import MAX_MSG_LEN
 
@@ -23,7 +23,8 @@ USAGE = ("Use `$schedule <when or recurrence> / <objective>`, `$schedule list`, 
 HELP = (USAGE + "\nUse `every 6h`, `daily at 08:00`, `weekly monday,wednesday,friday at 15:00`, "
         "`monthly 15 at 09:00`, `monthly last at 18:00`, or `annual 12-15 at 09:00`. "
         "Add `; tz <area/city>`, `; start <ISO date/time>`, `; count <attempts>`, or `; until <ISO date/time>` as needed. "
-        "Times default to America/Detroit. Results are posted in this conversation.")
+        "Times default to America/Detroit. Results are posted in this conversation. "
+        "You can also ask Karn to do future work or manage your tasks here. Use reminders for a simple notification.")
 STATE_REASONS = {"owner_paused": "Paused by the owner.", "authorization_required": "Discord access or posting permission was lost.",
                  "attempts_exhausted": "The execution allowance has been used.", "end_reached": "No further occurrence fits before the end.",
                  "schedule_exhausted": "No further occurrence fits in the supported date range.",
@@ -33,11 +34,6 @@ STATE_REASONS = {"owner_paused": "Paused by the owner.", "authorization_required
 
 def discord_timestamp(value):
     return f"<t:{int(value.replace(tzinfo=timezone.utc).timestamp())}:f>"
-
-
-def validate_objective(objective):
-    if not objective or len(objective) > MAX_OBJECTIVE:
-        raise ScheduledTaskError("invalid_objective", f"Supply an objective of 1 to {MAX_OBJECTIVE} characters.")
 
 
 class ScheduledTasks(Cog):
@@ -68,19 +64,19 @@ class ScheduledTasks(Cog):
     async def before_due(self):
         await self.runner.bot.wait_until_ready()
 
-    async def command_scope(self, ctx):
-        scope = DiscordInvocation.from_context(self.runner.ai.discord_settings, ctx, ctx.message, prompted=True)
-        if scope is None or scope.author_is_bot or scope.origin.type not in SCHEDULED_DESTINATIONS:
+    @staticmethod
+    async def destination(scope):
+        if scope is None or not scope.can_manage_tasks:
             raise unavailable()
         async with timeout(VERIFY_SECONDS):
             await scope.verify_origin()
-        return scope
+        return scope.user_id, scope.guild_id, scope.origin.id
 
     @hybrid_command(help=HELP, brief="Create or manage a scheduled agent task")
     async def schedule(self, ctx, *, args: str = "list"):
         try:
-            scope = await self.command_scope(ctx)
-            destination = scope.user_id, scope.guild_id, scope.origin.id
+            scope = DiscordInvocation.from_context(self.runner.ai.discord_settings, ctx, ctx.message, prompted=True)
+            destination = await self.destination(scope)
             reply = await self.task_command(scope, destination, args.strip())
         except TimeoutError:
             logger.info("Scheduled task command outcome=permission_timeout")
@@ -101,7 +97,13 @@ class ScheduledTasks(Cog):
             return await self.edit_task(destination, parts[1], parts[2], payload.strip())
         if delimiter:
             self.require_enabled(scope)
-            return await self.create_task(destination, head.strip(), payload.strip())
+            when, recurrence = command_schedule(head.strip())
+            task = await self.create_task(destination, when, payload.strip(), recurrence)
+            if task.recurring:
+                rule = task.recurrence
+                return (f"Recurring scheduled task #{task.id} starts {discord_timestamp(task.scheduled_at)} · "
+                        f"{recurrence_description(rule)} ({rule.timezone}).")
+            return f"Scheduled task #{task.id} will run {discord_timestamp(task.scheduled_at)}."
         if args.casefold() == "list":
             tasks = await self.store.list_owned(destination)
             if not tasks:
@@ -122,11 +124,10 @@ class ScheduledTasks(Cog):
         if operation in ("pause", "resume"):
             if operation == "resume":
                 self.require_enabled(scope)
-            state = await self.store.change(destination, identifier, operation, minimum_interval=self.settings.min_interval_seconds,
-                                            owner_limit=self.settings.max_pending_per_owner)
-            if state == "completed":
+            task = await self.change_task(destination, identifier, operation)
+            if task and task.state == "completed":
                 return f"Scheduled task #{identifier} has no remaining eligible occurrences."
-            if state is not None:
+            if task:
                 return f"Scheduled task #{identifier} {operation}d."
             return f"There is no scheduled task with that ID that you can {operation} in this conversation."
         task = await self.store.get_owned(destination, identifier)
@@ -144,25 +145,22 @@ class ScheduledTasks(Cog):
     async def edit_task(self, destination, value, field, replacement):
         if not self.valid_id(value):
             return USAGE
-        if field == "objective":
-            validate_objective(replacement)
         identifier = int(value)
-        state = await self.store.change(destination, identifier, field, value=replacement,
-                                        minimum_interval=self.settings.min_interval_seconds,
-                                        owner_limit=self.settings.max_pending_per_owner)
-        if state is None:
+        task = await self.change_task(destination, identifier, field, value=replacement)
+        if task is None:
             return "There is no editable scheduled task with that ID in this conversation."
-        return f"Scheduled task #{identifier} updated · {state}."
+        return f"Scheduled task #{identifier} updated · {task.state}."
 
-    async def create_task(self, destination, when, objective):
-        validate_objective(objective)
-        scheduled, anchor, rule = parse_task_schedule(when, datetime.now(timezone.utc), self.settings.min_interval_seconds)
-        identifier = await self.store.create(destination, objective, scheduled, self.settings.max_pending_per_owner,
+    async def change_task(self, destination, identifier, operation, **changes):
+        return await self.store.change_owned(destination, identifier, operation, minimum_interval=self.settings.min_interval_seconds,
+                                             owner_limit=self.settings.max_pending_per_owner, **changes)
+
+    async def create_task(self, destination, when, objective, recurrence):
+        scheduled, anchor, rule = build_task_schedule(when, recurrence, datetime.now(timezone.utc), self.settings.min_interval_seconds)
+        task = await self.store.create_owned(destination, objective, scheduled, self.settings.max_pending_per_owner,
                                              anchor_at=anchor, rule=rule)
-        logger.info("Scheduled task id=%s outcome=created frequency=%s", identifier, rule.frequency if rule else "once")
-        if rule:
-            return f"Recurring scheduled task #{identifier} starts {discord_timestamp(scheduled)} · {recurrence_description(rule)} ({rule.timezone})."
-        return f"Scheduled task #{identifier} will run {discord_timestamp(scheduled)}."
+        logger.info("Scheduled task id=%s outcome=created frequency=%s", task.id, rule.frequency if rule else "once")
+        return task
 
     @staticmethod
     def show_task(task):
