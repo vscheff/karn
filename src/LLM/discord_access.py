@@ -122,8 +122,11 @@ class DiscordInvocation:
         return self.trigger_id is None
 
     async def refresh_scheduled_destination(self, channel_id):
-        if not self.scheduled or not self.bot.is_ready() or (self.origin is not None and self.origin.id != channel_id):
+        if not self.scheduled or (self.origin is not None and self.origin.id != channel_id):
             raise unavailable()
+        cached_guild = self.bot.get_guild(self.guild_id) if self.guild_id is not None else None
+        if not self.bot.is_ready() or (cached_guild is not None and cached_guild.unavailable):
+            raise DiscordReadError("DISCORD_UNAVAILABLE", "Discord is temporarily unavailable for this task.")
         guild = self.guild
         if self.guild_id is not None and (guild is None or not self.bot.intents.members):
             raise unavailable()

@@ -344,6 +344,8 @@ async def build_scheduled_context(session):
                "channel_id": str(session.channel_id), "guild_id": str(session.guild_id) if session.guild_id else None,
                "scheduled_at_utc": task.scheduled_at.isoformat(), "started_at_utc": task.started_at.isoformat(),
                "objective": task.objective}
+    if task.schedule_timezone is not None:
+        request["schedule_timezone"] = task.schedule_timezone
     items = [GENESIS_MESSAGE.copy(), {"role": "user", "content": dumps(request, ensure_ascii=False)}]
     tokens = (TOKENS_PER_REPLY + get_token_len(items) + get_tool_token_cost(session.tools)
               + get_token_len({"role": "developer", "content": get_request_instructions(session)}))

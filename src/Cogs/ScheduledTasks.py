@@ -8,20 +8,36 @@ from discord import AllowedMentions
 from discord.ext.commands import Cog, hybrid_command
 from discord.ext.tasks import loop
 
-from src.Cogs.Reminder import DEFAULT_TZ, parse_schedule_time
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError, SCHEDULED_DESTINATIONS, unavailable
+from src.reminder_recurrence import RecurrenceError
+from src.scheduled_task_recurrence import parse_task_schedule, recurrence_description
 from src.scheduled_task_store import MAX_OBJECTIVE, ScheduledTaskError
 from src.scheduled_tasks import VERIFY_SECONDS
+from src.utils import MAX_MSG_LEN
 
 
 logger = getLogger("discord.karn.scheduled")
-USAGE = "Use `$schedule <when> / <objective>`, `$schedule list`, `$schedule show <id>`, or `$schedule cancel <id>`."
-HELP = (USAGE + " Example `$schedule tomorrow at 9am / Research recent Immich releases and summarize the changes`. "
-        "Tasks run once and post their result in this conversation. Times default to America/Detroit.")
+USAGE = ("Use `$schedule <when or recurrence> / <objective>`, `$schedule list`, "
+         "`$schedule show <id>`, `$schedule pause <id>`, `$schedule resume <id>`, or `$schedule cancel <id>`. "
+         "Edit with `$schedule edit <id> objective / <text>` or `$schedule edit <id> schedule / <when or recurrence>`.")
+HELP = (USAGE + "\nUse `every 6h`, `daily at 08:00`, `weekly monday,wednesday,friday at 15:00`, "
+        "`monthly 15 at 09:00`, `monthly last at 18:00`, or `annual 12-15 at 09:00`. "
+        "Add `; tz <area/city>`, `; start <ISO date/time>`, `; count <attempts>`, or `; until <ISO date/time>` as needed. "
+        "Times default to America/Detroit. Results are posted in this conversation.")
+STATE_REASONS = {"owner_paused": "Paused by the owner.", "authorization_required": "Discord access or posting permission was lost.",
+                 "attempts_exhausted": "The execution allowance has been used.", "end_reached": "No further occurrence fits before the end.",
+                 "schedule_exhausted": "No further occurrence fits in the supported date range.",
+                 "invalid_recurrence": "The saved recurrence needs to be edited.",
+                 "interval_below_minimum": "The interval is shorter than the configured minimum. Edit the schedule to resume."}
 
 
 def discord_timestamp(value):
     return f"<t:{int(value.replace(tzinfo=timezone.utc).timestamp())}:f>"
+
+
+def validate_objective(objective):
+    if not objective or len(objective) > MAX_OBJECTIVE:
+        raise ScheduledTaskError("invalid_objective", f"Supply an objective of 1 to {MAX_OBJECTIVE} characters.")
 
 
 class ScheduledTasks(Cog):
@@ -60,7 +76,7 @@ class ScheduledTasks(Cog):
             await scope.verify_origin()
         return scope
 
-    @hybrid_command(help=HELP, brief="Create or manage a one-time scheduled agent task")
+    @hybrid_command(help=HELP, brief="Create or manage a scheduled agent task")
     async def schedule(self, ctx, *, args: str = "list"):
         try:
             scope = await self.command_scope(ctx)
@@ -69,65 +85,119 @@ class ScheduledTasks(Cog):
         except TimeoutError:
             logger.info("Scheduled task command outcome=permission_timeout")
             reply = "The task destination could not be verified."
+        except RecurrenceError as error:
+            reply = str(error)
         except (ScheduledTaskError, DiscordReadError) as error:
             logger.info("Scheduled task command outcome=%s", error.code)
             reply = str(error)
         await ctx.send(reply, allowed_mentions=AllowedMentions.none(), suppress_embeds=True)
 
     async def task_command(self, scope, destination, args):
-        when, delimiter, objective = args.partition(" / ")
+        head, delimiter, payload = args.partition(" / ")
+        parts = head.lower().split()
+        if parts and parts[0] == "edit":
+            if not delimiter or len(parts) != 3 or parts[2] not in ("objective", "schedule"):
+                return USAGE
+            return await self.edit_task(destination, parts[1], parts[2], payload.strip())
         if delimiter:
-            if not self.settings.enabled:
-                raise ScheduledTaskError("disabled", "Scheduled task execution is disabled.")
-            scope.require_scheduled_posting()
-            return await self.create_task(destination, when.strip(), objective.strip())
+            self.require_enabled(scope)
+            return await self.create_task(destination, head.strip(), payload.strip())
         if args.casefold() == "list":
             tasks = await self.store.list_owned(destination)
             if not tasks:
                 return "You have no scheduled tasks in this conversation."
-            rows = [f"**#{task.id}** · {discord_timestamp(task.scheduled_at)} · {task.state.replace('_', ' ')} · "
+            rows = [f"**#{task.id}** · {task.state.replace('_', ' ')}{' · recurring' if task.recurring else ''}"
+                    f"{' · ' + discord_timestamp(task.scheduled_at) if task.state == 'pending' else ''} · "
                     f"{' '.join(task.objective.split())[:72]}" for task in tasks]
             return "**Your recent scheduled tasks**\n" + "\n".join(rows)
         operation, _, value = args.partition(" ")
         operation, value = operation.casefold(), value.strip()
-        if operation not in ("show", "cancel") or not fullmatch(r"[0-9]{1,20}", value) or not 1 <= int(value) < 1 << 64:
+        if operation not in ("show", "cancel", "pause", "resume") or not self.valid_id(value):
             return USAGE
         identifier = int(value)
         if operation == "cancel":
             if await self.store.cancel(destination, identifier):
-                logger.info("Scheduled task id=%s outcome=cancelled", identifier)
                 return f"Scheduled task #{identifier} cancelled."
             return "There is no cancellable scheduled task with that ID in this conversation."
+        if operation in ("pause", "resume"):
+            if operation == "resume":
+                self.require_enabled(scope)
+            state = await self.store.change(destination, identifier, operation, minimum_interval=self.settings.min_interval_seconds,
+                                            owner_limit=self.settings.max_pending_per_owner)
+            if state == "completed":
+                return f"Scheduled task #{identifier} has no remaining eligible occurrences."
+            if state is not None:
+                return f"Scheduled task #{identifier} {operation}d."
+            return f"There is no scheduled task with that ID that you can {operation} in this conversation."
         task = await self.store.get_owned(destination, identifier)
         return self.show_task(task) if task else "No scheduled task with that ID is available in this conversation."
 
+    @staticmethod
+    def valid_id(value):
+        return fullmatch(r"[0-9]{1,20}", value) and 1 <= int(value) < 1 << 64
+
+    def require_enabled(self, scope):
+        if not self.settings.enabled:
+            raise ScheduledTaskError("disabled", "Scheduled task execution is disabled.")
+        scope.require_scheduled_posting()
+
+    async def edit_task(self, destination, value, field, replacement):
+        if not self.valid_id(value):
+            return USAGE
+        if field == "objective":
+            validate_objective(replacement)
+        identifier = int(value)
+        state = await self.store.change(destination, identifier, field, value=replacement,
+                                        minimum_interval=self.settings.min_interval_seconds,
+                                        owner_limit=self.settings.max_pending_per_owner)
+        if state is None:
+            return "There is no editable scheduled task with that ID in this conversation."
+        return f"Scheduled task #{identifier} updated · {state}."
+
     async def create_task(self, destination, when, objective):
-        if not objective or len(objective) > MAX_OBJECTIVE:
-            raise ScheduledTaskError("invalid_objective", f"Supply an objective of 1 to {MAX_OBJECTIVE} characters.")
-        if not when or len(when) > 200:
-            raise ScheduledTaskError("invalid_schedule", "Supply a future time for this task.")
-        if fullmatch(r"[0-9]{1,2}:[0-9]{2}", when):
-            when = f"today {when}"
-        scheduled = parse_schedule_time(when, DEFAULT_TZ)
-        if scheduled is None or scheduled <= datetime.now(timezone.utc):
-            raise ScheduledTaskError("invalid_schedule", "Choose a future time, such as tomorrow at 9am.")
-        identifier = await self.store.create(destination, objective, scheduled, self.settings.max_pending_per_owner)
-        logger.info("Scheduled task id=%s outcome=created", identifier)
+        validate_objective(objective)
+        scheduled, anchor, rule = parse_task_schedule(when, datetime.now(timezone.utc), self.settings.min_interval_seconds)
+        identifier = await self.store.create(destination, objective, scheduled, self.settings.max_pending_per_owner,
+                                             anchor_at=anchor, rule=rule)
+        logger.info("Scheduled task id=%s outcome=created frequency=%s", identifier, rule.frequency if rule else "once")
+        if rule:
+            return f"Recurring scheduled task #{identifier} starts {discord_timestamp(scheduled)} · {recurrence_description(rule)} ({rule.timezone})."
         return f"Scheduled task #{identifier} will run {discord_timestamp(scheduled)}."
 
     @staticmethod
     def show_task(task):
-        lines = [f"**Scheduled task #{task.id}** · {task.state.replace('_', ' ')}",
-                 f"Scheduled for {discord_timestamp(task.scheduled_at)}",
-                 task.objective]
-        if task.claimed_at:
-            lines.append(f"Started {discord_timestamp(task.claimed_at)}")
+        destination = f"<#{task.channel_id}>" if task.guild_id else "Direct message"
+        lines = [f"**Scheduled task #{task.id}** · {task.state.replace('_', ' ')}", f"Destination {destination}"]
+        try:
+            rule = task.recurrence
+        except RecurrenceError:
+            rule = None
+            lines.append("The saved recurrence needs to be edited.")
+        if rule:
+            lines.append(f"{recurrence_description(rule)} ({rule.timezone})")
+            lines.append(f"Remaining executions {rule.remaining_count if rule.remaining_count is not None else 'unlimited'}")
+            if rule.until:
+                end = rule.until if len(rule.until) == 10 else discord_timestamp(rule.deadline())
+                lines.append(f"Ends {end}")
+        if task.state == "pending":
+            lines.append(f"Next occurrence {discord_timestamp(task.scheduled_at)}")
+        elif not task.recurring:
+            lines.append(f"Scheduled for {discord_timestamp(task.scheduled_at)}")
+        if task.recurring and task.last_scheduled_at:
+            lines.append(f"Latest claimed occurrence {discord_timestamp(task.last_scheduled_at)}")
+        started = task.started_at or (task.claimed_at if not task.recurring else None)
+        if started:
+            lines.append(f"Latest agent start {discord_timestamp(started)}")
         if task.finished_at:
             lines.append(f"Finished {discord_timestamp(task.finished_at)}")
-        if task.agent_status:
-            lines.append(f"Agent status `{task.agent_status}`")
         if task.outcome:
-            lines.append(f"Outcome `{task.outcome}`")
+            run_state = f"{task.last_run_state.replace('_', ' ')} · " if task.last_run_state else ""
+            agent_status = f" · agent {task.agent_status.replace('_', ' ')}" if task.agent_status else ""
+            lines.append(f"Latest outcome {run_state}`{task.outcome}`{agent_status}")
+        if task.state_reason in STATE_REASONS:
+            lines.append(STATE_REASONS[task.state_reason])
         if task.delivered_message_id:
             lines.append(f"[View result](https://discord.com/channels/{task.guild_id or '@me'}/{task.channel_id}/{task.delivered_message_id})")
-        return "\n".join(lines)
+        details = "\n".join(lines) + "\n\n**Objective**\n"
+        room = MAX_MSG_LEN - len(details)
+        return details + (task.objective if len(task.objective) <= room else task.objective[:room - 1] + "…")

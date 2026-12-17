@@ -17,6 +17,8 @@ from src.LLM.native_tools import NativeInvocation, env_enabled
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery
 from src.LLM.session import AgentLimits, AgentSession, ScheduledInvocation
 from src.LLM.tools import TOOLS
+from src.reminder_recurrence import MAX_INTERVAL_SECONDS
+from src.scheduled_task_recurrence import MIN_TASK_INTERVAL_SECONDS
 from src.scheduled_task_store import ScheduledTaskError
 from src.utils import MAX_MSG_LEN
 
@@ -41,10 +43,13 @@ class ScheduledTaskSettings:
     max_pending_per_owner: int = 5
     max_runs_per_hour: int = 12
     limits: AgentLimits = field(default_factory=AgentLimits)
+    min_interval_seconds: int = MIN_TASK_INTERVAL_SECONDS
 
     def __post_init__(self):
         if self.max_pending_per_owner < 1 or self.max_runs_per_hour < 1:
             raise ValueError("Scheduled task quotas must be positive")
+        if not 1 <= self.min_interval_seconds <= MAX_INTERVAL_SECONDS:
+            raise ValueError("Scheduled task minimum interval is outside the supported range")
 
     @classmethod
     def from_env(cls):
@@ -57,6 +62,7 @@ class ScheduledTaskSettings:
         return cls(enabled=bool(getenv(name)) and env_enabled(name),
                    max_pending_per_owner=int(getenv("SCHEDULED_TASKS_MAX_PENDING_PER_OWNER") or defaults.max_pending_per_owner),
                    max_runs_per_hour=int(getenv("SCHEDULED_TASKS_MAX_RUNS_PER_HOUR") or defaults.max_runs_per_hour),
+                   min_interval_seconds=int(getenv("SCHEDULED_TASKS_MIN_INTERVAL_SECONDS") or defaults.min_interval_seconds),
                    limits=limits)
 
     @property
@@ -93,7 +99,8 @@ class ScheduledTaskRunner:
         if not self.settings.enabled or not self.bot.is_ready():
             return
         try:
-            task = await self.store.claim_due(self.settings.lease_seconds, self.settings.max_runs_per_hour)
+            task = await self.store.claim_due(self.settings.lease_seconds, self.settings.max_runs_per_hour,
+                                              minimum_interval=self.settings.min_interval_seconds)
         except ScheduledTaskError as error:
             logger.warning("Scheduled task claim outcome=%s", error.code)
             return
@@ -101,7 +108,9 @@ class ScheduledTaskRunner:
             await self.execute(task)
 
     def session(self, task, scope):
-        task_origin = ScheduledInvocation(task.id, task.objective, task.scheduled_at.replace(tzinfo=timezone.utc), scope.trigger_time)
+        zone = task.recurrence.timezone if task.recurring else None
+        task_origin = ScheduledInvocation(task.id, task.objective, task.scheduled_at.replace(tzinfo=timezone.utc),
+                                          scope.trigger_time, schedule_timezone=zone)
         destination = ScheduledDestination()
         native_settings = replace(self.ai.native_settings, image_search=False, image_generation=False, code_interpreter=False)
         native = NativeInvocation(native_settings, destination.send)
@@ -122,12 +131,20 @@ class ScheduledTaskRunner:
                 scope = await DiscordInvocation.from_scheduled_task(
                     self.ai.discord_settings, self.bot, owner_id=task.owner_id, guild_id=task.guild_id,
                     channel_id=task.channel_id, started_at=task.claimed_at.replace(tzinfo=timezone.utc))
-                if not await self.store.current(task):
-                    logger.info("Scheduled task id=%s invocation=%s outcome=claim_changed", task.id, invocation_id)
+                run_start = await self.store.start_attempt(task)
+                if run_start is None:
+                    logger.info("Scheduled task id=%s invocation=%s outcome=attempt_not_started", task.id, invocation_id)
                     return
+            if task.recurring:
+                scope.trigger_time = run_start.replace(tzinfo=timezone.utc)
+                logger.info("Scheduled task id=%s invocation=%s frequency=%s occurrence=%s started=%s",
+                            task.id, invocation_id, task.recurrence.frequency, task.scheduled_at, run_start)
             session, destination = self.session(task, scope)
             await self.ai.agent.run(session, destination, partial(build_scheduled_context, session))
             if session.status != "completed" or not session.reply.strip():
+                if task.recurring and session.status == "discord_access_unverified":
+                    async with timeout(VERIFY_SECONDS):
+                        await scope.refresh_scheduled_destination(task.channel_id)
                 await self.finish(task, "failed", session.detail or session.status, expected=expected, agent_status=session.status)
                 return
 
@@ -151,18 +168,20 @@ class ScheduledTaskRunner:
             confirmed_rejection = isinstance(error, HTTPException) and error.status in (400, 401, 403, 404)
             state = "delivery_uncertain" if expected == "delivering" and not confirmed_rejection else "failed"
             outcome = getattr(error, "code", None) if isinstance(error, (DiscordReadError, ScheduledTaskError)) else type(error).__name__
-            await self.finish(task, state, outcome, expected=expected, agent_status=session.status if session else None)
+            pause = task.recurring and (outcome == "RESOURCE_UNAVAILABLE"
+                                        or isinstance(error, HTTPException) and error.status in (403, 404))
+            await self.finish(task, state, outcome, expected=expected, agent_status=session.status if session else None, pause=pause)
         except Exception as error:
             state = "delivery_uncertain" if expected == "delivering" else "failed"
             await self.finish(task, state, type(error).__name__, expected=expected, agent_status=session.status if session else None)
         finally:
             logger.info("Scheduled task id=%s invocation=%s seconds=%.3f", task.id, invocation_id, monotonic() - started)
 
-    async def finish(self, task, state, outcome, *, expected, agent_status=None, message_id=None):
+    async def finish(self, task, state, outcome, *, expected, agent_status=None, message_id=None, pause=False):
         try:
             async with timeout(SETTLE_SECONDS):
                 recorded = await self.store.finish(task, state, outcome, expected=expected, agent_status=agent_status,
-                                                   message_id=message_id)
+                                                   message_id=message_id, pause=pause)
         except (ScheduledTaskError, TimeoutError) as error:
             logger.warning("Scheduled task id=%s invocation=%s state=%s settlement=unverified code=%s",
                            task.id, task.claim_token.hex(), state, getattr(error, "code", type(error).__name__))

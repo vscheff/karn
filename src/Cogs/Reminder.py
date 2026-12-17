@@ -1,8 +1,7 @@
 from asyncio import CancelledError
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
-from dateparser import parse
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from discord import AllowedMentions, DMChannel, Object, TextChannel, Thread
 from discord.ext.commands import Cog, errors, hybrid_command
 from discord.ext.tasks import loop
@@ -14,13 +13,12 @@ from zoneinfo import ZoneInfo
 
 import src.help_messages as hlp
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordReadSettings
-from src.reminder_recurrence import Recurrence, RecurrenceError, build_recurrence, command_recurrence, local_clock, \
-                                    recurrence_zone, resolve_local
+from src.reminder_recurrence import DEFAULT_TZ, Recurrence, RecurrenceError, build_recurrence, command_recurrence, \
+                                    local_anchor, local_clock, parse_schedule_time, recurrence_zone
 from src.utils import get_cursor, package_message
 
 
 DELIMETER = '/'
-DEFAULT_TZ = "America/Detroit"
 DEFAULT_REMIND_LIMIT = 50
 DEFAULT_LIST_LIMIT = 10
 MAX_ID = (1 << 64) - 1
@@ -64,13 +62,6 @@ def as_utc(value):
 
 def utc_now():
     return datetime.now(timezone.utc)
-
-
-def parse_schedule_time(when_text, tz_name):
-    tz = ZoneInfo(tz_name)
-    parsed = parse(when_text, settings={"RELATIVE_BASE": datetime.now(tz), "PREFER_DATES_FROM": "future",
-                                       "RETURN_AS_TIMEZONE_AWARE": True, "TIMEZONE": tz_name})
-    return parsed.astimezone(timezone.utc) if parsed is not None else None
 
 
 @dataclass
@@ -210,17 +201,14 @@ class Reminders(Cog):
 
     def series_anchor(self, when, zone, *, date_clock=None):
         try:
-            specified = datetime.fromisoformat(when.replace("Z", "+00:00"))
+            return local_anchor(when, zone, date_clock=date_clock)
+        except RecurrenceError:
+            raise
         except ValueError:
             scheduled = self.parse_when(when, zone.key)
             if scheduled is None:
                 raise ReminderTimeError("I couldn't understand the first scheduled time.")
             return scheduled, scheduled.astimezone(zone).time().isoformat()
-        if specified.tzinfo is not None:
-            return as_utc(specified), specified.astimezone(zone).time().isoformat()
-        if len(when) == 10 and date_clock is not None:
-            specified = datetime.combine(specified.date(), time.fromisoformat(local_clock(date_clock)))
-        return resolve_local(specified, zone), specified.time().isoformat()
 
     def revise_series(self, row, when, shift_seconds, options, tz_name):
         current, previous = as_utc(row.remind_at_utc), row.recurrence

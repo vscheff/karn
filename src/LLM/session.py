@@ -67,6 +67,7 @@ class ScheduledInvocation:
     objective: str = field(repr=False)
     scheduled_at: datetime
     started_at: datetime
+    schedule_timezone: str | None = None
 
 
 @dataclass

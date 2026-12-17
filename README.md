@@ -354,7 +354,7 @@ After downtime, Karn attempts at most one catch-up per series and advances to th
 
 ### Scheduled Agent Tasks
 
-Use `$schedule <when> / <objective>` to run a one-time agent task. See the [scheduled tasks guide](docs/scheduled_tasks.md) for migration, configuration, and commands.
+Use `$schedule <when or recurrence> / <objective>` to run an agent task. The [scheduled tasks guide](docs/scheduled_tasks.md) covers setup, recurrence, and commands.
 
 ### Terminal
 - `cat` - Sends the entire contents of a given file from the server's directory. You can prefix the content with line numbers by using the `-n` command flag: `$cat -n dracula`. Alternatively, you can number just the nonblank lines with the `-b` command flag: `$cat -b dracula`. This command has pipeline support.

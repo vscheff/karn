@@ -5,7 +5,10 @@ from json import dumps, loads
 from re import fullmatch
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from dateparser import parse
 
+
+DEFAULT_TZ = "America/Detroit"
 MIN_INTERVAL_SECONDS = 300
 MAX_INTERVAL_SECONDS = (1 << 31) - 1
 MAX_OCCURRENCES = (1 << 31) - 1
@@ -21,6 +24,13 @@ PATTERN_FIELDS = {
 
 class RecurrenceError(ValueError):
     code = "INVALID_REMINDER_RECURRENCE"
+
+
+def parse_schedule_time(when_text, tz_name):
+    tz = ZoneInfo(tz_name)
+    parsed = parse(when_text, settings={"RELATIVE_BASE": datetime.now(tz), "PREFER_DATES_FROM": "future",
+                                       "RETURN_AS_TIMEZONE_AWARE": True, "TIMEZONE": tz_name})
+    return parsed.astimezone(timezone.utc) if parsed is not None else None
 
 
 def resolve_local(wall_time, zone):
@@ -46,6 +56,15 @@ def local_clock(value):
         return time.fromisoformat(parts[1].zfill(2) + parts[2]).isoformat()
     except ValueError:
         raise RecurrenceError("Use a valid local time.") from None
+
+
+def local_anchor(stamp, zone, *, date_clock=None):
+    specified = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if specified.tzinfo is not None:
+        return specified.astimezone(timezone.utc), specified.astimezone(zone).time().isoformat()
+    if len(stamp) == 10 and date_clock is not None:
+        specified = datetime.combine(specified.date(), time.fromisoformat(local_clock(date_clock)))
+    return resolve_local(specified, zone), specified.time().isoformat()
 
 
 def checked_integer(value, low, high, description):
@@ -102,13 +121,13 @@ class Recurrence:
         return dumps(self.data(), sort_keys=True, separators=(",", ":"))
 
     @classmethod
-    def from_storage(cls, value):
+    def from_storage(cls, value, *, minimum_interval=MIN_INTERVAL_SECONDS):
         try:
             fields = loads(value)
             if not isinstance(fields, dict):
                 raise ValueError
             fields["end"] = {"until": fields.pop("until", None), "count": fields.pop("remaining_count", None)}
-            return build_recurrence(fields, recurrence_zone(fields, None, "UTC"))
+            return build_recurrence(fields, recurrence_zone(fields, None, "UTC"), minimum_interval=minimum_interval)
         except (TypeError, ValueError):
             raise RecurrenceError("The saved recurrence is invalid.") from None
 
@@ -129,14 +148,14 @@ class Recurrence:
         deadline = self.deadline()
         return self.remaining_count != 0 and (deadline is None or stamp <= deadline)
 
-    def calendar_dates(self, start):
+    def calendar_dates(self, start, *, direction=1):
         if self.frequency in ("daily", "weekly"):
-            for offset in range(9):
+            for offset in range(0, 9 * direction, direction):
                 day = start + timedelta(days=offset)
                 if self.frequency == "daily" or WEEKDAYS[day.weekday()] in self.weekdays:
                     yield day
         elif self.frequency == "monthly":
-            for offset in range(4):
+            for offset in range(0, 4 * direction, direction):
                 year, month_index = divmod(start.year * 12 + start.month - 1 + offset, 12)
                 month = month_index + 1
                 last = monthrange(year, month)[1]
@@ -145,7 +164,9 @@ class Recurrence:
                     yield date(year, month, day)
         else:
             # A century that is not a leap year can make the wait to February 29 eight years.
-            for year in range(start.year, min(start.year + 10, date.max.year + 1)):
+            for year in range(start.year, start.year + 10 * direction, direction):
+                if not date.min.year <= year <= date.max.year:
+                    break
                 if self.day_of_month <= monthrange(year, self.month)[1]:
                     yield date(year, self.month, self.day_of_month)
 
@@ -184,7 +205,33 @@ class Recurrence:
         return None
 
 
-def build_recurrence(options, zone, *, previous=None, anchor=None, clock=None):
+    def latest_at_or_before(self, cutoff, *, scheduled):
+        deadline = self.deadline()
+        if deadline is not None:
+            cutoff = min(cutoff, deadline)
+        if self.remaining_count == 0 or cutoff < scheduled:
+            return None
+        if self.frequency == "interval":
+            interval = timedelta(seconds=self.interval_seconds)
+            return scheduled + interval * ((cutoff - scheduled) // interval)
+
+        zone = ZoneInfo(self.timezone)
+        clock = time.fromisoformat(self.local_time)
+        try:
+            start = cutoff.astimezone(zone).date()
+            # A clock change can repeat part of the following local date.
+            if start < date.max:
+                start += timedelta(days=1)
+            for day in self.calendar_dates(start, direction=-1):
+                occurrence = resolve_local(datetime.combine(day, clock), zone)
+                if occurrence <= cutoff:
+                    return occurrence if occurrence >= scheduled else None
+        except (OverflowError, ValueError):
+            return None
+        return None
+
+
+def build_recurrence(options, zone, *, previous=None, anchor=None, clock=None, minimum_interval=MIN_INTERVAL_SECONDS):
     if options is None and previous is None:
         return None
     options = options or {}
@@ -206,7 +253,7 @@ def build_recurrence(options, zone, *, previous=None, anchor=None, clock=None):
         seconds = options.get("interval_seconds")
         if seconds is None and previous and previous.frequency == frequency:
             seconds = previous.interval_seconds
-        parameters["interval_seconds"] = checked_integer(seconds, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS, "The interval in seconds")
+        parameters["interval_seconds"] = checked_integer(seconds, minimum_interval, MAX_INTERVAL_SECONDS, "The interval in seconds")
     else:
         clock = options.get("local_time") or clock or (previous.local_time if previous else None)
         if clock is None and anchor is not None:
@@ -247,11 +294,12 @@ def build_recurrence(options, zone, *, previous=None, anchor=None, clock=None):
     return rule
 
 
-def command_recurrence(value):
-    interval = fullmatch(r"every ([0-9]{1,10})\s*(m|h|d)", value)
+def command_recurrence(value, *, allow_seconds=False):
+    units = "smhd" if allow_seconds else "mhd"
+    interval = fullmatch(rf"every ([0-9]{{1,10}})\s*([{units}])", value)
     if interval:
         amount, unit = interval.groups()
-        return {"frequency": "interval", "interval_seconds": int(amount) * {"m": 60, "h": 3600, "d": 86400}[unit]}
+        return {"frequency": "interval", "interval_seconds": int(amount) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]}
     daily = fullmatch(r"daily at (\S+)", value)
     if daily:
         return {"frequency": "daily", "local_time": daily[1]}

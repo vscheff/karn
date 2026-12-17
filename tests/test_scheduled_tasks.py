@@ -19,6 +19,7 @@ from src.LLM.discord_access import DiscordReadSettings
 from src.LLM.native_tools import NativeSettings
 from src.LLM.session import AgentLimits
 from src.memory_store import MemoryStore
+from src.scheduled_task_recurrence import parse_task_schedule
 from src.scheduled_task_store import ScheduledTask, ScheduledTaskError, ScheduledTaskStore
 from tests.test_llm_agent import call, response, sdk_mock
 from tests.test_native_tools import search_call
@@ -29,6 +30,7 @@ with patch.dict(environ, {"CHATGPT_TOKEN": "mock-karn-key"}):
 
 
 MIGRATION = Path(__file__).resolve().parents[1] / "setup" / "migrations" / "009_scheduled_agent_tasks.sql"
+RECURRENCE_MIGRATION = MIGRATION.with_name("010_scheduled_task_recurrence.sql")
 STARTED = datetime(2027, 1, 13, 14, tzinfo=timezone.utc)
 HISTORY = {"channel_id": None, "limit": 5, "after": None, "before": None, "around": None}
 
@@ -59,7 +61,8 @@ class ScheduledFixture(IsolatedAsyncioTestCase):
                                   reasoning_effort="low", verbosity="low", build_metadata={}, read_channel_settings=Mock())
         self.scope = (self.owner.id, self.guild.id, self.channel.id)
         self.settings = ScheduledTaskSettings(enabled=True)
-        self.store = SimpleNamespace(current=AsyncMock(return_value=True), begin_delivery=AsyncMock(return_value=True),
+        self.store = SimpleNamespace(start_attempt=AsyncMock(return_value=STARTED.replace(tzinfo=None)),
+                                     begin_delivery=AsyncMock(return_value=True),
                                      finish=AsyncMock(return_value=True), claim_due=AsyncMock(return_value=None))
         self.runner = ScheduledTaskRunner(self.bot, self.store, self.ai, self.settings)
         self.task = ScheduledTask(
@@ -161,7 +164,7 @@ class ScheduledInvocationTests(ScheduledFixture):
         self.assertEqual(self.channel.send.await_count, 2)
         self.assertEqual(self.channel.send.await_args_list[0].kwargs["allowed_mentions"].to_dict(), {"parse": []})
         self.store.finish.assert_any_await(self.task, "delivered", "posted", expected="delivering", agent_status="completed",
-                                         message_id=999)
+                                         message_id=999, pause=False)
         self.assertNotIn(self.task.objective, "\n".join(logs.output))
         self.assertIn("origin=scheduled", "\n".join(logs.output))
 
@@ -238,7 +241,7 @@ class ScheduledInvocationTests(ScheduledFixture):
         await self.runner.execute(self.task)
         self.channel.send.assert_awaited_once()
         self.store.finish.assert_awaited_once_with(self.task, "delivery_uncertain", "OSError", expected="delivering",
-                                                   agent_status="completed", message_id=None)
+                                                   agent_status="completed", message_id=None, pause=False)
         self.channel.send.side_effect = None
         self.store.finish.reset_mock()
         self.store.finish.side_effect = [ScheduledTaskError("write_uncertain", "Fixture acknowledgement loss"), True]
@@ -272,8 +275,9 @@ class ScheduledInvocationTests(ScheduledFixture):
 
 
 @skipUnless(getenv("KARN_TEST_MYSQL_PORT"), "disposable MariaDB integration port not configured")
-class ScheduledDatabaseTests(ScheduledFixture):
+class ScheduledDatabaseFixture(ScheduledFixture):
     async def asyncSetUp(self):
+        self.now = None
         self.database = "karn_schedule_test_" + uuid4().hex[:16]
         self.options = {"host": "127.0.0.1", "port": int(environ["KARN_TEST_MYSQL_PORT"]),
                         "user": getenv("KARN_TEST_MYSQL_USER", "root"), "password": environ["KARN_TEST_MYSQL_PASSWORD"],
@@ -285,8 +289,17 @@ class ScheduledDatabaseTests(ScheduledFixture):
         self.runner.store = self.store
         await self.sql(MIGRATION.read_text(encoding="utf-8"))
 
+    async def migrate_recurrence(self):
+        for statement in RECURRENCE_MIGRATION.read_text(encoding="utf-8").split(";"):
+            if statement.strip():
+                await self.sql(statement)
+
     async def open_database(self):
-        return await connect(database=self.database, **self.options)
+        conn = await connect(database=self.database, **self.options)
+        if self.now is not None:
+            async with await conn.cursor() as cursor:
+                await cursor.execute("SET timestamp = %s", (self.now.timestamp(),))
+        return conn
 
     async def drop_database(self):
         async with await connect(**self.options) as conn, await conn.cursor() as cursor:
@@ -297,8 +310,40 @@ class ScheduledDatabaseTests(ScheduledFixture):
             await cursor.execute(statement, args)
             return await cursor.fetchall() if cursor.with_rows else None
 
+
+class ScheduledMigrationTests(ScheduledDatabaseFixture):
+    async def test_one_time_rows_and_recent_claims_survive_migration(self):
+        self.now = STARTED
+        await self.sql("INSERT INTO ScheduledAgentTasks (owner_id, guild_id, channel_id, objective, scheduled_at, created_at, "
+                       "state, claim_token, claimed_at, delivered_message_id) VALUES "
+                       "(11, 21, 31, 'Legacy delivery', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), 'delivered', %s, UTC_TIMESTAMP(6), 444), "
+                       "(11, 21, 31, 'Legacy pending task', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), 'pending', NULL, NULL, NULL)",
+                       (uuid4().bytes,))
+        await self.migrate_recurrence()
+        pending, delivered = await self.store.list_owned(self.scope)
+        self.assertFalse(pending.recurring or delivered.recurring)
+        self.assertEqual((pending.state, delivered.state, delivered.delivered_message_id), ("pending", "delivered", 444))
+        self.assertIsNone(await self.store.claim_due(60, 1))
+        self.sdk.responses.create.return_value = response(text="Still a one-time task.")
+        await self.runner.tick()
+        self.assertEqual((await self.store.get_owned(self.scope, pending.id)).state, "delivered")
+        self.channel.send.assert_awaited_once()
+
+
+class ScheduledDatabaseTests(ScheduledDatabaseFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.migrate_recurrence()
+
     async def create_due(self, objective="Summarize the changelog.", destination=None):
         return await self.store.create(destination or self.scope, objective, datetime.now(timezone.utc) - timedelta(days=2), 20)
+
+    async def create_series(self, schedule="every 5m ; tz UTC", objective="Summarize recent discussions."):
+        scheduled, anchor, rule = parse_task_schedule(schedule, self.now, self.settings.min_interval_seconds)
+        return await self.store.create(self.scope, objective, scheduled, 20, anchor_at=anchor, rule=rule)
+
+    async def owned(self, identifier):
+        return await self.store.get_owned(self.scope, identifier)
 
     async def test_command_creation_inspection_cancellation_and_worker_end_to_end(self):
         cog = ScheduledTasks(self.runner)
@@ -338,7 +383,7 @@ class ScheduledDatabaseTests(ScheduledFixture):
         self.assertEqual(winner.id, first)
         self.assertTrue(await self.store.finish(winner, "failed", "test_failure", expected="running"))
         self.assertIsNone(await other_worker.claim_due(60, 1))
-        await self.sql("UPDATE ScheduledAgentTasks SET claimed_at = UTC_TIMESTAMP(6) - INTERVAL 2 HOUR WHERE id = %s", (first,))
+        await self.sql("UPDATE ScheduledAgentTaskClaims SET claimed_at = UTC_TIMESTAMP(6) - INTERVAL 2 HOUR")
         self.assertEqual((await other_worker.claim_due(60, 1)).id, second)
 
     async def test_restart_does_not_replay_interrupted_or_uncertain_attempts(self):
@@ -346,6 +391,7 @@ class ScheduledDatabaseTests(ScheduledFixture):
             await self.create_due()
         running = await self.store.claim_due(60, 12)
         delivery = await self.store.claim_due(60, 12)
+        self.assertIsNotNone(await self.store.start_attempt(delivery))
         self.assertTrue(await self.store.begin_delivery(delivery))
         await self.sql("UPDATE ScheduledAgentTasks SET lease_expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND "
                        "WHERE state IN ('running', 'delivering')")
@@ -389,3 +435,319 @@ class ScheduledDatabaseTests(ScheduledFixture):
         await self.runner.tick()
         self.assertEqual((await self.store.get_owned(self.scope, identifier)).state, "pending")
         self.sdk.responses.create.assert_not_awaited()
+
+    async def test_recurring_catch_up_skips_overlap_and_restarts_with_a_fresh_agent(self):
+        self.now = STARTED
+        identifier = await self.create_series("every 5m ; tz UTC ; count 2")
+        self.now += timedelta(hours=1, minutes=2)
+        first_slot, first_start = STARTED + timedelta(hours=1), self.now
+        self.prepare_history()
+        self.ai.agent.run = AsyncMock(wraps=self.agent.run)
+        self.runner.settings = replace(self.settings, limits=AgentLimits(max_requests=3))
+        competitor = ScheduledTaskStore(MemoryStore(self.open_database, namespace=self.database))
+        turns = iter((
+            response(call("get_message_history", dumps(HISTORY), "history"), response_id="first_history"),
+            response(search_call(), call("schedule", "{}", "forbidden"), response_id="first_research"),
+            response(text="Current channel discussion and external release notes."),
+            response(text="Next occurrence research."),
+        ))
+
+        async def reply(**request):
+            if request.get("previous_response_id") == "first_research":
+                self.now += timedelta(minutes=5)
+                self.assertIsNone(await competitor.claim_due(60, 12))
+            return next(turns)
+
+        self.sdk.responses.create.side_effect = reply
+        await self.runner.tick()
+        task = await self.owned(identifier)
+        next_at = STARTED + timedelta(hours=1, minutes=10)
+        self.assertEqual((task.state, task.attempts_remaining, task.last_run_state), ("pending", 1, "delivered"))
+        self.assertEqual(task.last_scheduled_at, first_slot.replace(tzinfo=None))
+        self.assertEqual(task.started_at, first_start.replace(tzinfo=None))
+        self.assertEqual(task.scheduled_at, next_at.replace(tzinfo=None))
+        restarted = ScheduledTaskRunner(self.bot, competitor, self.ai, self.runner.settings)
+        await restarted.tick()
+        self.assertEqual(self.sdk.responses.create.await_count, 3)
+        self.now = next_at
+        await restarted.tick()
+        await restarted.tick()
+        finished = await self.owned(identifier)
+        self.assertEqual((finished.state, finished.attempts_remaining, finished.state_reason, finished.delivered_message_id),
+                         ("completed", 0, "attempts_exhausted", 999))
+        self.assertEqual(self.channel.send.await_count, 2)
+        first, continued, denied, second = [call.kwargs for call in self.sdk.responses.create.await_args_list]
+        for request, occurrence, start in ((first, first_slot, first_start), (second, next_at, next_at)):
+            self.assertNotIn("previous_response_id", request)
+            self.assertEqual(len(request["input"]), 2)
+            body = loads(request["input"][1]["content"])
+            self.assertEqual((body["task_id"], body["scheduled_at_utc"], body["started_at_utc"], body["schedule_timezone"]),
+                             (str(identifier), occurrence.isoformat(), start.isoformat(), "UTC"))
+            self.assertEqual(body["objective"], task.objective)
+            names = {tool.get("name", tool["type"]) for tool in request["tools"]}
+            self.assertTrue({"web_search", "get_message_history"} <= names)
+            self.assertTrue({"schedule", "remind", "execute_command", "search_memories"}.isdisjoint(names))
+        self.assertTrue(loads(continued["input"][0]["output"])["success"])
+        self.assertEqual(loads(denied["input"][0]["output"])["error"]["code"], "UNKNOWN_TOOL")
+        old_session, new_session = [call.args[0] for call in self.ai.agent.run.await_args_list]
+        self.assertNotEqual(old_session.invocation_id, new_session.invocation_id)
+        self.assertEqual((old_session.request_count, new_session.request_count, new_session.limits.max_requests), (3, 1, 3))
+        self.assertIsNone(new_session.message_id)
+        self.assertIsNone(new_session.memory)
+        self.assertEqual(new_session.tool_history, [])
+        self.assertEqual(new_session.discord.cutoff(self.channel.id), time_snowflake(next_at))
+
+    async def test_hourly_quota_counts_repeat_claims_and_attempt_is_charged_once(self):
+        self.now = STARTED
+        identifier = await self.create_series("every 5m ; count 4")
+        competitor = ScheduledTaskStore(MemoryStore(self.open_database, namespace=self.database))
+        self.now += timedelta(minutes=5)
+        winners = [task for task in await asyncio.gather(self.store.claim_due(60, 2), competitor.claim_due(60, 2)) if task]
+        first, = winners
+        self.assertIsNotNone(await self.store.start_attempt(first))
+        self.assertIsNone(await competitor.start_attempt(first))
+        self.assertTrue(await self.store.finish(first, "failed", "fixture", expected="running"))
+        self.now += timedelta(minutes=5)
+        second = await competitor.claim_due(60, 2)
+        self.assertEqual(first.id, second.id)
+        self.assertNotEqual(first.claim_token, second.claim_token)
+        self.assertFalse(await self.store.finish(first, "failed", "obsolete", expected="running"))
+        self.assertIsNotNone(await competitor.start_attempt(second))
+        await competitor.finish(second, "failed", "fixture", expected="running")
+        self.now += timedelta(minutes=5)
+        self.assertIsNone(await self.store.claim_due(60, 2))
+        self.assertEqual((await self.owned(identifier)).attempts_remaining, 2)
+        self.now = STARTED + timedelta(hours=1, minutes=5)
+        self.assertEqual((await self.store.claim_due(60, 2)).id, identifier)
+
+    async def test_expired_recurring_claims_advance_without_replay_or_double_charge(self):
+        self.now = STARTED
+        identifiers = [await self.create_series("every 5m ; count 3") for _ in range(3)]
+        self.now += timedelta(minutes=5)
+        checking, running, delivering = [await self.store.claim_due(60, 12) for _ in identifiers]
+        for task in (running, delivering):
+            self.assertIsNotNone(await self.store.start_attempt(task))
+        self.assertTrue(await self.store.begin_delivery(delivering))
+        self.now += timedelta(minutes=19)
+        await self.runner.tick()
+        self.sdk.responses.create.assert_not_awaited()
+        tasks = [await self.owned(identifier) for identifier in identifiers]
+        self.assertEqual([(task.state, task.last_run_state, task.attempts_remaining) for task in tasks],
+                         [("pending", "interrupted", 3), ("pending", "interrupted", 2), ("pending", "delivery_uncertain", 2)])
+        self.assertEqual({task.scheduled_at for task in tasks}, {(STARTED + timedelta(minutes=25)).replace(tzinfo=None)})
+        self.assertTrue(all(task.outcome == "lease_expired" for task in tasks))
+        self.assertIsNone(await self.store.start_attempt(checking))
+        self.assertFalse(await self.store.finish(delivering, "delivered", "obsolete", expected="delivering", message_id=444))
+        self.now += timedelta(minutes=1)
+        self.sdk.responses.create.return_value = response(text="New aligned occurrence.")
+        await self.runner.tick()
+        self.sdk.responses.create.assert_awaited_once()
+
+    async def test_recoverable_model_and_delivery_failures_preserve_the_last_success(self):
+        self.now = STARTED
+        identifier = await self.create_series("every 5m ; count 3")
+        self.now += timedelta(minutes=5)
+        self.sdk.responses.create.return_value = response(text="Successful first result.")
+        await self.runner.tick()
+        self.now += timedelta(minutes=5)
+        self.sdk.responses.create.side_effect = RuntimeError("fixture model failure")
+        await self.runner.tick()
+        task = await self.owned(identifier)
+        self.assertEqual((task.state, task.last_run_state, task.attempts_remaining, task.delivered_message_id), ("pending", "failed", 1, 999))
+        self.now += timedelta(minutes=5)
+        self.sdk.responses.create.side_effect = None
+        self.channel.send.side_effect = OSError("Unconfirmed send")
+        await self.runner.tick()
+        task = await self.owned(identifier)
+        self.assertEqual((task.state, task.last_run_state, task.attempts_remaining, task.delivered_message_id),
+                         ("completed", "delivery_uncertain", 0, 999))
+        self.now += timedelta(hours=3)
+        await self.runner.tick()
+        self.assertEqual(self.sdk.responses.create.await_count, 3)
+        self.assertEqual(self.channel.send.await_count, 2)
+
+    async def test_end_boundary_prevents_catch_up_and_attempts_after_authorization(self):
+        self.now = STARTED
+        due = await self.create_series(f"every 5m ; count 3 ; until {(STARTED + timedelta(minutes=5)).isoformat()}")
+        expired = await self.create_series(f"every 5m ; until {(STARTED + timedelta(minutes=5)).isoformat()}")
+        self.assertEqual(await self.store.change(self.scope, expired, "pause"), "paused")
+        self.now += timedelta(minutes=5)
+        claimed = await self.store.claim_due(60, 12)
+        self.assertEqual(claimed.id, due)
+        self.now += timedelta(seconds=1)
+        await self.runner.execute(claimed)
+        await self.runner.tick()
+        self.sdk.responses.create.assert_not_awaited()
+        first, second = await self.owned(due), await self.owned(expired)
+        self.assertEqual((first.state, first.state_reason, first.last_run_state, first.attempts_remaining),
+                         ("completed", "end_reached", "skipped", 3))
+        self.assertEqual((second.state, second.state_reason, second.last_scheduled_at), ("completed", "end_reached", None))
+
+    async def test_recurring_management_preserves_allowance_and_resumes_in_the_future(self):
+        self.now = STARTED
+        self.runner.settings = replace(self.settings, max_pending_per_owner=1)
+        cog, ctx = ScheduledTasks(self.runner), self.command_context()
+
+        async def command(args, context=ctx):
+            await ScheduledTasks.schedule.callback(cog, context, args=args)
+            return context.send.await_args.args[0]
+
+        with patch("src.Cogs.ScheduledTasks.datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now
+            reply = await command("every 5m ; tz UTC ; count 3 ; until 2027-01-14 / Recurring objective | keep the pipes")
+        self.assertIn("Recurring scheduled task #1", reply)
+        self.assertIn("recurring", await command("list"))
+        shown = await command("show 1")
+        self.assertTrue(all(label in shown for label in ("<#31>", "UTC", "Remaining executions 3", "Ends 2027-01-14")))
+        self.assertIn("keep the pipes", shown)
+        self.now += timedelta(minutes=5)
+        self.sdk.responses.create.return_value = response(text="One execution before editing.")
+        await self.runner.tick()
+        original = await self.owned(1)
+        foreign = self.command_context(self.other)
+        self.assertNotIn(original.objective, await command("show 1", foreign))
+        other_channel = self.add_channel(70, self.guild, permissions=self.guild.default_role.permissions)
+        self.assertIn("no scheduled task", (await command("pause 1", self.command_context(channel=other_channel))).lower())
+        self.assertIn("no editable", (await command("edit 1 objective / Untrusted change", foreign)).lower())
+        self.assertEqual(await self.owned(1), original)
+        self.assertIn("updated", await command("edit 1 objective / The new objective"))
+        edited = await self.owned(1)
+        self.assertEqual((edited.scheduled_at, edited.anchor_at, edited.attempts_remaining),
+                         (original.scheduled_at, original.anchor_at, 2))
+        self.assertIn("valid local time", await command("edit 1 schedule / daily at 25:00"))
+        self.assertEqual(await self.owned(1), edited)
+        self.assertIn("paused", await command("pause 1"))
+        blocker = await self.store.create(self.scope, "A paused series frees its quota slot", self.now + timedelta(days=2), 1)
+        self.assertIn("up to 1 active", await command("resume 1"))
+        self.assertIn("up to 1 active", await command("edit 1 schedule / 2027-01-20 12:00"))
+        self.assertTrue(await self.store.cancel(self.scope, blocker))
+        self.now += timedelta(minutes=22)
+        await self.runner.tick()
+        self.assertEqual(self.sdk.responses.create.await_count, 1)
+        self.assertIn("resumed", await command("resume 1"))
+        self.assertEqual((await self.owned(1)).scheduled_at, (STARTED + timedelta(minutes=30)).replace(tzinfo=None))
+        self.assertIn("updated", await command("edit 1 schedule / daily at 16:00"))
+        updated = await self.owned(1)
+        self.assertEqual((updated.recurrence.frequency, updated.recurrence.timezone, updated.recurrence.until,
+                          updated.attempts_remaining, updated.objective), ("daily", "UTC", "2027-01-14", 2, "The new objective"))
+        self.assertIn("cancelled", await command("cancel 1"))
+        self.now += timedelta(days=1)
+        await self.runner.tick()
+        self.assertEqual((await self.owned(1)).state, "cancelled")
+        self.sdk.responses.create.assert_awaited_once()
+
+    async def test_permission_loss_pauses_before_model_or_delivery_and_charges_only_started_work(self):
+        self.now = STARTED
+        identifier = await self.create_series("every 5m ; count 4")
+        self.sdk.responses.create.return_value = response(text="Initially authorized.")
+        self.now += timedelta(minutes=5)
+        await self.runner.tick()
+        self.members.pop(self.owner.id)
+        self.now += timedelta(minutes=5)
+        await self.runner.tick()
+        task = await self.owned(identifier)
+        self.assertEqual((task.state, task.state_reason, task.last_run_state, task.attempts_remaining),
+                         ("paused", "authorization_required", "failed", 3))
+        self.assertFalse(task.attempt_started)
+        self.assertEqual(task.started_at, (STARTED + timedelta(minutes=5)).replace(tzinfo=None))
+        self.sdk.responses.create.assert_awaited_once()
+        self.now += timedelta(minutes=5)
+        await self.runner.tick()
+        self.members[self.owner.id] = self.owner
+        self.assertEqual(await self.store.change(self.scope, identifier, "resume"), "pending")
+
+        async def revoke(**request):
+            self.channel.permissions_for.return_value = Permissions.none()
+            return response(text="This must not leave the agent.")
+
+        self.sdk.responses.create.side_effect = revoke
+        self.now += timedelta(minutes=5)
+        await self.runner.tick()
+        task = await self.owned(identifier)
+        self.assertEqual((task.state, task.state_reason, task.agent_status, task.attempts_remaining),
+                         ("paused", "authorization_required", "completed", 2))
+        self.assertEqual(self.sdk.responses.create.await_count, 2)
+        self.channel.send.assert_awaited_once()
+
+    async def test_editing_and_cancelling_an_active_series_fence_obsolete_workers(self):
+        self.now = STARTED
+        identifier = await self.create_series("every 5m ; count 4")
+        self.now += timedelta(minutes=5)
+        in_model = asyncio.Event()
+        finish_model = asyncio.Event()
+
+        async def hold(**request):
+            in_model.set()
+            await finish_model.wait()
+            return response(text="The superseded objective's result.")
+
+        self.sdk.responses.create.side_effect = hold
+        worker = asyncio.create_task(self.runner.tick())
+        try:
+            await asyncio.wait_for(in_model.wait(), timeout=3)
+            old = await self.owned(identifier)
+            self.assertEqual(await self.store.change(self.scope, identifier, "objective", value="New objective"), "pending")
+            self.now += timedelta(minutes=5, seconds=5)
+            competitor = ScheduledTaskStore(MemoryStore(self.open_database, namespace=self.database))
+            self.assertIsNone(await competitor.claim_due(60, 12))
+        finally:
+            finish_model.set()
+            await worker
+        task = await self.owned(identifier)
+        self.assertEqual((task.id, task.objective, task.version, task.attempts_remaining, task.state, task.last_run_state),
+                         (old.id, "New objective", old.version + 1, 3, "pending", "interrupted"))
+        self.assertEqual(task.scheduled_at, (STARTED + timedelta(minutes=15)).replace(tzinfo=None))
+        self.assertFalse(await self.store.finish(old, "delivered", "obsolete", expected="running", message_id=555))
+
+        async def cancel(**request):
+            self.assertTrue(await self.store.cancel(self.scope, identifier))
+            return response(text="The cancelled occurrence's result.")
+
+        self.sdk.responses.create.side_effect = cancel
+        self.now = STARTED + timedelta(minutes=15)
+        await self.runner.tick()
+        self.now += timedelta(minutes=10)
+        await self.runner.tick()
+        task = await self.owned(identifier)
+        self.assertEqual((task.state, task.attempts_remaining, task.delivered_message_id), ("cancelled", 2, None))
+        self.channel.send.assert_not_awaited()
+
+    async def test_raising_the_minimum_pauses_short_intervals_until_edited(self):
+        self.now = STARTED
+        identifier = await self.create_series("every 5m ; count 2")
+        self.now += timedelta(minutes=5)
+        self.runner.settings = replace(self.settings, min_interval_seconds=600)
+        await self.runner.tick()
+        task = await self.owned(identifier)
+        self.assertEqual((task.state, task.state_reason, task.attempts_remaining, task.claimed_at),
+                         ("paused", "interval_below_minimum", 2, None))
+        self.sdk.responses.create.assert_not_awaited()
+        self.assertEqual(await self.sql("SELECT COUNT(*) FROM ScheduledAgentTaskClaims"), [(0,)])
+        self.assertEqual(await self.store.change(self.scope, identifier, "schedule", value="every 10m", minimum_interval=600), "paused")
+        self.assertEqual(await self.store.change(self.scope, identifier, "resume", minimum_interval=600), "pending")
+        self.assertEqual((await self.owned(identifier)).attempts_remaining, 2)
+
+    async def test_shutdown_settles_a_started_occurrence_once_and_advances(self):
+        self.now = STARTED
+        identifier = await self.create_series("every 5m ; count 3")
+        self.now += timedelta(minutes=5)
+        in_model = asyncio.Event()
+
+        async def hold(**request):
+            in_model.set()
+            await asyncio.Future()
+
+        self.sdk.responses.create.side_effect = hold
+        worker = asyncio.create_task(self.runner.tick())
+        try:
+            await asyncio.wait_for(in_model.wait(), timeout=3)
+        finally:
+            worker.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await worker
+        await self.runner.tick()
+        task = await self.owned(identifier)
+        self.assertEqual((task.state, task.outcome, task.last_run_state, task.attempts_remaining), ("pending", "shutdown", "interrupted", 2))
+        self.assertEqual(task.scheduled_at, (STARTED + timedelta(minutes=10)).replace(tzinfo=None))
+        self.sdk.responses.create.assert_awaited_once()
+        self.channel.send.assert_not_awaited()
