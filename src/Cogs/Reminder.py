@@ -46,7 +46,7 @@ def missing_reminder():
 
 def reminder_id(value):
     if not isinstance(value, str) or not fullmatch(r"[0-9]{1,20}", value) or not 1 <= int(value) <= MAX_ID:
-        raise ReminderOperationError("INVALID_REMINDER_ID", "Supply a valid reminder or channel ID.")
+        raise ReminderOperationError("INVALID_REMINDER_ID", "Supply a valid reminder ID.")
     return int(value)
 
 
@@ -371,26 +371,10 @@ class Reminders(Cog):
     async def before_dispatch(self):
         await self.bot.wait_until_ready()
 
-    def fetch_upcoming_for_user(self, owner_id, guild_id, channel_id, *, after=None, before=None, query=None, recurring=None,
-                                limit=DEFAULT_LIST_LIMIT, offset=0):
-        if recurring is True and not self.has_recurrence:
-            return []
-        where = [self.pending_condition]
-        args = [owner_id, guild_id, channel_id]
-        if self.has_recurrence and recurring is not None:
-            where.append("recurrence_json IS NOT NULL" if recurring else "recurrence_json IS NULL")
-        if after is not None:
-            where.append("remind_at_utc >= %s")
-            args.append(after)
-        if before is not None:
-            where.append("remind_at_utc < %s")
-            args.append(before)
-        if query is not None:
-            where.append("message LIKE %s ESCAPE '!'")
-            args.append("%" + query.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%")
+    def fetch_upcoming_for_user(self, owner_id, guild_id, channel_id, *, limit=DEFAULT_LIST_LIMIT, offset=0):
         with self.cursor() as cursor:
-            cursor.execute(f"SELECT {OWNED_FIELDS}{self.recurrence_field} FROM Reminders WHERE " + " AND ".join(where)
-                           + " ORDER BY remind_at_utc, id LIMIT %s OFFSET %s", (*args, limit, offset))
+            cursor.execute(f"SELECT {OWNED_FIELDS}{self.recurrence_field} FROM Reminders WHERE {self.pending_condition} "
+                           "ORDER BY remind_at_utc, id LIMIT %s OFFSET %s", (owner_id, guild_id, channel_id, limit, offset))
             return [Reminder(**row) for row in cursor.fetchall()]
 
     def pending_reminder(self, cursor, identifier, destination, *, lock=False):

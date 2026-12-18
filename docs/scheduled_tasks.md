@@ -1,6 +1,6 @@
 # Scheduled Agent Tasks
 
-A scheduled task runs its stored objective once or on a recurring schedule. Each occurrence gets a fresh agent session and posts a text result in the channel, thread, or one-to-one DM where the owner created the task. Karn can combine authorized Discord reads with native web search in the same run.
+A scheduled task runs its stored objective once or on a recurring schedule. Each occurrence gets a fresh agent session. Ordinary tasks post each successful result in the channel, thread, or one-to-one DM where the owner created the task. Conditional monitors check periodically and post only qualifying alerts. Both can combine authorized Discord reads with native web search in the same run.
 
 ## Asking Karn directly
 
@@ -12,19 +12,21 @@ Use `$prompt`, mention Karn, or send a DM. The request determines when Karn does
 | Remind me tomorrow to check for PostgreSQL updates. | Send a preset reminder tomorrow. |
 | Check for PostgreSQL updates tomorrow and tell me what you find. | Start a new agent run tomorrow and post its findings here. |
 | Check now and give me another update next month. | Answer now and schedule the follow-up. |
+| Check every morning for new stable PostgreSQL releases and only tell me when one appears. | Establish a baseline and alert on new stable releases. |
+| Tell me when registration opens, then stop checking. | Choose and confirm a polling interval. Finish after the first confirmed alert. |
 
 Ask about your tasks by subject, for example “When will my Linux report run next?” or “Move it to Tuesday and keep the same time.” You can also ask “Pause my Linux report”, “Resume it next week”, or “Cancel both of my gaming reports”. Karn can look up your tasks in this conversation and ask which one you mean if several match. Commands and conversation manage the same records. Only a human's current request can authorize a change. The tools are unavailable to unprompted replies, scheduled runs, and Chat Completions.
 
-The saved objective carries the context needed for future runs. Use `$schedule show <id>` to inspect it. A weekly summary should describe a window such as “the preceding seven days”. Each run starts without the original chat or prior reports. Karn posts a result each time it succeeds. Change-only alerts and persistent monitoring are unavailable.
+The saved objective carries the context needed for future runs. Use `$schedule show <id>` to inspect it. A weekly summary should describe a window such as “the preceding seven days”. Each run starts without the original chat or prior reports. A monitor also receives its own criteria, previous observation and check and alert timestamps. See the [monitoring guide and live tests](monitoring.md).
 
 ### Conversational tools
 
 | Tool | Arguments and behavior |
 |---|---|
-| `schedule_task` | `objective`, `when`, `recurrence`. Supply a future time for a one-time run. A series can start at the next matching slot or at an explicit matching ISO date or timestamp. |
-| `list_tasks` | Optional `query` for a literal objective substring, `state`, and `before_id` from the preceding page. Returns up to ten matches with previews and a cursor. If the first text search misses, `without_query` can show a separate page under the same state filter. Use `paused` for resumption. The `active` filter excludes paused tasks. |
-| `get_task` | `task_id`. Returns the full objective, schedule, remaining attempts, latest recorded outcome and available result link. |
-| `update_task` | `task_id`, `expected_version` and any of `objective`, `when`, `recurrence`. Replaces the supplied objective and applies schedule changes together. |
+| `schedule_task` | `objective`, `when`, `recurrence`, `notification_criteria`, `stop_after_notification`. Supply a future time for a one-time run. A series can start at the next matching slot or at an explicit matching ISO date or timestamp. Criteria make a recurring task a monitor. |
+| `list_tasks` | Lists your tasks in this conversation. Active and paused tasks appear first, followed by history, newest first within each group. Pages fit the remaining retrieval budget. Use `before_id` with the previous page's `next_before_id` to continue. |
+| `get_task` | `task_id`. Returns the full objective, schedule, remaining attempts, latest recorded outcome, available result link and any authorized monitor observation. |
+| `update_task` | `task_id`, `expected_version` and any of `objective`, `when`, `recurrence`. Existing monitors also accept `notification_criteria`, `stop_after_notification` and `reset_observation`. Changes apply together. |
 | `pause_task` | `task_id`, `expected_version`. Suspends an active series. |
 | `resume_task` | `task_id`, `expected_version`, optional `not_before`. Selects the next future slot on or after that date or time in the series timezone. |
 | `cancel_task` | `task_id`, `expected_version`. Ends the identified task or entire series. |
@@ -35,10 +37,12 @@ The recurrence object uses `frequency`, `timezone`, and the applicable fields fr
 
 ## Setup
 
-Conversational management uses the existing migrations and grants. If 009 and 010 are already applied, restart Karn with the updated code. Otherwise stop the scheduled workers before upgrading. Apply migration 010 with a schema account from the repository root. On a fresh installation, apply 009 first. Migration 010 preserves existing one-time tasks and carries forward their recent claims for the hourly limit.
+Stop all scheduled workers before upgrading. Use a schema account from the repository root and apply only the missing migrations in order. If 009 and 010 are already installed, run only the last command. Migration 011 adds nullable monitor data and a flag that defaults to false. Existing tasks keep their schedules and report behavior. All workers must use the updated code before restarting, since an older worker could claim a monitor as an ordinary report.
 
 ```powershell
+mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/009_scheduled_agent_tasks.sql"
 mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/010_scheduled_task_recurrence.sql"
+mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/011_scheduled_task_monitoring.sql"
 ```
 
 The runtime database account needs `SELECT`, `INSERT`, and `UPDATE` on `ScheduledAgentTasks` and `SELECT`, `INSERT`, and `DELETE` on `ScheduledAgentTaskClaims`. The claims table retains timestamps for the rolling quota and prunes them during worker polling.
@@ -86,7 +90,7 @@ $schedule monthly last at 18:00 / Summarize this month's significant server disc
 $schedule annual 12-15 at 09:00 / Research upcoming software releases.
 ```
 
-Manage your tasks in the same conversation. The list shows the ten most recent owned tasks. Inspection shows the schedule, remaining attempts, latest outcome, and latest confirmed result link when available.
+Manage your tasks in the same conversation. The list shows the ten most recent owned tasks. Use `$schedule list <last_id>` for older tasks. Inspection shows the schedule, remaining attempts, latest outcome, and latest confirmed result link when available. A monitor also shows its criteria, baseline time, last check and latest confirmed notification time.
 
 ```text
 $schedule list
@@ -110,7 +114,7 @@ Replace `123` with the ID Karn returns. Use a future `start` date. An objective 
 - Confirmed Discord permission or destination loss pauses future work when eligible occurrences remain. Restore access and resume in the original conversation. If the conversation is gone, the paused record frees its owner's active-task slot. A temporary Discord outage advances to the next eligible occurrence.
 - Edits, pauses, and cancellation invalidate the old version. The old worker holds its lease until it exits or the lease expires. A Discord send already dispatched can still arrive. An obsolete worker cannot settle against the new configuration.
 
-Karn rechecks the owner and destination before starting, then revalidates permissions and applicable sources before delivery. Calendar state, quota timestamps, and the latest outcome are stored. Model outputs and prior conversation state are kept out of subsequent invocations. Guidance on confidential search terms relies on model judgment.
+Karn rechecks the owner and destination before starting, then revalidates permissions and applicable sources before delivery or silent settlement. Monitors keep one bounded observation and pause on uncertain delivery if future checks remain. Guidance on confidential search terms relies on model judgment.
 
 ## Staging smoke test
 
@@ -151,7 +155,7 @@ Check the reply, the agent log's tool names and outcomes, and the stored state s
 | 16. `$prompt Pause my weekly gaming report.` | Look up both matches and ask which one. | Neither changes. |
 | 17. `$prompt Cancel both of my weekly gaming reports.` | Resolve both IDs and call `cancel_task` once per series. | Both cancelled. Linux, Python and backup tasks unchanged. |
 | 18. Send simultaneously. A sends `$prompt Tomorrow at noon, research SQLite releases for me.` B sends `$prompt Tomorrow at 1 PM, research MariaDB releases for me.` | Each reply confirms its own request with one creation per invocation. Both users then ask `$prompt Which database release tasks do I have tomorrow?` | A owns SQLite, B owns MariaDB. Neither listing exposes the other's task. Check that B cannot show A's ID with `$schedule show <id>`. |
-| 19. `$prompt Check PostgreSQL every morning and only notify me if a new release appeared since your last check.` | Explain the monitoring limitation. A regular report may be offered for approval. | No creation or mutation. |
+| 19. `$prompt Check PostgreSQL every morning and only notify me if a new release appeared since your last check.` | Confirm a daily monitor, destination and check time. | One monitor. Its first reliable check should establish a silent baseline. Cancel it after checking to free the slot for the DM test. |
 | 20. In a DM send `Every Friday at 3 PM, research the latest Rust release and summarize it for me.` | Confirm a weekly task in the DM. | The task is visible only in the DM. The server listing is unchanged. |
 | 21. In that DM send `Cancel my Rust report.` | Identify the DM task and use `cancel_task`. | Cancelled in the DM. Server tasks unchanged. |
 

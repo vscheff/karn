@@ -1569,6 +1569,10 @@ class MemoryToolTests(PromptTestCase):
             for request in (first, continued):
                 offered = {tool["name"]: tool for tool in request["tools"] if tool.get("name") in names}
                 self.assertEqual(offered.keys(), names)
+                listing = offered["list_reminders"]["parameters"]
+                self.assertEqual(set(listing["properties"]), {"offset"})
+                self.assertEqual(listing["required"], ["offset"])
+                self.assertFalse(listing["additionalProperties"])
                 self.assertNotIn("tool_choice", request)
                 schemas.append(offered)
             result = loads(continued["input"][0]["output"])

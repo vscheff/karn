@@ -31,6 +31,7 @@ with patch.dict(environ, {"CHATGPT_TOKEN": "mock-karn-key"}):
 
 MIGRATION = Path(__file__).resolve().parents[1] / "setup" / "migrations" / "009_scheduled_agent_tasks.sql"
 RECURRENCE_MIGRATION = MIGRATION.with_name("010_scheduled_task_recurrence.sql")
+MONITORING_MIGRATION = MIGRATION.with_name("011_scheduled_task_monitoring.sql")
 STARTED = datetime(2027, 1, 13, 14, tzinfo=timezone.utc)
 HISTORY = {"channel_id": None, "limit": 5, "after": None, "before": None, "around": None}
 
@@ -289,10 +290,12 @@ class ScheduledDatabaseFixture(ScheduledFixture):
         self.runner.store = self.store
         await self.sql(MIGRATION.read_text(encoding="utf-8"))
 
-    async def migrate_recurrence(self):
+    async def migrate_recurrence(self, *, monitoring=True):
         for statement in RECURRENCE_MIGRATION.read_text(encoding="utf-8").split(";"):
             if statement.strip():
                 await self.sql(statement)
+        if monitoring:
+            await self.sql(MONITORING_MIGRATION.read_text(encoding="utf-8"))
 
     async def open_database(self):
         conn = await connect(database=self.database, **self.options)
@@ -312,6 +315,23 @@ class ScheduledDatabaseFixture(ScheduledFixture):
 
 
 class ScheduledMigrationTests(ScheduledDatabaseFixture):
+    async def test_existing_recurring_task_still_posts_after_monitoring_migration(self):
+        self.now = STARTED
+        await self.migrate_recurrence(monitoring=False)
+        when, anchor, rule = parse_task_schedule("every 5m ; count 2", self.now, self.settings.min_interval_seconds)
+        await self.sql("INSERT INTO ScheduledAgentTasks (owner_id, guild_id, channel_id, objective, scheduled_at, created_at, "
+                       "recurrence_json, anchor_at, attempts_remaining) VALUES "
+                       "(11, 21, 31, 'Legacy series', %s, UTC_TIMESTAMP(6), %s, %s, 2)", (when, rule.serialize(), anchor))
+        await self.sql(MONITORING_MIGRATION.read_text(encoding="utf-8"))
+        self.sdk.responses.create.return_value = response(text="Ordinary recurring report.")
+        for remaining in (1, 0):
+            self.now += timedelta(minutes=5)
+            await self.runner.tick()
+            task = await self.store.get_owned(self.scope, 1)
+            self.assertFalse(task.monitoring)
+            self.assertEqual((task.attempts_remaining, task.last_run_state), (remaining, "delivered"))
+        self.assertEqual((task.state, self.channel.send.await_count), ("completed", 2))
+
     async def test_one_time_rows_and_recent_claims_survive_migration(self):
         self.now = STARTED
         await self.sql("INSERT INTO ScheduledAgentTasks (owner_id, guild_id, channel_id, objective, scheduled_at, created_at, "
@@ -321,7 +341,7 @@ class ScheduledMigrationTests(ScheduledDatabaseFixture):
                        (uuid4().bytes,))
         await self.migrate_recurrence()
         pending, delivered = await self.store.list_owned(self.scope)
-        self.assertFalse(pending.recurring or delivered.recurring)
+        self.assertFalse(pending.recurring or delivered.recurring or pending.monitoring or delivered.monitoring)
         self.assertEqual((pending.state, delivered.state, delivered.delivered_message_id), ("pending", "delivered", 444))
         self.assertIsNone(await self.store.claim_due(60, 1))
         self.sdk.responses.create.return_value = response(text="Still a one-time task.")

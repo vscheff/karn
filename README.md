@@ -346,7 +346,7 @@ All hat commands (excluding `$list` and `$set_default`) use the hat set as defau
 
 Ask Karn in the original conversation to find, inspect, reschedule, edit, or cancel one of your pending reminders. For example, ask “Move my dentist reminder to Friday at 3 PM” or “When did I create my backup reminder?” The local timezone defaults to `America/Detroit`. The prefix and slash commands accept the same `<when> / <message>` syntax. Existing reminders without owners stay scheduled and do not appear in user listings.
 
-Ask for fixed intervals, daily times, selected weekdays, a day or the last day of each month, or annual dates. The prefix and slash commands also accept `every 30m / stretch` and `daily at 08:00 / check the tank`. Elapsed intervals accept `m`, `h`, or `d` and have a five-minute minimum. Use conversation to set other patterns or end conditions and to edit or convert a series. Lists show one row per series. Date filters apply to its next pending delivery.
+Ask for fixed intervals, daily times, selected weekdays, a day or the last day of each month, or annual dates. The prefix and slash commands also accept `every 30m / stretch` and `daily at 08:00 / check the tank`. Elapsed intervals accept `m`, `h`, or `d` and have a five-minute minimum. Use conversation to set other patterns or end conditions and to edit or convert a series. Karn lists pending reminders in order of next delivery, with one entry per recurring series.
 
 Calendar rules use an IANA time zone, defaulting to `America/Detroit`. A missing spring time moves forward by the clock jump for that delivery. A repeated fall time uses the earlier offset once. Monthly and annual rules skip missing dates. Elapsed intervals keep their original alignment across clock changes and late sends.
 
@@ -354,7 +354,7 @@ After downtime, Karn attempts at most one catch-up per series and advances to th
 
 ### Scheduled Agent Tasks
 
-Ask “Every Monday morning, research Linux news and summarize it here” or use `$schedule <when or recurrence> / <objective>`. Karn does the work at each scheduled time. Reminders deliver a preset message. Ask to see, change, pause, resume, or cancel your tasks in the same conversation. See the [scheduled tasks guide](docs/scheduled_tasks.md) for setup, examples, and limits.
+Ask “Every Monday morning, research Linux news and summarize it here” or use `$schedule <when or recurrence> / <objective>`. For conditional alerts, try “Check daily for new stable PostgreSQL releases and tell me only when one appears.” Monitors keep a short observation between checks and stay quiet until the condition is met. Reminders deliver a preset message. Ask to see, change, pause, resume, or cancel your tasks in the same conversation. See the [scheduled tasks guide](docs/scheduled_tasks.md) for setup, examples, and limits.
 
 ### Terminal
 - `cat` - Sends the entire contents of a given file from the server's directory. You can prefix the content with line numbers by using the `-n` command flag: `$cat -n dracula`. Alternatively, you can number just the nonblank lines with the `-b` command flag: `$cat -b dracula`. This command has pipeline support.

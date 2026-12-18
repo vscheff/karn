@@ -14,12 +14,13 @@ from src.LLM.context import MODEL, build_scheduled_context
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError
 from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.native_tools import NativeInvocation, env_enabled
+from src.LLM.scheduled_task_tools import MONITOR_RESULT
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery
 from src.LLM.session import AgentLimits, AgentSession, ScheduledInvocation
 from src.LLM.tools import TOOLS
 from src.reminder_recurrence import MAX_INTERVAL_SECONDS
 from src.scheduled_task_recurrence import MIN_TASK_INTERVAL_SECONDS
-from src.scheduled_task_store import ScheduledTaskError
+from src.scheduled_task_store import MAX_OBSERVATION_SOURCES, MonitorResult, ScheduledTaskError
 from src.utils import MAX_MSG_LEN
 
 
@@ -109,14 +110,16 @@ class ScheduledTaskRunner:
 
     def session(self, task, scope):
         zone = task.recurrence.timezone if task.recurring else None
+        monitoring = task.monitor_details(include_observation=True) if task.monitoring else None
         task_origin = ScheduledInvocation(task.id, task.objective, task.scheduled_at.replace(tzinfo=timezone.utc),
-                                          scope.trigger_time, schedule_timezone=zone)
+                                          scope.trigger_time, schedule_timezone=zone, monitoring=monitoring)
         destination = ScheduledDestination()
         native_settings = replace(self.ai.native_settings, image_search=False, image_generation=False, code_interpreter=False)
         native = NativeInvocation(native_settings, destination.send)
         session = AgentSession(task.owner_id, task.guild_id, task.channel_id, None, MODEL,
                                reasoning_effort=self.ai.reasoning_effort, verbosity=self.ai.verbosity,
-                               tools=SCHEDULED_TOOLS, limits=self.settings.limits, native=native, discord=scope,
+                               tools=(*SCHEDULED_TOOLS, MONITOR_RESULT) if task.monitoring else SCHEDULED_TOOLS,
+                               limits=self.settings.limits, native=native, discord=scope,
                                self_discovery=SelfDiscovery(self.ai.build_metadata, self.ai.read_channel_settings),
                                invocation_id=task.claim_token.hex(), scheduled=task_origin)
         return session, destination
@@ -125,12 +128,14 @@ class ScheduledTaskRunner:
         invocation_id = task.claim_token.hex()
         started = monotonic()
         session, expected, message_id = None, "running", None
-        logger.info("Scheduled task id=%s invocation=%s origin=scheduled claim=acquired", task.id, invocation_id)
+        logger.info("Scheduled task id=%s invocation=%s origin=scheduled claim=acquired monitor=%s baseline=%s",
+                    task.id, invocation_id, task.monitoring, task.observation is not None)
         try:
             async with timeout(VERIFY_SECONDS):
                 scope = await DiscordInvocation.from_scheduled_task(
                     self.ai.discord_settings, self.bot, owner_id=task.owner_id, guild_id=task.guild_id,
-                    channel_id=task.channel_id, started_at=task.claimed_at.replace(tzinfo=timezone.utc))
+                    channel_id=task.channel_id, started_at=task.claimed_at.replace(tzinfo=timezone.utc),
+                    sources=task.source_channels)
                 run_start = await self.store.start_attempt(task)
                 if run_start is None:
                     logger.info("Scheduled task id=%s invocation=%s outcome=attempt_not_started", task.id, invocation_id)
@@ -141,24 +146,50 @@ class ScheduledTaskRunner:
                             task.id, invocation_id, task.recurrence.frequency, task.scheduled_at, run_start)
             session, destination = self.session(task, scope)
             await self.ai.agent.run(session, destination, partial(build_scheduled_context, session))
-            if session.status != "completed" or not session.reply.strip():
+            if session.status != "completed" or (not task.monitoring and not session.reply.strip()):
                 if task.recurring and session.status == "discord_access_unverified":
                     async with timeout(VERIFY_SECONDS):
                         await scope.refresh_scheduled_destination(task.channel_id)
                 await self.finish(task, "failed", session.detail or session.status, expected=expected, agent_status=session.status)
                 return
 
+            reply = session.reply
+            monitoring = {}
+            if task.monitoring:
+                result = session.monitor_result
+                if not isinstance(result, MonitorResult):
+                    raise ScheduledTaskError("missing_monitor_result", "A monitoring result is required.")
+                if result.observation is not None and len(scope.sources) > MAX_OBSERVATION_SOURCES:
+                    raise ScheduledTaskError("source_limit", "Too many source channels for this observation.")
+                reply = result.notification
+                monitoring = {"monitor_result": result, "sources": scope.sources}
+                logger.info("Scheduled task id=%s invocation=%s monitoring=%s notification_requested=%s",
+                            task.id, invocation_id, result.outcome, reply is not None)
             async with timeout(VERIFY_SECONDS):
                 await scope.refresh_scheduled_destination(task.channel_id)
+            if task.monitoring and reply is None:
+                outcome = "observation_updated" if result.outcome == "silent" else "unverified"
+                await self.finish(task, result.outcome, outcome, expected=expected, agent_status=session.status, **monitoring)
+                return
             if not await self.store.begin_delivery(task):
                 logger.info("Scheduled task id=%s invocation=%s outcome=claim_changed_before_delivery", task.id, invocation_id)
                 return
             expected = "delivering"
             async with timeout(SEND_SECONDS):
-                message = await scope.origin.send(result_text(task, session.reply), allowed_mentions=AllowedMentions.none(),
+                message = await scope.origin.send(result_text(task, reply), allowed_mentions=AllowedMentions.none(),
                                                   suppress_embeds=True)
                 message_id = message.id
-            await self.finish(task, "delivered", "posted", expected=expected, agent_status=session.status, message_id=message_id)
+            outcome = "notified" if task.monitoring else "posted"
+            pause = False
+            if task.monitoring:
+                # Access can change while the send is in flight. Record the receipt but withhold the observation.
+                try:
+                    async with timeout(SETTLE_SECONDS):
+                        await scope.refresh_scheduled_destination(task.channel_id)
+                except (DiscordReadError, TimeoutError):
+                    outcome, pause = "notified_access_unverified", True
+            await self.finish(task, "delivered", outcome, expected=expected, agent_status=session.status,
+                              message_id=message_id, pause=pause, **monitoring)
         except CancelledError:
             state = "delivery_uncertain" if expected == "delivering" else "interrupted"
             await self.finish(task, state, "shutdown", expected=expected, agent_status=session.status if session else None,
@@ -177,11 +208,11 @@ class ScheduledTaskRunner:
         finally:
             logger.info("Scheduled task id=%s invocation=%s seconds=%.3f", task.id, invocation_id, monotonic() - started)
 
-    async def finish(self, task, state, outcome, *, expected, agent_status=None, message_id=None, pause=False):
+    async def finish(self, task, state, outcome, *, expected, agent_status=None, message_id=None, pause=False, **monitoring):
         try:
             async with timeout(SETTLE_SECONDS):
                 recorded = await self.store.finish(task, state, outcome, expected=expected, agent_status=agent_status,
-                                                   message_id=message_id, pause=pause)
+                                                   message_id=message_id, pause=pause, **monitoring)
         except (ScheduledTaskError, TimeoutError) as error:
             logger.warning("Scheduled task id=%s invocation=%s state=%s settlement=unverified code=%s",
                            task.id, task.claim_token.hex(), state, getattr(error, "code", type(error).__name__))
@@ -190,5 +221,8 @@ class ScheduledTaskRunner:
                 await self.finish(task, "delivery_uncertain", "settlement_unverified", expected=expected,
                                   agent_status=agent_status, message_id=message_id)
             return
-        logger.log(INFO if state == "delivered" else WARNING, "Scheduled task id=%s invocation=%s state=%s outcome=%s",
-                   task.id, task.claim_token.hex(), state if recorded else "claim_changed", outcome)
+        updated = recorded and task.monitoring and not pause and state in ("delivered", "silent")
+        size = len(monitoring["monitor_result"].observation) if updated else len(task.observation or "")
+        logger.log(INFO if state in ("delivered", "silent", "inconclusive") else WARNING,
+                   "Scheduled task id=%s invocation=%s state=%s outcome=%s monitor=%s observation_updated=%s observation_chars=%s",
+                   task.id, task.claim_token.hex(), state if recorded else "claim_changed", outcome, task.monitoring, updated, size)

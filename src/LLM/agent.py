@@ -53,7 +53,8 @@ class Agent:
             try:
                 if session.native:
                     await session.native.cleanup(self.client.sdk, session)
-                if (session.reply and session.discord and (session.discord.sources or session.discord.retrieved_data)
+                if ((session.reply or session.monitor_result) and session.discord
+                        and (session.discord.sources or session.discord.retrieved_data)
                         and session.status not in ("cancelled", "discord_access_unverified")):
                     try:
                         await wait_for(session.discord.verify_sources(), timeout=session.remaining_seconds)
@@ -117,6 +118,9 @@ class Agent:
                 session.status = turn.status
                 return
             if not turn.calls:
+                if session.scheduled and session.scheduled.monitoring is not None:
+                    session.status, session.reply = "missing_monitor_result", ""
+                    return
                 session.status = "completed" if session.reply.strip() or self.can_finish_silently(session) else "blank_response"
                 return
 
@@ -140,6 +144,10 @@ class Agent:
                     raise BudgetExceeded("tool_calls")
 
                 result = await dispatcher.execute(ctx, call, can_continue=can_continue, standalone=len(turn.calls) == 1)
+                if call.name == "monitor_result" and session.scheduled and session.scheduled.monitoring is not None:
+                    session.reply = ""
+                    session.status = "completed" if result.success and session.monitor_result else "invalid_monitor_result"
+                    return
                 if result.prepared_reply is not None and await finish_stylization(
                         self.client, session, session.tool_history[-1], turn.text, rendered_text):
                     return

@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 from functools import partial
 from json import dumps
 from logging import getLogger
@@ -11,25 +10,9 @@ from src.LLM.tools import MAX_REMINDER_MESSAGE, Tool, recurrence_schema, reminde
 from src.reminder_recurrence import RecurrenceError
 
 
-PAGE_SIZE = 10
+PAGE_SIZE = 100  # Bound the database read. The Discord result budget limits the returned page.
 MAX_OFFSET = 1_000
 logger = getLogger("discord.karn.reminders")
-
-
-def range_bound(value, tz):
-    from src.Cogs.Reminder import ReminderTimeError
-
-    if value is None:
-        return None
-    try:
-        bound = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if bound.tzinfo is None and len(value) == 10:
-            bound = bound.replace(tzinfo=tz)
-        if bound.tzinfo is not None and bound.year >= 1000:
-            return bound.astimezone(timezone.utc)
-    except (ValueError, OverflowError):
-        pass
-    raise ReminderTimeError("Use a local date or an ISO 8601 timestamp with an offset for the range.")
 
 
 def reminder_details(row, tz=None, *, message_chars=0):
@@ -50,17 +33,9 @@ def reminder_details(row, tz=None, *, message_chars=0):
     return data
 
 
-def list_pending(cog, scope, destination, tz, *, after, before, query, destination_channel_id, offset, recurring=None):
-    from src.Cogs.Reminder import ReminderOperationError, ReminderTimeError, reminder_id
-
-    if destination_channel_id is not None and reminder_id(destination_channel_id) != scope.origin.id:
-        raise ReminderOperationError("REMINDER_ACCESS_DENIED", "You can only find reminders for the current conversation.")
-    start, end = range_bound(after, tz), range_bound(before, tz)
-    if start is not None and end is not None and start >= end:
-        raise ReminderTimeError("The start of the range must be earlier than the end.")
+def list_pending(cog, scope, destination, tz, *, offset):
     offset = offset or 0
-    rows = cog.fetch_upcoming_for_user(*destination, after=start, before=end, query=query, recurring=recurring,
-                                       limit=PAGE_SIZE + 1, offset=offset)
+    rows = cog.fetch_upcoming_for_user(*destination, limit=PAGE_SIZE + 1, offset=offset)
     data = scope.page("reminders", [reminder_details(row, tz, message_chars=350) for row in rows], PAGE_SIZE)
     next_offset = offset + data["returned_count"]
     data.update(timezone=tz.key, next_offset=next_offset if data["truncated"] and next_offset <= MAX_OFFSET else None)
@@ -116,8 +91,12 @@ async def run_lifecycle(session, execution, *, can_continue, operation, reminder
             result.side_effect = "uncertain"
         result.data = None
         result.fail(error.code, str(error))
-    logger.info("Reminder operation=%s id=%s outcome=%s", operation, identifier,
-                result.error["code"] if result.error else (result.data or {}).get("status", "read"))
+    if operation == "list" and not result.error:
+        logger.info("Reminder operation=list outcome=read offset=%s returned=%s truncated=%s",
+                    options["offset"] or 0, result.data["returned_count"], result.data["truncated"])
+    else:
+        logger.info("Reminder operation=%s id=%s outcome=%s", operation, identifier,
+                    result.error["code"] if result.error else (result.data or {}).get("status", "read"))
 
 
 def lifecycle_tool(name, description, schema, operation, *, write=False, optional_arguments=()):
@@ -127,18 +106,11 @@ def lifecycle_tool(name, description, schema, operation, *, write=False, optiona
 
 
 REMINDER_ID = text("Stable reminder ID returned by a reminder tool", 20, required=True)
-RANGE = "Local date as YYYY-MM-DD or ISO 8601 timestamp with offset"
 REMINDER_LIFECYCLE_TOOLS = (
-    lifecycle_tool("list_reminders", "Find the requester's pending one-time reminders and recurring series in this conversation. "
-                   "Date filters apply to the next occurrence only. Page or refine truncated results.",
-                   {"after": text(f"Inclusive lower bound. {RANGE}", 40),
-                    "before": text(f"Exclusive upper bound. {RANGE}", 40),
-                    "query": text("Literal substring of the reminder text, or null", 200),
-                    "destination_channel_id": text("Use null or the current channel ID", 20),
-                    "offset": integer("Use next_offset from the previous page, or null for the first page", MAX_OFFSET, 0),
-                    "recurring": {"type": ["boolean", "null"],
-                                  "description": "True for recurring series, false for one-time reminders, or null for both"}},
-                   "list", optional_arguments=("recurring",)),
+    lifecycle_tool("list_reminders", "List the requester's pending reminders in this conversation, earliest delivery first. "
+                   "Includes one-time reminders and one record per recurring series.",
+                   {"offset": integer("Null for the first page. Copy next_offset to continue a truncated list.", MAX_OFFSET, 0)},
+                   "list", optional_arguments=("offset",)),
     lifecycle_tool("get_reminder", "Inspect one of the requester's pending reminders in this conversation, including "
                    "its message, next delivery, recurrence and end conditions, and creation time.", {"reminder_id": REMINDER_ID}, "get"),
     lifecycle_tool("update_reminder", "Edit one uniquely identified pending reminder at the triggering user's explicit request. "

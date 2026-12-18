@@ -12,6 +12,7 @@ from src.LLM.discord_access import DiscordInvocation
 from src.LLM.native_tools import NativeInvocation
 
 if TYPE_CHECKING:
+    from src.scheduled_task_store import MonitorResult
     from src.LLM.memory_tools import MemoryInvocation
     from src.LLM.self_tools import SelfDiscovery
     from src.LLM.terminal_tools import TerminalInvocation
@@ -68,6 +69,7 @@ class ScheduledInvocation:
     scheduled_at: datetime
     started_at: datetime
     schedule_timezone: str | None = None
+    monitoring: dict | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -90,6 +92,7 @@ class AgentSession:
     memory: Optional["MemoryInvocation"] = None
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
     scheduled: Optional[ScheduledInvocation] = None
+    monitor_result: Optional["MonitorResult"] = field(init=False, default=None, repr=False)
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)
     confirmation_wait: float = field(init=False, default=0)

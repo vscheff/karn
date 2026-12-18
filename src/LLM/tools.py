@@ -198,6 +198,9 @@ class ToolDispatcher:
             if tool is None:
                 result.fail("UNKNOWN_TOOL", "This tool is unavailable in this invocation.")
                 return result
+            if tool.name == "monitor_result" and not standalone:
+                result.fail("INVALID_MONITOR_RESULT", "Use monitor_result alone after completing the check.")
+                return result
             if tool.name == "stylize":
                 execution.stylization = {"outcome": "rejected", "api_called": False}
                 if not standalone:

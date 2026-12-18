@@ -520,7 +520,7 @@ class PromptTests(PromptTestCase):
         reminders.update_pending = Mock()
         reminders.cancel_pending = Mock()
         self.bot.get_cog.return_value = reminders
-        find = {"after": None, "before": None, "query": None, "destination_channel_id": None, "offset": None}
+        find = {"offset": None}
         edit = {"reminder_id": "71", "when": None, "shift_seconds": None, "message": "New title"}
         self.sdk.responses.create.side_effect = [
             response(call("get_capabilities", '{"category":"custom"}', "tools"),
@@ -667,7 +667,7 @@ class PromptTests(PromptTestCase):
         reminders.fetch_upcoming_for_user = Mock(return_value=[])
         reminders.insert_reminder = Mock(return_value=88)
         self.bot.get_cog.return_value = reminders
-        find = dict(after=None, before=None, query=None, destination_channel_id=None, offset=None, recurring=True)
+        find = {"offset": None}
         annual = dict(frequency="annual", month=5, day_of_month=1, local_time="09:00", timezone=None,
                       interval_seconds=None, weekdays=None, last_day=None, end=None)
         arguments = dict(when=None, message="Renew my pass", recurrence=annual)
@@ -733,14 +733,14 @@ class PromptTests(PromptTestCase):
         self.history_messages = [self.ctx.message]
         reminders = Reminders.__new__(Reminders)
         scheduled = datetime(2099, 12, 20, 20, tzinfo=timezone.utc)
-        row = Reminder(847, self.guild.id, self.channel.id, self.author.id, scheduled, "Dentist",
+        row = Reminder(847, self.guild.id, self.channel.id, self.author.id, scheduled, "Dental cleaning",
                        owner_id=self.author.id, created_at_utc="2026-12-01 20:00:00")
-        reminders.fetch_upcoming_for_user = Mock(return_value=[row])
+        reminders.fetch_upcoming_for_user = Mock(return_value=[replace(row, id=846, message="Submit timesheet"), row])
         reminders.get_pending = Mock(return_value=row)
         reminders.update_pending = Mock(return_value=(replace(row, remind_at_utc=scheduled + timedelta(hours=2)), True))
         reminders.cancel_pending = Mock()
         self.bot.get_cog.return_value = reminders
-        find = {"after": None, "before": None, "query": "dentist", "destination_channel_id": None, "offset": None}
+        find = {"offset": None}
         move = {"reminder_id": "847", "when": None, "shift_seconds": 7200, "message": None}
         self.sdk.responses.create.side_effect = [
             response(call("get_capabilities", '{"category":"custom"}', "capabilities"), response_id="capable"),
@@ -753,7 +753,9 @@ class PromptTests(PromptTestCase):
             await self.prompt()
         voice.assert_not_awaited()
 
-        initial, continued, _, _, final = (item.kwargs for item in self.sdk.responses.create.call_args_list)
+        initial, continued, listed, _, final = (item.kwargs for item in self.sdk.responses.create.call_args_list)
+        rows = loads(listed["input"][0]["output"])["data"]["reminders"]
+        self.assertEqual([item["message"] for item in rows], ["Submit timesheet", "Dental cleaning"])
         offered = {tool["name"]: tool for tool in initial["tools"] if tool["type"] == "function"}
         lifecycle = {"list_reminders", "get_reminder", "update_reminder", "delete_reminder"}
         self.assertTrue(lifecycle <= offered.keys())
@@ -785,7 +787,7 @@ class PromptTests(PromptTestCase):
         reminders.fetch_upcoming_for_user = Mock(return_value=[first, replace(first, id=848, message="Dentist follow-up")])
         reminders.cancel_pending = Mock()
         self.bot.get_cog.return_value = reminders
-        find = {"after": None, "before": None, "query": "dentist", "destination_channel_id": None, "offset": None}
+        find = {"offset": None}
         self.sdk.responses.create.side_effect = [
             response(call("list_reminders", dumps(find), "find"), response_id="found"),
             response(text="Which one should I cancel, the cleaning or the follow-up?"),

@@ -1,0 +1,7 @@
+ALTER TABLE ScheduledAgentTasks
+  ADD COLUMN notification_criteria VARCHAR(1000) DEFAULT NULL,
+  ADD COLUMN stop_after_notification BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN observation VARCHAR(2000) DEFAULT NULL,
+  ADD COLUMN observation_sources TEXT DEFAULT NULL,
+  ADD COLUMN observed_at DATETIME(6) DEFAULT NULL,
+  ADD COLUMN notified_at DATETIME(6) DEFAULT NULL;

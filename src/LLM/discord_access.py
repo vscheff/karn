@@ -74,7 +74,7 @@ class DiscordInvocation:
     prompted: bool
     author_is_bot: bool
     dm_sender: object = field(default=None, repr=False)
-    # Only populated from authorized reads in this invocation.
+    # Previous observation sources must pass the same checks as newly read channels.
     sources: dict = field(default_factory=dict, repr=False)
     public_audience_sources: set = field(default_factory=set, repr=False)
     archives: dict = field(default_factory=dict, repr=False)
@@ -112,9 +112,9 @@ class DiscordInvocation:
                    author_is_bot=trigger.author.bot, dm_sender=dm_sender)
 
     @classmethod
-    async def from_scheduled_task(cls, settings, bot, *, owner_id, guild_id, channel_id, started_at):
+    async def from_scheduled_task(cls, settings, bot, *, owner_id, guild_id, channel_id, started_at, sources=None):
         scope = cls(settings, bot, None, guild_id, owner_id, None, started_at, prompted=False, author_is_bot=False)
-        await scope.refresh_scheduled_destination(channel_id)
+        await scope.refresh_scheduled_destination(channel_id, sources=sources)
         return scope
 
     @property
@@ -126,7 +126,7 @@ class DiscordInvocation:
         return (self.prompted and not self.scheduled and not self.author_is_bot and self.origin.type in SCHEDULED_DESTINATIONS
                 and (self.origin.type == ChannelType.private) == (self.guild_id is None))
 
-    async def refresh_scheduled_destination(self, channel_id):
+    async def refresh_scheduled_destination(self, channel_id, *, sources=None):
         if not self.scheduled or (self.origin is not None and self.origin.id != channel_id):
             raise unavailable()
         cached_guild = self.bot.get_guild(self.guild_id) if self.guild_id is not None else None
@@ -158,6 +158,8 @@ class DiscordInvocation:
             else:
                 await self.verify_origin()
             self.require_scheduled_posting()
+            if sources:
+                await self.restore_sources(sources)
         finally:
             # Retrieval uses the same live gateway state as conversation between explicit remote checks.
             self.scheduled_channels.clear()
@@ -388,6 +390,14 @@ class DiscordInvocation:
         self.sources[channel.id] = history or self.sources.get(channel.id, False)
         if public_audience:
             self.public_audience_sources.add(channel.id)
+
+    async def restore_sources(self, sources):
+        # A saved observation may still depend on any of the channels read to produce it.
+        if sources and not self.enabled:
+            raise unavailable()
+        for channel_id, history in sources.items():
+            channel = await self.require_channel(channel_id, history=history)
+            self.note_channel(channel, history=history)
 
     def recheck_channel(self, channel, *, history=False):
         current = self.current_channel(channel.id)

@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
+from json import dumps, loads
 from logging import getLogger
 from uuid import uuid4
 
@@ -15,6 +16,10 @@ from src.scheduled_task_recurrence import MIN_TASK_INTERVAL_SECONDS, build_task_
 
 
 MAX_OBJECTIVE = 1500
+MAX_CRITERIA = 1000
+MAX_OBSERVATION = 2000
+MAX_NOTIFICATION = 1900
+MAX_OBSERVATION_SOURCES = 1024
 OWNED = "owner_id = %s AND guild_id <=> %s AND channel_id = %s"
 HELD = "id = %s AND claim_token = %s AND lease_expires_at > UTC_TIMESTAMP(6)"
 ACTIVE_RUN = {"running", "delivering"}
@@ -27,6 +32,23 @@ class ScheduledTaskError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+@dataclass(frozen=True)
+class MonitorResult:
+    outcome: str
+    observation: str | None = field(repr=False)
+    notification: str | None = field(repr=False)
+
+    def __post_init__(self):
+        if self.outcome not in ("notify", "silent", "inconclusive"):
+            raise ValueError("Unknown monitoring outcome.")
+        for value, required, limit in ((self.observation, self.outcome != "inconclusive", MAX_OBSERVATION),
+                                       (self.notification, self.outcome == "notify", MAX_NOTIFICATION)):
+            if required and (not isinstance(value, str) or not value.strip() or len(value) > limit):
+                raise ValueError("Supply a reliable observation and include a notification only for notify.")
+            if not required and value is not None:
+                raise ValueError("Use null for unused fields and both fields for inconclusive.")
 
 
 @dataclass(frozen=True)
@@ -56,6 +78,32 @@ class ScheduledTask:
     last_scheduled_at: datetime | None = None
     last_run_state: str | None = None
     state_reason: str | None = None
+    notification_criteria: str | None = field(default=None, repr=False)
+    stop_after_notification: bool = False
+    observation: str | None = field(default=None, repr=False)
+    observation_sources: str | None = field(default=None, repr=False)
+    observed_at: datetime | None = None
+    notified_at: datetime | None = None
+
+    @property
+    def monitoring(self):
+        return self.notification_criteria is not None
+
+    @property
+    def source_channels(self):
+        if not self.observation_sources:
+            return {}
+        return {int(key): history for key, history in loads(self.observation_sources).items()}
+
+    def monitor_details(self, *, include_observation=False):
+        data = {"notification_criteria": self.notification_criteria, "stop_after_notification": bool(self.stop_after_notification),
+                "baseline_established": self.observation is not None, "last_check": self.last_run_state, "outcome": self.outcome,
+                "last_check_at_utc": as_utc(self.finished_at).isoformat() if self.finished_at else None,
+                "observed_at_utc": as_utc(self.observed_at).isoformat() if self.observed_at else None,
+                "notified_at_utc": as_utc(self.notified_at).isoformat() if self.notified_at else None}
+        if include_observation:
+            data["observation"] = self.observation
+        return data
 
     @property
     def recurring(self):
@@ -79,6 +127,19 @@ def as_utc(stamp):
 def validate_objective(objective):
     if not objective or not objective.strip() or len(objective) > MAX_OBJECTIVE:
         raise ScheduledTaskError("invalid_objective", f"Supply an objective of 1 to {MAX_OBJECTIVE} characters.")
+
+
+def validate_monitor(criteria, stop, recurring):
+    if stop is not None and type(stop) is not bool:
+        raise ScheduledTaskError("invalid_monitor", "Use true or false for stop_after_notification.")
+    if criteria is None:
+        if stop:
+            raise ScheduledTaskError("invalid_monitor", "Supply notification criteria to stop after notification.")
+        return
+    if not recurring:
+        raise ScheduledTaskError("invalid_monitor", "A monitor needs a recurring polling schedule.")
+    if not isinstance(criteria, str) or not criteria.strip() or len(criteria) > MAX_CRITERIA:
+        raise ScheduledTaskError("invalid_monitor", f"Supply notification criteria of 1 to {MAX_CRITERIA} characters.")
 
 
 def schedule_fields(scheduled_at, anchor_at, rule):
@@ -181,7 +242,7 @@ class ScheduledTaskStore:
                     yield conn, cursor
                 except Error as error:
                     if error.errno in (ER_NO_SUCH_TABLE, ER_BAD_FIELD_ERROR):
-                        raise ScheduledTaskError("schema_required", "Scheduled tasks require migrations 009 and 010.") from None
+                        raise ScheduledTaskError("schema_required", "Scheduled tasks require migrations 009 through 011.") from None
                     raise
         except MemoryOperationError as error:
             if error.uncertain:
@@ -203,35 +264,35 @@ class ScheduledTaskStore:
         task = await self.create_owned(destination, objective, scheduled_at, limit, anchor_at=anchor_at, rule=rule)
         return task.id
 
-    async def create_owned(self, destination, objective, scheduled_at, limit, *, anchor_at=None, rule=None):
+    async def create_owned(self, destination, objective, scheduled_at, limit, *, anchor_at=None, rule=None,
+                           notification_criteria=None, stop_after_notification=None):
         validate_objective(objective)
+        validate_monitor(notification_criteria, stop_after_notification, rule is not None)
         owner_id, guild_id, channel_id = destination
         async with self.transaction(lock=("scheduled-task-owner", owner_id)) as cursor:
             await require_capacity(cursor, owner_id, limit)
             schedule = schedule_fields(scheduled_at, anchor_at, rule)
             await cursor.execute("INSERT INTO ScheduledAgentTasks (owner_id, guild_id, channel_id, objective, created_at, "
-                                 f"{', '.join(schedule)}) VALUES (%s, %s, %s, %s, UTC_TIMESTAMP(6), %s, %s, %s, %s, %s)",
-                                 (owner_id, guild_id, channel_id, objective, *schedule.values()))
+                                 "notification_criteria, stop_after_notification, "
+                                 f"{', '.join(schedule)}) VALUES (%s, %s, %s, %s, UTC_TIMESTAMP(6), %s, %s, %s, %s, %s, %s, %s)",
+                                 (owner_id, guild_id, channel_id, objective, notification_criteria, bool(stop_after_notification),
+                                  *schedule.values()))
             await cursor.execute(f"SELECT {FIELDS} FROM ScheduledAgentTasks WHERE id = %s", (cursor.lastrowid,))
             return ScheduledTask(**(await cursor.fetchone()))
 
-    async def list_owned(self, destination, *, limit=10, query=None, state=None, before_id=None):
-        where = [OWNED]
+    async def list_owned(self, destination, *, limit=10, current_first=False, before_id=None):
+        sort_keys = ("state IN ('pending', 'running', 'delivering', 'paused')", "id") if current_first else ("id",)
+        where = OWNED
         params = list(destination)
-        if query is not None:
-            where.append("LOCATE(%s, objective) > 0")
-            params.append(query)
-        if state == "active":
-            where.append("state IN ('pending', 'running', 'delivering')")
-        elif state is not None:
-            where.append("state = %s")
-            params.append(state)
         if before_id is not None:
-            where.append("id < %s")
-            params.append(before_id)
+            # The first history row can have a higher ID than the last active or paused task.
+            key = ", ".join(sort_keys)
+            where += f" AND ({key}) < (SELECT {key} FROM ScheduledAgentTasks WHERE id = %s AND {OWNED})"
+            params.extend((before_id, *destination))
+        order_by = ", ".join(f"{key} DESC" for key in sort_keys)
         async with self.cursor() as (_, cursor):
-            await cursor.execute(f"SELECT {FIELDS} FROM ScheduledAgentTasks WHERE {' AND '.join(where)} "
-                                 "ORDER BY id DESC LIMIT %s", (*params, limit))
+            await cursor.execute(f"SELECT {FIELDS} FROM ScheduledAgentTasks WHERE {where} ORDER BY {order_by} LIMIT %s",
+                                 (*params, limit))
             return [ScheduledTask(**row) for row in await cursor.fetchall()]
 
     async def get_owned(self, destination, identifier):
@@ -251,7 +312,8 @@ class ScheduledTaskStore:
         return task.state if task else None
 
     async def change_owned(self, destination, identifier, operation, *, minimum_interval, owner_limit, value=None,
-                           expected_version=None, objective=None, when=None, recurrence=None, not_before=None):
+                           expected_version=None, objective=None, when=None, recurrence=None, not_before=None,
+                           notification_criteria=None, stop_after_notification=None, reset_observation=None):
         owner_id = destination[0]
         lock = ("scheduled-task-owner", owner_id) if operation in ("resume", "schedule", "update") else None
         async with self.transaction(lock=lock) as cursor:
@@ -287,8 +349,9 @@ class ScheduledTaskStore:
             elif operation in ("update", "objective", "schedule"):
                 if operation == "objective":
                     objective = value
-                if operation == "update" and objective is None and when is None and recurrence is None:
-                    raise ScheduledTaskError("invalid_update", "Supply an objective or schedule change.")
+                monitor_edit = notification_criteria is not None or stop_after_notification is not None or reset_observation
+                if operation == "update" and objective is None and when is None and recurrence is None and not monitor_edit:
+                    raise ScheduledTaskError("invalid_update", "Supply an objective, schedule or monitoring change.")
                 if objective is not None:
                     validate_objective(objective)
                     if objective != task.objective:
@@ -296,6 +359,17 @@ class ScheduledTaskStore:
                 if operation == "schedule" or when is not None or recurrence is not None:
                     values.update(schedule_changes(task, now, minimum_interval, command=value if operation == "schedule" else None,
                                                    when=when, recurrence=recurrence))
+                if monitor_edit and not task.monitoring:
+                    raise ScheduledTaskError("invalid_monitor", "Only an existing monitor has monitoring settings.")
+                if task.monitoring:
+                    criteria = task.notification_criteria if notification_criteria is None else notification_criteria
+                    validate_monitor(criteria, stop_after_notification, values.get("recurrence_json", task.recurrence_json))
+                    if criteria != task.notification_criteria:
+                        values["notification_criteria"] = criteria
+                    if stop_after_notification is not None and stop_after_notification != task.stop_after_notification:
+                        values["stop_after_notification"] = stop_after_notification
+                    if reset_observation:
+                        values.update(observation=None, observation_sources=None, observed_at=None)
                 if not values:
                     return task
                 if "recurrence_json" in values:
@@ -313,11 +387,14 @@ class ScheduledTaskStore:
             if task.state in ACTIVE_RUN and (task.recurring or operation != "cancel"):
                 last_state = "delivery_uncertain" if task.state == "delivering" else "interrupted"
                 values.update(last_run_state=last_state, outcome="configuration_changed", finished_at=now)
+                if task.monitoring and task.state == "delivering" and values["state"] == "pending":
+                    values["state"], reason = "paused", "delivery_uncertain"
             # Keep an active lease until the old worker stops or it expires, even after invalidating its version.
             reason = reason or (task.state_reason if values["state"] == "paused" else None)
             values.update(version=task.version + 1, state_reason=reason)
             await update_task(cursor, task.id, **values)
-        logger.info("Scheduled task id=%s change=%s state=%s reason=%s", identifier, operation, values["state"], reason)
+        logger.info("Scheduled task id=%s change=%s state=%s reason=%s monitor=%s reset=%s",
+                    identifier, operation, values["state"], reason, task.monitoring, bool(reset_observation))
         return replace(task, **values)
 
     async def claim_due(self, lease_seconds, hourly_limit, *, minimum_interval=MIN_TASK_INTERVAL_SECONDS):
@@ -366,8 +443,10 @@ class ScheduledTaskStore:
                     logger.info("Scheduled task id=%s catch_up_from=%s occurrence=%s", task.id, task.scheduled_at, slot)
             claim = uuid4().bytes
             values = dict(scheduled_at=slot, last_scheduled_at=slot, claimed_at=now, state="running", claim_token=claim,
-                          lease_expires_at=now + timedelta(seconds=lease_seconds), attempt_started=False,
-                          finished_at=None, last_run_state=None, agent_status=None, outcome=None)
+                          lease_expires_at=now + timedelta(seconds=lease_seconds), attempt_started=False, agent_status=None)
+            # A monitor needs the previous check's status and time until this occurrence settles.
+            if not task.monitoring:
+                values.update(finished_at=None, last_run_state=None, outcome=None)
             await update_task(cursor, task.id, **values)
             await cursor.execute("INSERT INTO ScheduledAgentTaskClaims (claim_token, claimed_at) VALUES (%s, %s)", (claim, now))
             return replace(task, **values)
@@ -436,29 +515,51 @@ class ScheduledTaskStore:
             await update_task(cursor, task.id, state="delivering", agent_status="completed")
         return True
 
-    async def finish(self, task, state, outcome, *, expected, agent_status=None, message_id=None, pause=False):
+    async def finish(self, task, state, outcome, *, expected, agent_status=None, message_id=None, pause=False,
+                     monitor_result=None, sources=None):
         async with self.transaction() as cursor:
             current, now = await self.active_claim(cursor, task, expected)
             if current is None:
                 return False
-            await self.settle(cursor, current, now, state, outcome, agent_status=agent_status, message_id=message_id, pause=pause)
+            if current.monitoring and state in ("delivered", "silent", "inconclusive"):
+                notifying = state == "delivered"
+                if (not current.attempt_started or not isinstance(monitor_result, MonitorResult)
+                        or monitor_result.outcome != ("notify" if notifying else state)
+                        or expected != ("delivering" if notifying else "running") or notifying != bool(message_id)):
+                    raise ScheduledTaskError("invalid_monitor_result", "The result does not match this monitoring attempt.")
+            elif monitor_result is not None or state in ("silent", "inconclusive"):
+                raise ScheduledTaskError("invalid_monitor_result", "Unexpected monitoring result.")
+            await self.settle(cursor, current, now, state, outcome, agent_status=agent_status, message_id=message_id, pause=pause,
+                              monitor_result=monitor_result, sources=sources)
         return True
 
     @staticmethod
-    async def settle(cursor, task, now, result, outcome, *, agent_status=None, message_id=None, pause=False):
+    async def settle(cursor, task, now, result, outcome, *, agent_status=None, message_id=None, pause=False,
+                     monitor_result=None, sources=None):
         values = dict(state=result, outcome=outcome, agent_status=agent_status or task.agent_status,
                       finished_at=now, lease_expires_at=None, last_run_state=result)
+        if monitor_result and monitor_result.observation is not None and not pause:
+            values.update(observation=monitor_result.observation, observation_sources=dumps(sources) if sources else None,
+                          observed_at=now)
+        if task.monitoring and result == "delivered":
+            values["notified_at"] = now
         if task.recurring:
             occurrence, reason = next_slot(task, now)
-            if reason == "invalid_recurrence" or (occurrence is not None and pause):
+            if task.stop_after_notification and result == "delivered":
+                values.update(state="completed", state_reason="notified")
+            elif task.monitoring and result == "delivery_uncertain" and occurrence is not None:
+                values.update(state="paused", state_reason="delivery_uncertain")
+            elif reason == "invalid_recurrence" or (occurrence is not None and pause):
                 values.update(state="paused", state_reason=reason or "authorization_required")
             elif occurrence is None:
                 values.update(state="completed", state_reason=reason)
             else:
                 values.update(state="pending", state_reason=None, scheduled_at=occurrence)
-            logger.info("Scheduled task id=%s invocation=%s occurrence=%s result=%s state=%s reason=%s remaining=%s next=%s",
+            logger.info("Scheduled task id=%s invocation=%s occurrence=%s result=%s state=%s reason=%s remaining=%s next=%s "
+                        "finished=%s last_notification=%s",
                         task.id, task.claim_token.hex(), task.last_scheduled_at, result, values["state"], values["state_reason"],
-                        task.attempts_remaining, occurrence if values["state"] == "pending" else None)
+                        task.attempts_remaining, occurrence if values["state"] == "pending" else None,
+                        now, values.get("notified_at", task.notified_at))
         if result == "delivered" or (not task.recurring and message_id is not None):
             values["delivered_message_id"] = message_id
         await update_task(cursor, task.id, **values)

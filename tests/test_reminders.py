@@ -21,7 +21,7 @@ with patch.dict(environ, {"CHATGPT_TOKEN": "mock-karn-key"}):
     from src.Cogs.Reminder import DEFAULT_TZ, Reminders, as_utc
 
 
-LIST = {"after": None, "before": None, "query": None, "destination_channel_id": None, "offset": None}
+LIST = {"offset": None}
 UPDATE = {"when": None, "shift_seconds": None, "message": None}
 MIGRATION = Path(__file__).resolve().parents[1] / "setup" / "migrations" / "007_reminder_ownership.sql"
 RECURRENCE_MIGRATION = MIGRATION.with_name("008_reminder_recurrence.sql")
@@ -136,6 +136,8 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
         refused = await self.invoke("remind", options)
         self.assertEqual((refused.error["code"], refused.side_effect), ("REMINDER_SCHEMA_REQUIRED", "none"))
         self.assertIsNone((await self.invoke("get_reminder", {"reminder_id": str(one)})).data["recurrence"])
+        legacy, = (await self.invoke("list_reminders", LIST)).data["reminders"]
+        self.assertEqual((legacy["reminder_id"], legacy["recurrence"]), (str(one), None))
 
         self.sql(RECURRENCE_MIGRATION.read_text(encoding="utf-8"))
         self.reminders.initialize()
@@ -148,11 +150,9 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
         channel.send.assert_awaited_once()
         self.assertIn("Ownerless", channel.send.await_args.args[0])
         listed = await self.invoke("list_reminders", LIST)
-        self.assertEqual({item["message"] for item in listed.data["reminders"]}, {"Existing one-time reminder", "Take a break"})
-        series = await self.invoke("list_reminders", {**LIST, "recurring": True})
-        single = await self.invoke("list_reminders", {**LIST, "recurring": False})
-        self.assertEqual([item["message"] for item in series.data["reminders"]], ["Take a break"])
-        self.assertEqual([item["message"] for item in single.data["reminders"]], ["Existing one-time reminder"])
+        series, single = listed.data["reminders"]
+        self.assertEqual((series["message"], series["recurrence"]["interval_seconds"]), ("Take a break", 1800))
+        self.assertEqual((single["message"], single["recurrence"]), ("Existing one-time reminder", None))
 
     async def test_series_create_discovery_update_conversion_and_cancellation_keep_ownership(self):
         self.reminders.initialize()
@@ -170,10 +170,10 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
         inspected = await self.invoke("get_reminder", {"reminder_id": identifier})
         self.assertEqual(inspected.data["recurrence"]["weekdays"], ["monday", "friday"])
         self.assertEqual(inspected.data["recurrence"]["remaining_count"], 6)
-        listed = await self.invoke("list_reminders", {**LIST, "query": "timesheet"})
-        self.assertEqual([item["reminder_id"] for item in listed.data["reminders"]], [identifier])
-        later = await self.invoke("list_reminders", {**LIST, "after": (first.date() + timedelta(days=1)).isoformat()})
-        self.assertEqual(later.data["reminders"], [])
+        listed, = (await self.invoke("list_reminders", LIST)).data["reminders"]
+        self.assertEqual(listed["reminder_id"], identifier)
+        self.assertEqual(listed["recurrence"], inspected.data["recurrence"])
+        self.assertEqual(datetime.fromisoformat(listed["scheduled_at_local"]), first)
         denied = await self.invoke("get_reminder", {"reminder_id": identifier}, ctx=self.context(self.other, self.channel))
         self.assertEqual(denied.error["code"], "REMINDER_NOT_FOUND")
         another_channel = self.context(self.owner, self.add_channel(37, self.guild))
@@ -380,34 +380,73 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
         self.assertIn("**#1**", listed)
         self.assertNotIn("**#2**", listed)
 
-    async def test_discovery_filters_paginates_and_inspects_current_time_and_destination(self):
+    async def test_unfiltered_list_includes_all_pending_messages_in_delivery_order(self):
         self.reminders.initialize()
-        before_range = self.seed(when=self.scheduled - timedelta(days=1), message="Dentist earlier")
+        earlier = self.seed(when=self.scheduled - timedelta(days=1), message="Dental cleaning")
         match = self.seed(message="Dentist refill 100%")
-        self.seed(message="Dentist refill 100AB")
-        self.seed(when=self.scheduled + timedelta(days=1), message="Dentist next day")
-        day = self.local.date()
-        result = await self.invoke("list_reminders", {**LIST, "after": day.isoformat(),
-                                                    "before": (day + timedelta(days=1)).isoformat(),
-                                                    "query": "100%", "destination_channel_id": "31"})
+        same_time = self.seed(message="Dentist refill 100AB")
+        later = self.seed(when=self.scheduled + timedelta(days=1), message="Next day")
+        self.seed(when=datetime.now(timezone.utc) - timedelta(hours=1), message="Past one-time reminder")
+        additional = [self.seed(message=f"Additional reminder {i}") for i in range(10)]
+        expected = [str(identifier) for identifier in (earlier, match, same_time, *additional, later)]
+        with self.assertLogs("discord.karn.reminders", level="INFO") as logs:
+            result = await self.invoke("list_reminders")
         self.assertTrue(result.success, result.error)
-        self.assertEqual([r["reminder_id"] for r in result.data["reminders"]], [str(match)])
+        self.assertEqual([r["reminder_id"] for r in result.data["reminders"]], expected)
+        self.assertEqual(result.data["reminders"][0]["message"], "Dental cleaning")
+        self.assertIn("offset=0 returned=14 truncated=False", str(logs.output))
+        self.assertNotIn("Dental cleaning", str(logs.output))
+        self.assertFalse(result.data["truncated"])
+        self.assertIsNone(result.data["next_offset"])
         record = (await self.invoke("get_reminder", {"reminder_id": str(match)})).data
         self.assertEqual((record["guild_id"], record["channel_id"], record["message"]), ("21", "31", "Dentist refill 100%"))
         self.assertEqual(datetime.fromisoformat(record["scheduled_at_utc"]), self.scheduled)
         self.assertEqual(datetime.fromisoformat(record["scheduled_at_local"]), self.local)
         self.assertIsNotNone(datetime.fromisoformat(record["created_at_utc"]).tzinfo)
         self.assertIsNone(record["updated_at_utc"])
-        for _ in range(10):
-            self.seed(message="Dentist additional reminder")
-        first = (await self.invoke("list_reminders", LIST)).data
-        second = (await self.invoke("list_reminders", {**LIST, "offset": first["next_offset"]})).data
-        self.assertEqual(first["reminders"][0]["reminder_id"], str(before_range))
-        self.assertEqual((first["returned_count"], first["truncated"], second["returned_count"], second["truncated"]),
-                         (10, True, 4, False))
-        self.assertTrue(set(r["reminder_id"] for r in first["reminders"]).isdisjoint(r["reminder_id"] for r in second["reminders"]))
-        bad = await self.invoke("list_reminders", {**LIST, "after": "2029-04-04T15:00", "before": "2029-04-05"})
-        self.assertEqual(bad.error["code"], "INVALID_REMINDER_TIME")
+        await Reminders.remind.callback(self.reminders, self.principal, args="list")
+        lines = self.principal.send.await_args.args[0].splitlines()[1:]
+        self.assertEqual([line.split()[0] for line in lines], [f"**#{identifier}**" for identifier in expected[:10]])
+
+    async def test_reminder_pages_follow_returned_count_and_respect_retrieval_limits(self):
+        self.reminders.initialize()
+        message = "Prepare the weekly report. " * 18
+        identifiers = [str(self.seed(message=message)) for _ in range(7)]
+        dispatcher = self.dispatcher(settings=DiscordReadSettings(result_bytes=2048))
+        seen = []
+        offset = None
+        for _ in identifiers:
+            result = await self.invoke("list_reminders", {"offset": offset}, dispatcher=dispatcher)
+            self.assertTrue(result.success, result.error)
+            page = result.data
+            self.assertEqual(page["returned_count"], len(page["reminders"]))
+            self.assertTrue(all(row["message_truncated"] for row in page["reminders"]))
+            seen.extend(row["reminder_id"] for row in page["reminders"])
+            offset = page["next_offset"]
+            self.assertEqual(offset, len(seen) if page["truncated"] else None)
+            if not page["truncated"]:
+                break
+        self.assertEqual(seen, identifiers)
+        self.assertGreater(len(dispatcher.session.tool_history), 1)
+        full = await self.invoke("get_reminder", {"reminder_id": identifiers[0]}, dispatcher=dispatcher)
+        self.assertEqual(full.data["message"], message)
+        scope = dispatcher.session.discord
+        self.assertTrue(scope.used and scope.restricted_history and scope.result_tokens and scope.returned_bytes)
+        scope.returned_bytes = scope.settings.total_result_bytes - 400
+        limited = await self.invoke("list_reminders", LIST, dispatcher=dispatcher)
+        self.assertEqual(limited.error["code"], "RETRIEVAL_LIMIT")
+        self.assertIsNone(limited.data)
+
+    async def test_list_rejects_removed_filters_and_invalid_offsets(self):
+        self.reminders.initialize()
+        self.seed()
+        for args in ({"query": "dentist reminder"}, {"after": "2027-01-01"}, {"before": "2027-05-01"},
+                     {"recurring": True}, {"destination_channel_id": "36"}, {"owner_id": "12"},
+                     {"offset": -1}, {"offset": True}, {"offset": 1001}):
+            result = await self.invoke("list_reminders", {**LIST, **args})
+            self.assertEqual(result.error["code"], "INVALID_ARGUMENT")
+            self.assertIsNone(result.data)
+            self.assertEqual(result.side_effect, "none")
 
     async def test_guessed_ids_cannot_cross_owners_guilds_channels_or_direct_messages(self):
         self.reminders.initialize()
@@ -427,8 +466,8 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
                 self.assertEqual(denied.error["code"], "REMINDER_NOT_FOUND")
                 self.assertIsNone(denied.data)
                 self.assertEqual(denied.side_effect, "none")
-        foreign_list = await self.invoke("list_reminders", {**LIST, "destination_channel_id": "36"})
-        self.assertEqual(foreign_list.error["code"], "REMINDER_ACCESS_DENIED")
+        for ctx in (other, same_guild, other_guild):
+            self.assertEqual((await self.invoke("list_reminders", LIST, ctx=ctx)).data["reminders"], [])
         direct = await self.invoke("list_reminders", LIST, ctx=dm)
         self.assertTrue(direct.success)
         self.assertEqual([row["message"] for row in direct.data["reminders"]], ["Direct-only text"])
@@ -449,9 +488,10 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
         self.assertEqual(opened.data["message"], "Private thread fixture")
         self.assertEqual(thread.fetch_member.await_count, 2)
         thread.fetch_member.side_effect = ClientException("Permission could not be verified")
-        denied = await self.invoke("get_reminder", {"reminder_id": str(identifier)}, ctx=ctx)
-        self.assertEqual(denied.error["code"], "RESOURCE_UNAVAILABLE")
-        self.assertIsNone(denied.data)
+        for name, args in (("get_reminder", {"reminder_id": str(identifier)}), ("list_reminders", LIST)):
+            denied = await self.invoke(name, args, ctx=ctx)
+            self.assertEqual(denied.error["code"], "RESOURCE_UNAVAILABLE")
+            self.assertIsNone(denied.data)
 
     async def test_edits_and_cancellation_preserve_ownership_destination_and_unspecified_fields(self):
         self.reminders.initialize()

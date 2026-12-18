@@ -262,7 +262,7 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         self.now += timedelta(hours=1)
         self.sdk.responses.create.return_value = response(text="Linux update.")
         await self.runner.tick()
-        listed = await self.success("list_tasks", {"query": "Linux", "state": "active"})
+        listed = await self.success("list_tasks")
         row, = listed["tasks"]
         self.assertEqual((row["attempts_remaining"], row["last_run_state"]), (2, "delivered"))
         self.assertEqual(row["delivered_message_id"], "999")
@@ -293,7 +293,8 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         created = await self.success("schedule_task", {**DAILY, "when": "2027-01-14"})
         paused = await self.success("pause_task", target(created))
         self.assertEqual((paused["state"], paused["next_at_utc"]), ("paused", None))
-        self.assertEqual((await self.success("list_tasks", {"state": "paused"}))["returned_count"], 1)
+        listed, = (await self.success("list_tasks"))["tasks"]
+        self.assertEqual((listed["task_id"], listed["state"]), (paused["task_id"], "paused"))
         limits = {"count": 5, "until": "2027-02-27"}
         edited = await self.success("update_task", {**target(paused), "recurrence": {"end": limits}})
         self.assertEqual(edited["state"], "paused")
@@ -315,28 +316,27 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         self.assertIsNone(await self.store.claim_due(60, 1))
         self.assertEqual((await self.invoke("resume_task", target(cancelled))).error["code"], "TASK_INVALID_STATE")
 
-    async def test_resume_after_literal_search_misses_paused_report(self):
+    async def test_resume_from_conversational_reference_uses_unfiltered_list(self):
         self.now = STARTED.replace(year=2026, month=12, day=17, hour=18, minute=17)
         objective = "Research and summarize the three most notable recent Linux news items as bullets with sources."
         created = await self.success("schedule_task", {"objective": objective, "recurrence": {
             "frequency": "weekly", "weekdays": ["tuesday"], "local_time": "09:00", "end": {"count": 4}}})
         paused = await self.success("pause_task", target(created))
+        recent = await self.success("schedule_task", DAILY)
+        await self.success("cancel_task", target(recent))
         await self.cog.schedule.callback(self.cog, self.ctx, args="list")
         self.assertIn(f"**#{paused['task_id']}** · paused", self.ctx.send.await_args.args[0])
         self.ctx.send.reset_mock()
         self.ctx.message.created_at = self.now
         self.ctx.message.id = time_snowflake(self.now)
         self.ctx.message.content = self.ctx.message.clean_content = "$prompt Resume it next week."
-        filters = {"query": "Linux report", "state": "paused", "before_id": None}
 
         async def provider(**request):
             if not request.get("previous_response_id"):
-                return response(call("list_tasks", dumps(filters), "list"), response_id="lookup")
+                return response(call("list_tasks", dumps({"before_id": None}), "list"), response_id="lookup")
             if request["previous_response_id"] == "lookup":
                 data = loads(request["input"][0]["output"])["data"]
-                if "without_query" not in data:
-                    return response(text="No report found.")
-                report, = data["without_query"]["tasks"]
+                report = data["tasks"][0]
                 args = {**target(report), "not_before": "2026-12-21"}
                 return response(call("resume_task", dumps(args), "resume"), response_id="resumed")
             return response(text="Resumed for Tuesday, December 22 at 9 AM.")
@@ -347,18 +347,21 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         self.ctx.send.assert_awaited_once()
         first, lookup, *later = [entry.kwargs for entry in self.sdk.responses.create.await_args_list]
         page = loads(lookup["input"][0]["output"])["data"]
-        self.assertEqual((page["tasks"], page["returned_count"]), ([], 0))
-        self.assertIn("without_query", page)
-        self.assertEqual(page["without_query"]["tasks"][0]["task_id"], paused["task_id"])
-        self.assertIn("state='paused'", first["instructions"])
-        self.assertIn("without_query", lookup["instructions"])
+        self.assertEqual([row["task_id"] for row in page["tasks"]], [paused["task_id"], recent["task_id"]])
+        self.assertEqual(page["tasks"][0]["objective"], objective)
+        self.assertEqual(set(page), {"tasks", "returned_count", "truncated", "next_before_id"})
+        for request in (first, lookup):
+            tool = next(tool for tool in request["tools"] if tool.get("name") == "list_tasks")
+            self.assertEqual(set(tool["parameters"]["properties"]), {"before_id"})
+            self.assertEqual(tool["parameters"]["required"], ["before_id"])
+            self.assertIn(TASK_MANAGEMENT_MSG, request["instructions"])
         resumed = loads(later[0]["input"][0]["output"])["data"]
         self.assertEqual((resumed["status"], resumed["next_at_local"]), ("resumed", "2026-12-22T09:00:00-05:00"))
-        row, = await self.store.list_owned(self.scope)
+        cancelled, row = await self.store.list_owned(self.scope)
+        self.assertEqual(cancelled.state, "cancelled")
         self.assertEqual((str(row.id), row.state, row.objective, row.attempts_remaining), (paused["task_id"], "pending", objective, 4))
         self.assertEqual(as_utc(row.scheduled_at), self.now.replace(day=22, hour=14, minute=0))
-        self.assertIn("state=paused query_supplied=True cursor_supplied=False returned=0 without_query=1", str(logs.output))
-        self.assertNotIn(filters["query"], str(logs.output))
+        self.assertIn("cursor_supplied=False returned=2 truncated=False", str(logs.output))
         self.assertNotIn(objective, str(logs.output))
 
     async def test_no_op_preserves_active_lease_and_concurrent_edits_fence_old_claim(self):
@@ -393,11 +396,12 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         await self.success("schedule_task", ONCE)
         self.assertEqual((await self.invoke("resume_task", target(paused))).error["code"], "TASK_PENDING_LIMIT")
         dispatcher = self.dispatcher()
-        rows = await self.success("list_tasks", {"query": "PostgreSQL"}, dispatcher=dispatcher)
+        rows = await self.success("list_tasks", dispatcher=dispatcher)
         self.assertEqual(rows["returned_count"], 3)
         for row in rows["tasks"]:
             await self.success("cancel_task", target(row), dispatcher=dispatcher)
-        self.assertEqual((await self.success("list_tasks", {"state": "active"}, dispatcher=dispatcher))["tasks"], [])
+        updated = await self.success("list_tasks", dispatcher=dispatcher)
+        self.assertEqual([row["state"] for row in updated["tasks"]], ["cancelled"] * 3)
         self.assertTrue(all(task.state == "cancelled" for task in await self.store.list_owned(self.scope)))
 
     async def test_listing_cursor_objective_and_result_budget(self):
@@ -413,7 +417,7 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         self.assertIsNone(following["next_before_id"])
         self.assertEqual(following["tasks"][0]["task_id"], first["task_id"])
         self.assertTrue(following["tasks"][0]["objective_truncated"])
-        self.assertEqual((await self.success("list_tasks", {"query": "%"}))["returned_count"], 1)
+        self.assertEqual(following["tasks"][0]["objective"], long_text[:350])
         lookup = {"task_id": first["task_id"]}
         self.assertEqual((await self.success("get_task", lookup, dispatcher=dispatcher))["objective"], long_text)
         scope = dispatcher.session.discord
@@ -423,38 +427,52 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         self.assertEqual(limited.error["code"], "TASK_RESULT_LIMIT")
         self.assertIsNone(limited.data)
 
-    async def test_text_miss_preserves_state_scope_paging_and_read_limits(self):
+    async def test_priority_listing_preserves_scope_pagination_and_read_limits(self):
         elsewhere = self.add_channel(32, self.guild, permissions=self.channel.permissions_for.return_value)
+        foreign_ids = []
         for ctx in (self.command_context(self.other), self.command_context(channel=elsewhere)):
             private = await self.success("schedule_task", {**DAILY, "objective": "Unrelated private task."}, ctx=ctx)
             await self.success("pause_task", target(private), ctx=ctx)
-        await self.success("schedule_task", {**DAILY, "objective": "Still active."})
-        for topic in ("Linux news", "Linux releases"):
-            created = await self.success("schedule_task", {**DAILY, "objective": topic})
-            await self.success("pause_task", target(created))
+            foreign_ids.append(private["task_id"])
+        # Newer history must remain reachable after a page ending with an older paused task.
+        current, history = [], []
+        for state in ("paused", "cancelled", "pending", "completed", "running", "delivered", "delivering",
+                      "failed", "interrupted", "delivery_uncertain", "cancelled", "delivered"):
+            created = await self.success("schedule_task", {**DAILY, "objective": f"Test {state}"})
+            await self.sql("UPDATE ScheduledAgentTasks SET state = %s WHERE id = %s", (state, created["task_id"]))
+            group = current if state in ("pending", "running", "delivering", "paused") else history
+            group.insert(0, created["task_id"])
+        expected = current + history
         dispatcher = self.dispatcher()
-        filters = {"query": "Linux report", "state": "paused"}
-        page = await self.success("list_tasks", filters, dispatcher=dispatcher)
-        self.assertEqual(page["tasks"], [])
-        others = page["without_query"]["tasks"]
-        self.assertEqual([row["objective"] for row in others], ["Linux releases", "Linux news"])
-        self.assertTrue(all(row["state"] == "paused" for row in others))
+        page = await self.success("list_tasks", dispatcher=dispatcher)
+        self.assertEqual([row["task_id"] for row in page["tasks"]], expected)
+        self.assertFalse(page["truncated"])
+        for identifier in foreign_ids:
+            self.assertEqual((await self.success("list_tasks", {"before_id": identifier}))["tasks"], [])
+        await self.cog.schedule.callback(self.cog, self.ctx, args="list")
+        self.assertIn(f"**#{history[0]}** · delivered", self.ctx.send.await_args.args[0].splitlines()[1])
         scope = dispatcher.session.discord
         self.assertIn(self.channel.id, scope.sources)
         self.assertTrue(scope.used and scope.restricted_history and scope.result_tokens and scope.returned_bytes)
-        exact = await self.success("list_tasks", {"query": "Linux news", "state": "paused"})
-        self.assertNotIn("without_query", exact)
-        self.assertEqual(exact["tasks"], others[1:])
-        with patch("src.LLM.scheduled_task_tools.PAGE_SIZE", 1):
-            first = (await self.success("list_tasks", filters))["without_query"]
-            self.assertTrue(first["truncated"])
-            next_page = await self.success("list_tasks", {"state": "paused", "before_id": first["next_before_id"]})
-        self.assertEqual(first["tasks"] + next_page["tasks"], others)
-        older = await self.success("list_tasks", {**filters, "before_id": others[0]["task_id"]})
-        self.assertEqual(older["tasks"], [])
-        self.assertNotIn("without_query", older)
+        # Force both a boundary between groups and a page that contains both groups.
+        for size in (2, 3):
+            with self.subTest(size=size), patch("src.LLM.scheduled_task_tools.PAGE_SIZE", size):
+                seen = []
+                before = None
+                for _ in range(len(expected) // size):
+                    page = await self.success("list_tasks", {"before_id": before}, dispatcher=dispatcher)
+                    seen.extend(row["task_id"] for row in page["tasks"])
+                    before = page["next_before_id"]
+                    self.assertEqual(before, seen[-1] if len(seen) < len(expected) else None)
+                self.assertEqual(seen, expected)
+        scope.settings = replace(scope.settings, result_bytes=2048)
+        page = await self.success("list_tasks", dispatcher=dispatcher)
+        self.assertTrue(page["truncated"])
+        self.assertEqual(page["next_before_id"], page["tasks"][-1]["task_id"])
+        following = await self.success("list_tasks", {"before_id": page["next_before_id"]}, dispatcher=dispatcher)
+        self.assertEqual(following["tasks"][0]["task_id"], expected[page["returned_count"]])
         scope.returned_bytes = scope.settings.total_result_bytes - 400
-        limited = await self.invoke("list_tasks", filters, dispatcher=dispatcher)
+        limited = await self.invoke("list_tasks", dispatcher=dispatcher)
         self.assertEqual(limited.error["code"], "RETRIEVAL_LIMIT")
         self.assertIsNone(limited.data)
 
@@ -483,7 +501,7 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         self.assertEqual((mine["objective"], theirs["objective"]), (OBJECTIVE, "Research Linux news."))
         elsewhere = self.add_channel(32, self.guild, permissions=self.channel.permissions_for.return_value)
         for ctx in (other, self.command_context(channel=elsewhere)):
-            self.assertEqual((await self.success("list_tasks", {"query": "backup"}, ctx=ctx))["tasks"], [])
+            self.assertEqual((await self.success("list_tasks", ctx=ctx))["tasks"], [theirs] if ctx is other else [])
             for name, args in (("get_task", {"task_id": mine["task_id"]}), ("cancel_task", target(mine)),
                                ("update_task", {**target(mine), "objective": "Stolen."})):
                 result = await self.invoke(name, args, ctx=ctx)
@@ -493,6 +511,8 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         dm = self.add_channel(40, None, kind=ChannelType.private, recipient=self.owner)
         private = await self.success("schedule_task", ONCE, ctx=self.command_context(channel=dm))
         self.assertEqual((private["channel_id"], private["guild_id"]), ("40", None))
+        dm_row, = (await self.success("list_tasks", ctx=self.command_context(channel=dm)))["tasks"]
+        self.assertEqual(dm_row["task_id"], private["task_id"])
         dm.recipient = self.other
         self.assertFalse((await self.invoke("list_tasks", ctx=self.command_context(channel=dm))).success)
         dispatcher = self.dispatcher()
@@ -500,6 +520,9 @@ class TaskManagementTests(TaskConversation, ScheduledDatabaseFixture):
         self.assertFalse((await self.invoke("get_task", {"task_id": mine["task_id"]}, dispatcher=dispatcher)).success)
 
     async def test_invalid_arguments_rejected_and_conversions_require_explicit_intent(self):
+        for args in ({"query": "Linux report"}, {"state": "paused"}, {"owner_id": "12"}):
+            self.assertEqual((await self.invoke("list_tasks", args)).error["code"], "INVALID_ARGUMENT")
+        self.assertEqual((await self.invoke("list_tasks", {"before_id": "bad"})).error["code"], "TASK_INVALID_ID")
         for args in ({"owner_id": "12"}, {"channel_id": "88"}, {"guild_id": "31"}, {"objective": " "},
                      {"objective": "A" * 1501}, {"recurrence": {"frequency": "daily", "extra": 1}}):
             self.assertEqual((await self.invoke("schedule_task", {**ONCE, **args})).error["code"], "INVALID_ARGUMENT")
