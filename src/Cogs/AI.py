@@ -1,4 +1,4 @@
-from asyncio import Lock, TimeoutError, sleep, wait_for
+from asyncio import CancelledError, Lock, TimeoutError, sleep, wait_for
 from discord import AllowedMentions, ChannelType, ClientException, Embed, File, HTTPException, Interaction, Message
 from discord.app_commands import ContextMenu
 from discord.ext.tasks import loop
@@ -34,7 +34,7 @@ from src.LLM.scheduled_task_tools import TASK_TOOLS
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
 from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation
-from src.LLM.tools import TOOLS
+from src.LLM.tools import SILENCE_TOOL, TOOLS
 from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SOCKET_PORT, SOCKET_TIMEOUT, SUPPORTED_SPEEDS, \
                       SUPPORTED_VOICES, get_cursor, get_flags, get_id_from_mention, get_json_from_socket, \
                       is_slash_command, package_message, run_blocking, send_tts_if_in_vc, smart_typing, text_to_speech
@@ -67,12 +67,14 @@ class AI(Cog):
 
     # param          bot - our client
     # param         conn - connection to the SQL database
-    #  attr reply_chance - chance the bot will respond to a message unprompted [%]
+    #  attr reply_chance - discretionary opportunity chance per channel, default 1%
     def __init__(self, bot: Bot, conn, memory_service=None):
         self.bot = bot
         self.conn = conn
         self.memory_service = memory_service
-        self.reply_chance = 1
+        self.reply_chance = {}
+        self.discretionary_in_flight = set()
+        self.force_discretionary_channel = getenv("AGENT_FORCE_DISCRETIONARY_CHANNEL_ID")
         self.agent = Agent(OpenAIClient())
         self.agent_limits = AgentLimits.from_env()
         self.auto_memory_settings = AutoMemorySettings.from_env()
@@ -331,19 +333,30 @@ class AI(Cog):
     async def prompt(self, ctx, *, inp_prompt: str=None):
         await self.make_llm_request(ctx, inp_prompt=inp_prompt if is_slash_command(ctx) else None)
 
-    async def make_llm_request(self, ctx, *, inp_prompt=None, prompted=True):
+    def contribution_delivered(self, channel_id):
+        self.reply_chance.pop(channel_id, None)
+
+    async def make_llm_request(self, ctx, *, inp_prompt=None, prompted=True, selection_chance=None):
         trigger = ctx.message
         if trigger.author.bot and self.check_skip(ctx):
             return
 
-        self.reply_chance = 1
-        prompt_text = trigger.content if inp_prompt is None else inp_prompt
-        # Accept the old -w option so existing prompts still parse.
-        flags, _ = get_flags(prompt_text, make_dic=True, no_args=['c', 'w'])
-        if flags is None:
-            if prompted:
+        delivered = False
+
+        def on_delivery():
+            nonlocal delivered
+            delivered = True
+            self.contribution_delivered(trigger.channel.id)
+
+        # Only explicit prompts can select API modes or load a prompt file.
+        flags = {}
+        if prompted:
+            prompt_text = trigger.content if inp_prompt is None else inp_prompt
+            # Accept the old -w option so existing prompts still parse.
+            flags, _ = get_flags(prompt_text, make_dic=True, no_args=['c', 'w'])
+            if flags is None:
                 await ctx.send("Invalid prompt options. Use `$help prompt` for more information.")
-            return
+                return
 
         file_context = 'f' in flags
         chat_completion = file_context or 'c' in flags
@@ -354,7 +367,8 @@ class AI(Cog):
         if not chat_completion:
             attachments = tuple(trigger.attachments) if prompted and not trigger.author.bot and trigger.author.id == ctx.author.id else ()
             guild_limit = getattr(ctx.guild, "filesize_limit", DEFAULT_FILE_SIZE_LIMIT_BYTES)
-            native = NativeInvocation(self.native_settings, partial(send_native_result, ctx, discord=discord),
+            post = partial(send_native_result, ctx, discord=discord, on_delivery=on_delivery)
+            native = NativeInvocation(self.native_settings, post,
                                       attachment_limit=getattr(ctx, "filesize_limit", guild_limit), inputs=attachments)
         discovery = None if chat_completion or not prompted else SelfDiscovery(self.build_metadata, self.read_channel_settings)
         terminal = None
@@ -370,17 +384,20 @@ class AI(Cog):
             tools += TASK_TOOLS
         if terminal:
             tools += (TERMINAL_TOOL,)
+        if not prompted and not chat_completion:
+            tools += (SILENCE_TOOL,)
         memory = None
-        if self.memory_service and not chat_completion and prompted:
+        if self.memory_service and not chat_completion and (prompted or (discord.guild_id is not None and not discord.author_is_bot)):
             memory = MemoryInvocation(self.memory_service)
-            tools += MEMORY_TOOLS
+            if prompted:
+                tools += MEMORY_TOOLS
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
                                channel_id=ctx.channel.id, message_id=trigger.id, model=MODEL,
                                chat_completion=chat_completion, tools=tools,
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
                                limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery, terminal=terminal,
-                               memory=memory)
+                               memory=memory, on_delivery=on_delivery)
 
         channel_context = []
 
@@ -398,16 +415,38 @@ class AI(Cog):
                 return await add_initial_memories(session, items, tokens, self.auto_memory_settings)
             return items, tokens
 
-        await self.agent.run(session, ctx, initial_context)
+        error = None
+        try:
+            await self.agent.run(session, ctx, initial_context)
+            await self.deliver_reply(ctx, session, channel_context, file_context)
+        except (CancelledError, Exception) as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            decision = "participate" if delivered or session.reply.strip() else "none"
+            if session.detail == "remain_silent":
+                decision = "remain_silent"
+            forced = not prompted and self.force_discretionary_channel == str(session.channel_id)
+            getLogger("discord.karn.agent").info(
+                "Agent %s mode=%s channel=%s selection_chance=%s forced=%s decision=%s delivered=%s reset=%s error=%s",
+                session.invocation_id, session.invocation_mode, session.channel_id, selection_chance, forced, decision,
+                delivered, delivered, error)
+        if session.reply_source and delivered:
+            getLogger("discord.karn.agent").info("Agent %s final reply delivered source=%s", session.invocation_id, session.reply_source)
+
+    async def deliver_reply(self, ctx, session, channel_context, file_context):
+        trigger, discord = ctx.message, session.discord
         if session.status == "context_missing":
             return await ctx.send("Input file not found. Use `$ls` to view available input files.")
+        if session.detail == "remain_silent":
+            return
         reply = session.reply if file_context else unwrap_discord_reply(session.reply, trigger, session.user_id)
+        on_delivery = session.on_delivery if reply.strip() else None
         delivery_notice = get_native_delivery_notice(session.native)
         if session.status != "completed":
-            if not prompted and session.status not in ("blank_response", "output_limit"):
-                return
-
             notice = get_agent_notice(session)
+            if not notice:
+                return
             if not reply.strip():
                 return await ctx.send(notice)
 
@@ -416,13 +455,6 @@ class AI(Cog):
             reply = f"{reply}\n\n{delivery_notice}" if reply.strip() else delivery_notice
         elif not reply.strip():
             return
-
-        # Prevent bot from sending unprompted messages that are not helpful
-        if not prompted:
-            # https://regex101.com/r/8MiYow/1
-            if search(r"If you need any assistance or|[Ff]eel free to|If you have any|[Ll]et me know|I'm sorry, but I",
-                      reply):
-                return
 
         # Apply default self-descriptors to prose while preserving structured examples and code.
         if (ctx.guild is not None and session.reply_source is None and not any(content.strip() for content in channel_context)
@@ -439,12 +471,12 @@ class AI(Cog):
             return await ctx.send(ERROR_MESSAGE)
 
         if discord and discord.used:
-            await package_message(reply, ctx, multi_send=True, suppress_embeds=True, allowed_mentions=AllowedMentions.none())
+            await package_message(reply, ctx, multi_send=True, suppress_embeds=True, allowed_mentions=AllowedMentions.none(),
+                                  on_delivery=on_delivery)
         else:
-            await package_message(reply, ctx, multi_send=True, suppress_embeds=bool(session.native and session.native.has_citations))
+            await package_message(reply, ctx, multi_send=True, suppress_embeds=bool(session.native and session.native.has_citations),
+                                  on_delivery=on_delivery)
 
-        if session.reply_source:
-            getLogger("discord.karn.agent").info("Agent %s final reply delivered source=%s", session.invocation_id, session.reply_source)
         if not discord or not (discord.retrieved_data or discord.restricted_history):
             await send_tts_if_in_vc(self.bot, ctx.message.author, reply)
 
@@ -624,6 +656,7 @@ class AI(Cog):
                     reply = get_random_response(msg.guild.id, rude=True)
                     await msg.add_reaction("\N{PENSIVE FACE}")
                     await msg.channel.send(reply)
+                    self.contribution_delivered(msg.channel.id)
                     await send_tts_if_in_vc(self.bot, msg.author, reply)
                     return
 
@@ -635,10 +668,15 @@ class AI(Cog):
                     reply = get_random_response(msg.guild.id, rude=False)
                     await msg.add_reaction("\N{PINK HEART}")
                     await msg.channel.send(reply)
+                    self.contribution_delivered(msg.channel.id)
                     await send_tts_if_in_vc(self.bot, msg.author, reply)
                     return
 
             return await self.make_llm_request(await self.bot.get_context(msg))
+
+        channel_id = msg.channel.id
+        if channel_id in self.discretionary_in_flight:
+            return
 
         # Don't respond to any messages that are too short
         if len(msg.clean_content) < MIN_MESSAGE_LEN:
@@ -650,7 +688,7 @@ class AI(Cog):
 
         # Don't respond to messages that only contain tags
         # https://regex101.com/r/acF54R/3
-        if all(search(r"^<@&*\d+>$|@everyone|@here", word) for word in msg.content.split()):
+        if all(search(r"^<(?:@[!&]?|#)\d+>$|@everyone|@here", word) for word in msg.content.split()):
             return
 
         # Don't respond to messages that contain only a voted item (i.e. "python++")
@@ -673,15 +711,20 @@ class AI(Cog):
 
         cursor.close()
 
-        # Random chance to respond to any given message
-        if randint(1, REPLY_UPPER_LIMIT) <= self.reply_chance:
-            return await self.make_llm_request(await self.bot.get_context(msg), prompted=False)
+        chance = self.reply_chance.get(channel_id, 1)
+        if self.force_discretionary_channel != str(channel_id) and randint(1, REPLY_UPPER_LIMIT) > chance:
+            if not randint(0, chance):
+                self.reply_chance[channel_id] = min(REPLY_UPPER_LIMIT, chance + 1)
+            return
 
-        # Random chance to increase likelihood of responses in the future
-        if not randint(0, self.reply_chance):
-            self.reply_chance += 1
+        # Reserve before the first await. Prompts and other channels can still proceed.
+        self.discretionary_in_flight.add(channel_id)
+        try:
+            return await self.make_llm_request(await self.bot.get_context(msg), prompted=False, selection_chance=chance)
+        finally:
+            self.discretionary_in_flight.discard(channel_id)
 
-async def send_native_result(ctx, result, *, discord=None):
+async def send_native_result(ctx, result, *, discord=None, on_delivery=None):
     if discord:
         try:
             await discord.verify_sources()
@@ -697,16 +740,17 @@ async def send_native_result(ctx, result, *, discord=None):
             if error.status not in (400, 403):
                 raise
             await package_message(f"Image preview unavailable. [Image](<{result.url}>) · [Source](<{result.source}>)",
-                                  ctx, multi_send=True, suppress_embeds=True)
+                                  ctx, multi_send=True, suppress_embeds=True, on_delivery=on_delivery)
             return "source_link"
-        return
-
-    with BytesIO(result.data) as content:
-        file = File(content, filename=result.filename)
-        try:
-            await ctx.send(file=file)
-        finally:
-            file.close()
+    else:
+        with BytesIO(result.data) as content:
+            file = File(content, filename=result.filename)
+            try:
+                await ctx.send(file=file)
+            finally:
+                file.close()
+    if on_delivery:
+        on_delivery()
 
 
 def get_native_delivery_notice(native):
@@ -731,6 +775,9 @@ def get_agent_notice(session):
     uncertain = sorted({name for name, result in results if result.side_effect == "uncertain" or result.delivery_uncertain})
     native = session.native
     delivery_notice = get_native_delivery_notice(native)
+    if (session.invocation_mode == "discretionary" and session.status not in ("blank_response", "output_limit")
+            and not (confirmed or uncertain or delivery_notice)):
+        return ""
     if session.status == "blank_response" and delivery_notice:
         return delivery_notice
 

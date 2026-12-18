@@ -5,7 +5,7 @@ from datetime import datetime
 from math import isfinite
 from os import getenv
 from time import monotonic
-from typing import Optional, TYPE_CHECKING
+from typing import Callable, Optional, TYPE_CHECKING
 from uuid import uuid4
 
 from src.LLM.discord_access import DiscordInvocation
@@ -92,6 +92,7 @@ class AgentSession:
     memory: Optional["MemoryInvocation"] = None
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
     scheduled: Optional[ScheduledInvocation] = None
+    on_delivery: Optional[Callable] = field(default=None, repr=False)
     monitor_result: Optional["MonitorResult"] = field(init=False, default=None, repr=False)
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)
@@ -120,6 +121,15 @@ class AgentSession:
                 raise ValueError("Reasoning effort is unsupported by GPT-6 Luna")
             if self.verbosity not in VERBOSITY_LEVELS:
                 raise ValueError("Verbosity is unsupported by GPT-6 Luna")
+
+    @property
+    def invocation_mode(self):
+        if self.scheduled:
+            return "monitoring" if self.scheduled.monitoring is not None else "scheduled"
+        if (isinstance(self.discord, DiscordInvocation) and self.discord.prompted is False
+                and not self.discord.scheduled and not self.chat_completion):
+            return "discretionary"
+        return "prompted"
 
     @property
     def supports_model_settings(self):

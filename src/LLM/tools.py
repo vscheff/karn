@@ -77,12 +77,15 @@ class ToolExecution:
     stylization: Optional[dict] = None
     sdk: object = field(default=None, repr=False)
     retry_key: object = field(default=None, repr=False)
+    on_delivery: Optional[Callable] = field(default=None, repr=False)
 
     async def send(self, *args, **kwargs):
         self.result.delivery_uncertain = True
         await self.send_to_discord(*args, **kwargs)
         self.result.delivered = True
         self.result.delivery_uncertain = False
+        if self.on_delivery and not self.result.error:
+            self.on_delivery()
 
 
 @dataclass(frozen=True)
@@ -189,7 +192,7 @@ class ToolDispatcher:
         tool = self.tools.get(call.name)
         scope = self.session.discord
         send = partial(ctx.send, allowed_mentions=AllowedMentions.none()) if scope and scope.used else ctx.send
-        execution = ToolExecution(tool.name if tool else "unknown", send, sdk=self.sdk)
+        execution = ToolExecution(tool.name if tool else "unknown", send, sdk=self.sdk, on_delivery=self.session.on_delivery)
         self.session.tool_history.append(execution)
         result = execution.result
         started = monotonic()
@@ -200,6 +203,9 @@ class ToolDispatcher:
                 return result
             if tool.name == "monitor_result" and not standalone:
                 result.fail("INVALID_MONITOR_RESULT", "Use monitor_result alone after completing the check.")
+                return result
+            if tool.name == "remain_silent" and not standalone:
+                result.fail("SILENCE_MIXED_CALLS", "Use remain_silent alone.")
                 return result
             if tool.name == "stylize":
                 execution.stylization = {"outcome": "rejected", "api_called": False}
@@ -264,8 +270,8 @@ class ToolDispatcher:
 async def card(ctx, execution, query):
     count, error = await ctx.bot.get_cog("Query").send_cards(execution.send, query)
     if error:
-        await execution.send(error)
         execution.result.fail("CARD_LOOKUP_FAILED", "The card lookup did not return a match.")
+        await execution.send(error)
     else:
         execution.result.data = {"card_count": count}
 
@@ -439,6 +445,27 @@ async def configure_response(session, execution, reasoning_effort, verbosity, re
     session.last_config_request = session.request_count
     result.data = {"previous": previous, "current": updated, "changed": True}
     execution.configuration.update(result.data)
+
+
+def silence_properties(session, properties):
+    scope = session.discord
+    if (session.invocation_mode == "discretionary"
+            and (scope.user_id, scope.guild_id, scope.origin.id, scope.trigger_id) ==
+                (session.user_id, session.guild_id, session.channel_id, session.message_id)
+            and not any(item.result.delivered or item.result.delivery_uncertain or item.result.side_effect != "none"
+                        for item in session.tool_history)
+            and not (session.native and (session.native.deliveries or session.native.request_pending))):
+        return properties
+    return None
+
+
+async def remain_silent(session, execution, *, can_continue):
+    if silence_properties(session, {}) is None:
+        execution.result.fail("TOOL_UNAVAILABLE", "Silence requires a discretionary opportunity with no deliveries or changes.")
+
+
+SILENCE_TOOL = Tool("remain_silent", "Decline this opportunity to participate. Call alone, without a message or other actions.",
+                    {}, remain_silent, uses_session=True, available_properties=silence_properties)
 
 
 STYLIZE_TOOL = Tool(

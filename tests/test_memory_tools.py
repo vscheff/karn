@@ -372,6 +372,32 @@ class MemoryToolTests(PromptTestCase):
         for hidden in ("owner-only private", "foreign personal", "expired"):
             self.assertNotIn(hidden, str(request["input"]))
 
+    async def test_discretionary_recall_is_authorized_once_without_granting_memory_tools(self):
+        ctx = self.ctx
+        ctx.message.content = ctx.message.clean_content = "Telemetry widgets"
+        own = await self.record(ctx, "Telemetry widgets are my project.")
+        await self.record(self.dm_context("$memory add"), "Telemetry widgets private.", disclosure="private")
+        other = self.dm_context("$memory add", author=SimpleNamespace(id=22, bot=False, display_name="Other"))
+        await self.record(other, "Telemetry widgets foreign.")
+        original = self.store.rows.copy()
+        self.cog.auto_memory_settings = AutoMemorySettings()
+        self.sdk.responses.create.side_effect = [
+            response(call("save_memory", dumps(self.save_arguments("Unexpected change.")), "write"), response_id="first"),
+            response(call("remain_silent", "{}", "decline")),
+        ]
+        with patch.object(self.service, "context_search", wraps=self.service.context_search) as automatic:
+            await self.cog.make_llm_request(ctx, prompted=False)
+        automatic.assert_awaited_once()
+        first, last = [item.kwargs for item in self.sdk.responses.create.await_args_list]
+        self.assertEqual([entry["memory_id"] for entry in self.initial_memories(first)], [own])
+        self.assertEqual(loads(last["input"][0]["output"])["error"]["code"], "UNKNOWN_TOOL")
+        for request in (first, last):
+            names = {tool.get("name") for tool in request["tools"]}
+            self.assertTrue(names.isdisjoint(tool.name for tool in MEMORY_TOOLS))
+            self.assertIn("remain_silent", names)
+        self.assertEqual(self.store.rows, original)
+        ctx.send.assert_not_awaited()
+
     async def test_disclosure_change_before_injection_discards_the_retrieved_snapshot(self):
         ctx = self.ctx
         ctx.message.content = ctx.message.clean_content = "$prompt Telemetry"

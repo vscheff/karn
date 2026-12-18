@@ -292,7 +292,7 @@ class NativeInvocation:
                 if type(value) is int and value >= 0:
                     self.usage[f"{tool}_{name}"] += value
 
-    async def process_output(self, sdk, session, turn):
+    async def process_output(self, sdk, session, turn, *, allow_delivery=True):
         self.record_tool_usage(turn.tool_usage)
         output = turn.output
         deliveries_before = sum(status == "delivered" for status in self.deliveries.values())
@@ -318,12 +318,14 @@ class NativeInvocation:
                     self.errors["unrecognized_container"] += 1
             if tool == "web_search" and status == "completed" and self.settings.search_images:
                 self.record_search_images(getattr(item, "results", None) or [])
-            if tool == "image_generation" and key not in self.deliveries:
+            if allow_delivery and tool == "image_generation" and key not in self.deliveries:
                 if status == "completed":
                     await self.deliver_generated_image(key, getattr(item, "result", None), session)
                 else:
                     self.deliveries[key] = "generation_unavailable"
 
+        if not allow_delivery:
+            return "", False
         await self.deliver_container_files(sdk, session, output)
         reply, has_citations = render_response_text(output, self.artifact_names, self.deliveries,
                                                     self.citation_numbers, fallback=turn.text)

@@ -134,7 +134,7 @@ async def add_initial_memories(session, items, input_tokens, settings):
     state = session.memory
     metrics = state.automatic
     metrics.update(mode="skipped", selected=0, tokens=0)
-    if not settings.enabled or not available(session):
+    if not settings.enabled or not available(session, automatic=True):
         metrics["reason"] = "disabled" if not settings.enabled else "unavailable"
         return items, input_tokens
     guidance_tokens = get_token_len({"content": AUTO_MEMORY_MSG})

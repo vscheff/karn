@@ -38,9 +38,11 @@ class MemoryInvocation:
                 "outcomes": dict(self.outcomes), "embeddings": self.embedding_usage.summary(), "automatic": self.automatic}
 
 
-def available(session):
+def available(session, *, automatic=False):
     scope = session.discord
-    return bool(session.memory and scope and scope.prompted and not session.chat_completion
+    return bool(session.memory and scope and not session.chat_completion
+                and (scope.prompted or (automatic and session.invocation_mode == "discretionary"
+                                        and scope.guild_id is not None and not scope.author_is_bot))
                 and scope.origin.type in MESSAGE_TYPES | {ChannelType.private}
                 and (scope.user_id, scope.guild_id, scope.origin.id, scope.trigger_id) ==
                     (session.user_id, session.guild_id, session.channel_id, session.message_id)

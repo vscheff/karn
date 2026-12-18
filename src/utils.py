@@ -150,7 +150,7 @@ def make_guild_dir(guild_id):
     if not os.path.isdir(filepath):
         os.makedirs(filepath)
 
-async def package_message(obj, ctx, multi_send=False, *, suppress_embeds=False, allowed_mentions=None):
+async def package_message(obj, ctx, multi_send=False, *, suppress_embeds=False, allowed_mentions=None, on_delivery=None):
     if isinstance(obj, (int, float)):
         obj = str(obj)
     elif isinstance(obj, (list, set, tuple)):
@@ -161,8 +161,14 @@ async def package_message(obj, ctx, multi_send=False, *, suppress_embeds=False, 
     send_options = {"suppress_embeds": True} if suppress_embeds else {}
     if allowed_mentions is not None:
         send_options["allowed_mentions"] = allowed_mentions
+
+    async def send(*args, **kwargs):
+        await ctx.send(*args, **kwargs, **send_options)
+        if on_delivery:
+            on_delivery()
+
     if len(obj) <= MAX_MSG_LEN:
-        await ctx.send(obj, **send_options)
+        await send(obj)
 
         return
 
@@ -206,7 +212,7 @@ async def package_message(obj, ctx, multi_send=False, *, suppress_embeds=False, 
                 # Keep the entire link and the character at a hard split.
                 next_index = end_index + (obj[end_index:end_index + 1] == '\n')
 
-            await ctx.send(obj[i:end_index], **send_options)
+            await send(obj[i:end_index])
             i = next_index
 
         return
@@ -217,7 +223,7 @@ async def package_message(obj, ctx, multi_send=False, *, suppress_embeds=False, 
         with open(filepath, 'w', encoding='utf8') as msg_file:
             msg_file.write(obj)
 
-        await ctx.send(file=discord.File(filepath), **send_options)
+        await send(file=discord.File(filepath))
     finally:
         filepath.unlink(missing_ok=True)
 

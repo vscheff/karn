@@ -1,4 +1,5 @@
 from asyncio import CancelledError, TimeoutError, timeout, wait_for
+from contextlib import nullcontext
 from logging import getLogger, INFO, WARNING
 from time import monotonic
 
@@ -74,6 +75,7 @@ class Agent:
             return
 
         discord = session.discord
+        discretionary = session.invocation_mode == "discretionary"
         dispatcher = ToolDispatcher(session, self.client.sdk)
         terminal = session.terminal
         if terminal:
@@ -86,7 +88,7 @@ class Agent:
             if session.request_count >= session.limits.max_requests:
                 raise BudgetExceeded("llm_requests")
 
-            async with ctx.typing():
+            async with nullcontext() if discretionary else ctx.typing():
                 if discord:
                     await discord.verify_sources()
                     if discord.pending_interpreter_files:
@@ -105,9 +107,11 @@ class Agent:
 
             if discord:
                 await discord.verify_sources()
+            silence = next((call for call in turn.calls if call.name == "remain_silent"), None) if discretionary else None
             rendered_text = ""
             if session.native:
-                rendered_text, substantive = await session.native.process_output(self.client.sdk, session, turn)
+                rendered_text, substantive = await session.native.process_output(self.client.sdk, session, turn,
+                                                                                 allow_delivery=silence is None)
                 if turn.status == "output_limit" or (turn.status == "completed" and (not turn.calls or substantive)):
                     session.reply = self.merge_text(session.reply, rendered_text)
 
@@ -131,6 +135,18 @@ class Agent:
                 session.status, session.detail = "api_error", "invalid_tool_call_ids"
                 return
             seen_call_ids.update(call_ids)
+
+            # Check for a conflicting batch before any sibling tool can post or change state.
+            if silence:
+                if len(session.tool_history) >= session.limits.max_tool_calls:
+                    raise BudgetExceeded("tool_calls")
+                result = await dispatcher.execute(ctx, silence, can_continue=False, standalone=len(turn.calls) == 1)
+                session.reply = ""
+                if result.success:
+                    session.status, session.detail = "completed", "remain_silent"
+                else:
+                    session.status, session.detail = "invalid_silence", result.error["code"]
+                return
 
             results = []
             # Continuation needs space for every tool result in this response and one more model request.
@@ -217,7 +233,7 @@ class Agent:
         logger.log(level, "Agent %s origin=%s task=%s user=%s guild=%s channel=%s message=%s model=%s api=%s status=%s detail=%s "
                           "seconds=%.3f requests=%d tool_calls=%d tool_executions=%d input_tokens=%d output_tokens=%d "
                           "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s native=%s "
-                          "discord=%s terminal=%s memory=%s active_seconds=%.3f confirmation_wait=%.3f",
+                          "discord=%s terminal=%s memory=%s active_seconds=%.3f confirmation_wait=%.3f mode=%s",
                    session.invocation_id, "scheduled" if session.scheduled else "conversation",
                    session.scheduled.task_id if session.scheduled else None,
                    session.user_id, session.guild_id, session.channel_id, session.message_id,
@@ -228,4 +244,5 @@ class Agent:
                    session.verbosity, tools, session.native.summary() if session.native else None,
                    session.discord.summary() if session.discord else None,
                    session.terminal.summary() if session.terminal else None,
-                   session.memory.summary() if session.memory else None, session.active_seconds, session.confirmation_wait)
+                   session.memory.summary() if session.memory else None, session.active_seconds, session.confirmation_wait,
+                   session.invocation_mode)

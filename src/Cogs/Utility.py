@@ -1,12 +1,13 @@
 # Cog that holds all commands related to server/bot utility
 
-from discord.ext.commands import Bot, Cog, command, errors, has_permissions, hybrid_command
+from discord.ext.commands import Bot, Cog, check, command, errors, has_permissions, hybrid_command
 from datetime import datetime, timedelta
 import discord
 import os
 from pathlib import Path
 import qrcode
 from random import choice
+from typing import Union
 
 from src.calculator import calculator, CONST, FUNCS
 from src.count_project_lines import count_project_lines
@@ -17,6 +18,32 @@ from src.utils import get_flags, get_id_from_mention, is_slash_command, package_
 
 # Filename/path for temporary storage of QR image
 QR_FILEPATH = f"{TEMP_DIR}/temp_qr.png"
+
+CHANNEL_UNAVAILABLE = "I couldn't find that channel. Mention a channel you can view in this server or enter its ID."
+CHANNEL_TYPES = {discord.ChannelType.private: "Direct Message",
+                 discord.ChannelType.group: "Group DM",
+                 discord.ChannelType.news: "Announcement",
+                 discord.ChannelType.news_thread: "Announcement Thread",
+                 discord.ChannelType.stage_voice: "Stage"}
+
+
+def can_view_channel(ctx, channel):
+    if ctx.guild is None:
+        return channel is ctx.channel
+    if getattr(channel, "guild", None) != ctx.guild:
+        return False
+
+    try:
+        permissions = channel.permissions_for(ctx.author)
+    except discord.ClientException:  # The thread's parent isn't cached.
+        return False
+    if not permissions.view_channel:
+        return False
+
+    # Thread permissions reflect the parent, so verify membership for other private threads.
+    if channel.type == discord.ChannelType.private_thread and channel.id != ctx.channel.id:
+        return permissions.manage_threads or discord.utils.get(channel.members, id=ctx.author.id) is not None
+    return True
 
 
 class Utility(Cog):
@@ -54,6 +81,45 @@ class Utility(Cog):
                     brief="Returns \"pong\" if the bot is online.")
     async def ping(self, ctx):
         await ctx.send(f"pong (*{self.bot.latency * 1000:.0f}ms*)")
+
+    # Reject prefix arguments in DMs before discord.py searches every guild's channel cache.
+    @hybrid_command(help=hlp.CHANNEL_FULL, extras={"public_help": True},
+                    brief="Shows details about this channel or another channel you can view")
+    @discord.app_commands.describe(channel="Channel or thread to look up (defaults to this channel)")
+    @check(lambda ctx: ctx.guild is not None or len(ctx.message.content.split(maxsplit=1)) <= 1)
+    async def channel(self, ctx, *, channel: Union[discord.abc.GuildChannel, discord.Thread] = None):
+        channel = channel or ctx.channel
+        if not can_view_channel(ctx, channel):
+            return await ctx.send(CHANNEL_UNAVAILABLE)
+
+        lines = []
+        if name := getattr(channel, "name", None):
+            lines.append(f"**Name** {discord.utils.escape_markdown(name)}")
+        lines.append(f"**Channel ID** `{channel.id}`")
+        if kind := getattr(channel, "type", None):
+            lines.append(f"**Type** {CHANNEL_TYPES.get(kind, kind.name.replace('_', ' ').title())}")
+        parent = getattr(channel, "parent", None)
+        if parent and can_view_channel(ctx, parent):
+            lines.append(f"**Parent Channel** {discord.utils.escape_markdown(parent.name)} (`{parent.id}`)")
+        category = getattr(parent or channel, "category", None)
+        if category and can_view_channel(ctx, category):
+            lines.append(f"**Category** {discord.utils.escape_markdown(category.name)}")
+        if ctx.guild:
+            lines.append(f"**Guild ID** `{ctx.guild.id}`")
+        if created := getattr(channel, "created_at", None):
+            lines.append(f"**Created** {discord.utils.format_dt(created, 'D')}")
+
+        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
+
+    @channel.error
+    async def channel_error(self, ctx, error):
+        if ctx.guild is None and isinstance(error, errors.CheckFailure):
+            await ctx.send("In DMs, use `$channel` or `/channel` without an argument.")
+        elif isinstance(getattr(error, "original", error), (errors.BadUnionArgument, discord.app_commands.TransformerError)):
+            await ctx.send(CHANNEL_UNAVAILABLE)
+        else:
+            return
+        error.handled = True
 
     # $calc command used for calculating the result of mathematical expressions
     # param args - all user input following the command name

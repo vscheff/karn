@@ -47,6 +47,13 @@ This command has the following flags:
 
 This command features pipeline support.'''
 
+CHANNEL_FULL = \
+'''Shows the current channel's name, ID, type, category, server ID and creation date when available. Threads also show their parent channel.
+
+Use `$channel` or `/channel` on its own, including in DMs.
+In a server, mention a channel you can view, enter its ID or select it with `/channel`.
+Try `$channel #general` or `$channel 123456789012345678`.'''
+
 CHOICE_FULL = \
 '''Returns one chosen item from a given list. The list can be of any size, with each item separated by a comma.
 Example: `$choice Captain Kirk, Captain Picard, Admiral Adama`
