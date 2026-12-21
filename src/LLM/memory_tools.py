@@ -41,7 +41,7 @@ class MemoryInvocation:
 def available(session, *, automatic=False):
     scope = session.discord
     return bool(session.memory and scope and not session.chat_completion
-                and (scope.prompted or (automatic and session.invocation_mode == "discretionary"
+                and (scope.prompted or (automatic and session.unsolicited
                                         and scope.guild_id is not None and not scope.author_is_bot))
                 and scope.origin.type in MESSAGE_TYPES | {ChannelType.private}
                 and (scope.user_id, scope.guild_id, scope.origin.id, scope.trigger_id) ==

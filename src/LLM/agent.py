@@ -8,7 +8,7 @@ from openai import APIError
 from src.LLM.context import get_output_token_limit
 from src.LLM.discord_access import DiscordReadError
 from src.LLM.stylize import finish_stylization
-from src.LLM.tools import ToolDispatcher
+from src.LLM.tools import SILENT_DECISIONS, ToolDispatcher
 
 
 # discord.py configures this logging hierarchy when the bot starts.
@@ -75,7 +75,7 @@ class Agent:
             return
 
         discord = session.discord
-        discretionary = session.invocation_mode == "discretionary"
+        unsolicited = session.unsolicited
         dispatcher = ToolDispatcher(session, self.client.sdk)
         terminal = session.terminal
         if terminal:
@@ -88,7 +88,7 @@ class Agent:
             if session.request_count >= session.limits.max_requests:
                 raise BudgetExceeded("llm_requests")
 
-            async with nullcontext() if discretionary else ctx.typing():
+            async with nullcontext() if unsolicited else ctx.typing():
                 if discord:
                     await discord.verify_sources()
                     if discord.pending_interpreter_files:
@@ -107,7 +107,7 @@ class Agent:
 
             if discord:
                 await discord.verify_sources()
-            silence = next((call for call in turn.calls if call.name == "remain_silent"), None) if discretionary else None
+            silence = next((call for call in turn.calls if call.name in SILENT_DECISIONS), None) if unsolicited else None
             rendered_text = ""
             if session.native:
                 rendered_text, substantive = await session.native.process_output(self.client.sdk, session, turn,
@@ -143,7 +143,7 @@ class Agent:
                 result = await dispatcher.execute(ctx, silence, can_continue=False, standalone=len(turn.calls) == 1)
                 session.reply = ""
                 if result.success:
-                    session.status, session.detail = "completed", "remain_silent"
+                    session.status, session.detail = "completed", silence.name
                 else:
                     session.status, session.detail = "invalid_silence", result.error["code"]
                 return

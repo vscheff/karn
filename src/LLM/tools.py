@@ -204,8 +204,8 @@ class ToolDispatcher:
             if tool.name == "monitor_result" and not standalone:
                 result.fail("INVALID_MONITOR_RESULT", "Use monitor_result alone after completing the check.")
                 return result
-            if tool.name == "remain_silent" and not standalone:
-                result.fail("SILENCE_MIXED_CALLS", "Use remain_silent alone.")
+            if tool.name in SILENT_DECISIONS and not standalone:
+                result.fail("SILENCE_MIXED_CALLS", f"Use {tool.name} alone.")
                 return result
             if tool.name == "stylize":
                 execution.stylization = {"outcome": "rejected", "api_called": False}
@@ -447,9 +447,12 @@ async def configure_response(session, execution, reasoning_effort, verbosity, re
     execution.configuration.update(result.data)
 
 
+SILENT_DECISIONS = ("remain_silent", "disengage")
+
+
 def silence_properties(session, properties):
     scope = session.discord
-    if (session.invocation_mode == "discretionary"
+    if (session.unsolicited
             and (scope.user_id, scope.guild_id, scope.origin.id, scope.trigger_id) ==
                 (session.user_id, session.guild_id, session.channel_id, session.message_id)
             and not any(item.result.delivered or item.result.delivery_uncertain or item.result.side_effect != "none"
@@ -459,13 +462,22 @@ def silence_properties(session, properties):
     return None
 
 
-async def remain_silent(session, execution, *, can_continue):
-    if silence_properties(session, {}) is None:
-        execution.result.fail("TOOL_UNAVAILABLE", "Silence requires a discretionary opportunity with no deliveries or changes.")
+def disengage_properties(session, properties):
+    if session.invocation_mode == "engaged":
+        return silence_properties(session, properties)
+
+
+async def silent_decision(session, execution, *, can_continue):
+    check = disengage_properties if execution.name == "disengage" else silence_properties
+    if check(session, {}) is None:
+        execution.result.fail("TOOL_UNAVAILABLE", "This decision is unavailable in this mode or after deliveries or changes.")
 
 
 SILENCE_TOOL = Tool("remain_silent", "Decline this opportunity to participate. Call alone, without a message or other actions.",
-                    {}, remain_silent, uses_session=True, available_properties=silence_properties)
+                    {}, silent_decision, uses_session=True, available_properties=silence_properties)
+
+DISENGAGE_TOOL = Tool("disengage", "End your active participation here without replying. Call alone, without other actions.",
+                      {}, silent_decision, uses_session=True, available_properties=disengage_properties)
 
 
 STYLIZE_TOOL = Tool(

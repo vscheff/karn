@@ -1,4 +1,6 @@
 from asyncio import CancelledError, Lock, TimeoutError, sleep, wait_for
+from collections import OrderedDict
+from dataclasses import dataclass
 from discord import AllowedMentions, ChannelType, ClientException, Embed, File, HTTPException, Interaction, Message
 from discord.app_commands import ContextMenu
 from discord.ext.tasks import loop
@@ -7,6 +9,7 @@ from discord.utils import DEFAULT_FILE_SIZE_LIMIT_BYTES
 from functools import partial
 from io import BytesIO
 from logging import getLogger
+from math import isfinite
 from mysql.connector.errorcode import ER_DATA_TOO_LONG
 from mysql.connector.errors import DataError
 from os import getenv, name as os_name
@@ -14,6 +17,7 @@ from random import choice, randint
 from re import IGNORECASE, match, search, sub
 from requests import post
 from socket import SO_REUSEADDR, SOL_SOCKET, socket
+from time import monotonic
 
 
 # Local dependencies
@@ -34,7 +38,7 @@ from src.LLM.scheduled_task_tools import TASK_TOOLS
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
 from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation
-from src.LLM.tools import SILENCE_TOOL, TOOLS
+from src.LLM.tools import DISENGAGE_TOOL, SILENCE_TOOL, SILENT_DECISIONS, TOOLS
 from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SOCKET_PORT, SOCKET_TIMEOUT, SUPPORTED_SPEEDS, \
                       SUPPORTED_VOICES, get_cursor, get_flags, get_id_from_mention, get_json_from_socket, \
                       is_slash_command, package_message, run_blocking, send_tts_if_in_vc, smart_typing, text_to_speech
@@ -63,6 +67,11 @@ ERROR_MESSAGE = "An error occured while trying to generate your message. Please 
 MAX_CHANNEL_CONTEXT_CHARS = 4096                        # Genesis.content in setup/discord.sql
 CONTEXT_TOO_LONG = "Input genesis message is too long. Context was not set."
 
+@dataclass(frozen=True)
+class Engagement:
+    expires_at: float
+
+
 class AI(Cog):
 
     # param          bot - our client
@@ -74,6 +83,11 @@ class AI(Cog):
         self.memory_service = memory_service
         self.reply_chance = {}
         self.discretionary_in_flight = set()
+        self.pending_engaged = {}
+        self.engagements = OrderedDict()
+        self.engagement_seconds = float(getenv("AGENT_ENGAGEMENT_SECONDS") or 180)
+        if not isfinite(self.engagement_seconds) or self.engagement_seconds < 0:
+            raise ValueError("AGENT_ENGAGEMENT_SECONDS must be finite and nonnegative")
         self.force_discretionary_channel = getenv("AGENT_FORCE_DISCRETIONARY_CHANNEL_ID")
         self.agent = Agent(OpenAIClient())
         self.agent_limits = AgentLimits.from_env()
@@ -333,20 +347,40 @@ class AI(Cog):
     async def prompt(self, ctx, *, inp_prompt: str=None):
         await self.make_llm_request(ctx, inp_prompt=inp_prompt if is_slash_command(ctx) else None)
 
+    def active_engagement(self, channel_id, now):
+        # Every refresh moves to the end, so expired windows form a prefix even for idle channels.
+        while self.engagements and next(iter(self.engagements.values())).expires_at <= now:
+            self.engagements.popitem(last=False)
+        return self.engagements.get(channel_id)
+
     def contribution_delivered(self, channel_id):
         self.reply_chance.pop(channel_id, None)
+        if not self.engagement_seconds:
+            return "disabled"
+        now = monotonic()
+        previous = self.active_engagement(channel_id, now)
+        self.engagements[channel_id] = Engagement(now + self.engagement_seconds)
+        self.engagements.move_to_end(channel_id)
+        return "refreshed" if previous else "established"
 
-    async def make_llm_request(self, ctx, *, inp_prompt=None, prompted=True, selection_chance=None):
+    async def make_llm_request(self, ctx, *, inp_prompt=None, prompted=True, selection_chance=None, engagement=None):
         trigger = ctx.message
         if trigger.author.bot and self.check_skip(ctx):
             return
 
+        channel_id = trigger.channel.id
+        now = monotonic()
+        active = self.active_engagement(channel_id, now)
+        remaining = max(0, active.expires_at - now) if active else 0
+        outcome = "preserved" if active else "inactive"
         delivered = False
 
         def on_delivery():
-            nonlocal delivered
+            nonlocal delivered, outcome
+            transition = self.contribution_delivered(channel_id)
+            if not delivered:
+                outcome = transition
             delivered = True
-            self.contribution_delivered(trigger.channel.id)
 
         # Only explicit prompts can select API modes or load a prompt file.
         flags = {}
@@ -386,6 +420,8 @@ class AI(Cog):
             tools += (TERMINAL_TOOL,)
         if not prompted and not chat_completion:
             tools += (SILENCE_TOOL,)
+            if engagement:
+                tools += (DISENGAGE_TOOL,)
         memory = None
         if self.memory_service and not chat_completion and (prompted or (discord.guild_id is not None and not discord.author_is_bot)):
             memory = MemoryInvocation(self.memory_service)
@@ -397,7 +433,7 @@ class AI(Cog):
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
                                limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery, terminal=terminal,
-                               memory=memory, on_delivery=on_delivery)
+                               memory=memory, on_delivery=on_delivery, engaged=engagement is not None)
 
         channel_context = []
 
@@ -416,21 +452,35 @@ class AI(Cog):
             return items, tokens
 
         error = None
+        decision = None
+        stale = False
         try:
             await self.agent.run(session, ctx, initial_context)
+            if session.status == "completed" and session.detail in SILENT_DECISIONS:
+                decision = session.detail
+                if decision == "disengage":
+                    # Compare window identity, even when two deliveries share a clock tick.
+                    current = self.active_engagement(channel_id, monotonic())
+                    stale = current is None or current is not engagement
+                    if not stale:
+                        del self.engagements[channel_id]
+                        outcome = "terminated"
+                return
             await self.deliver_reply(ctx, session, channel_context, file_context)
         except (CancelledError, Exception) as exc:
             error = type(exc).__name__
             raise
         finally:
-            decision = "participate" if delivered or session.reply.strip() else "none"
-            if session.detail == "remain_silent":
-                decision = "remain_silent"
-            forced = not prompted and self.force_discretionary_channel == str(session.channel_id)
+            if decision is None:
+                decision = "participate" if delivered or session.reply.strip() else "none"
+            if outcome == "preserved" and not self.active_engagement(channel_id, monotonic()):
+                outcome = "expired"
+            forced = session.invocation_mode == "discretionary" and self.force_discretionary_channel == str(channel_id)
             getLogger("discord.karn.agent").info(
-                "Agent %s mode=%s channel=%s selection_chance=%s forced=%s decision=%s delivered=%s reset=%s error=%s",
-                session.invocation_id, session.invocation_mode, session.channel_id, selection_chance, forced, decision,
-                delivered, delivered, error)
+                "Agent %s mode=%s channel=%s selection_chance=%s forced=%s decision=%s delivered=%s reset=%s error=%s "
+                "engagement_active=%s engagement_seconds=%g remaining_seconds=%.3f probability_bypassed=%s engagement=%s stale=%s",
+                session.invocation_id, session.invocation_mode, channel_id, selection_chance, forced, decision,
+                delivered, delivered, error, bool(active), self.engagement_seconds, remaining, forced or session.engaged, outcome, stale)
         if session.reply_source and delivered:
             getLogger("discord.karn.agent").info("Agent %s final reply delivered source=%s", session.invocation_id, session.reply_source)
 
@@ -438,8 +488,6 @@ class AI(Cog):
         trigger, discord = ctx.message, session.discord
         if session.status == "context_missing":
             return await ctx.send("Input file not found. Use `$ls` to view available input files.")
-        if session.detail == "remain_silent":
-            return
         reply = session.reply if file_context else unwrap_discord_reply(session.reply, trigger, session.user_id)
         on_delivery = session.on_delivery if reply.strip() else None
         delivery_notice = get_native_delivery_notice(session.native)
@@ -635,6 +683,15 @@ class AI(Cog):
         finally:
             cursor.close()
 
+    def unsolicited_enabled(self, msg):
+        cursor = get_cursor(self.conn)
+        try:
+            cursor.execute("SELECT respond FROM Users WHERE user_id = %s", [msg.author.id])
+            result = cursor.fetchall()
+            return (not result or result[0][0]) and self.channel_unprompted_replies_enabled(cursor, msg.channel.id)
+        finally:
+            cursor.close()
+
     # Called to read through server messages and feed them into the $prompt command if necessary
     async def send_reply(self, msg):
         if msg.guild is None and msg.channel.type == ChannelType.private and not msg.author.bot:
@@ -675,16 +732,12 @@ class AI(Cog):
             return await self.make_llm_request(await self.bot.get_context(msg))
 
         channel_id = msg.channel.id
-        if channel_id in self.discretionary_in_flight:
-            return
-
-        # Don't respond to any messages that are too short
-        if len(msg.clean_content) < MIN_MESSAGE_LEN:
-            return
-
-        # Don't respond to messages that are only one word
-        if len(msg.clean_content.split()) <= 1:
-            return
+        engagement = self.active_engagement(channel_id, monotonic())
+        if not engagement:
+            if channel_id in self.discretionary_in_flight:
+                return
+            if len(msg.clean_content) < MIN_MESSAGE_LEN or len(msg.clean_content.split()) <= 1:
+                return
 
         # Don't respond to messages that only contain tags
         # https://regex101.com/r/acF54R/3
@@ -696,32 +749,38 @@ class AI(Cog):
         if search(r"\A(?:\([\w\s']+\)|[\w']+)(?:--|\+\+)", msg.content):
             return
 
-        cursor = get_cursor(self.conn)
-
-        # Ignore users that don't want unprompted responses
-        cursor.execute("SELECT respond FROM Users WHERE user_id = %s", [msg.author.id])
-        if (result := cursor.fetchall()) and not result[0][0]:
-            cursor.close()
+        if not self.unsolicited_enabled(msg):
             return
 
-        # Ignore channels that don't want unprompted responses
-        if not self.channel_unprompted_replies_enabled(cursor, msg.channel.id):
-            cursor.close()
+        if channel_id in self.discretionary_in_flight:
+            # Keep the latest eligible follow-up. Earlier messages remain in authorized history.
+            self.pending_engaged[channel_id] = (msg, engagement)
             return
 
-        cursor.close()
-
-        chance = self.reply_chance.get(channel_id, 1)
-        if self.force_discretionary_channel != str(channel_id) and randint(1, REPLY_UPPER_LIMIT) > chance:
-            if not randint(0, chance):
-                self.reply_chance[channel_id] = min(REPLY_UPPER_LIMIT, chance + 1)
-            return
+        if not engagement:
+            chance = self.reply_chance.get(channel_id, 1)
+            if self.force_discretionary_channel != str(channel_id) and randint(1, REPLY_UPPER_LIMIT) > chance:
+                if not randint(0, chance):
+                    self.reply_chance[channel_id] = min(REPLY_UPPER_LIMIT, chance + 1)
+                return
 
         # Reserve before the first await. Prompts and other channels can still proceed.
         self.discretionary_in_flight.add(channel_id)
         try:
-            return await self.make_llm_request(await self.bot.get_context(msg), prompted=False, selection_chance=chance)
+            while True:
+                ctx = await self.bot.get_context(msg)
+                if engagement:
+                    await self.make_llm_request(ctx, prompted=False, engagement=engagement)
+                else:
+                    await self.make_llm_request(ctx, prompted=False, selection_chance=chance)
+                pending = self.pending_engaged.pop(channel_id, None)
+                if not pending:
+                    break
+                msg, engagement = pending
+                if not self.unsolicited_enabled(msg):
+                    break
         finally:
+            self.pending_engaged.pop(channel_id, None)
             self.discretionary_in_flight.discard(channel_id)
 
 async def send_native_result(ctx, result, *, discord=None, on_delivery=None):
@@ -775,7 +834,7 @@ def get_agent_notice(session):
     uncertain = sorted({name for name, result in results if result.side_effect == "uncertain" or result.delivery_uncertain})
     native = session.native
     delivery_notice = get_native_delivery_notice(native)
-    if (session.invocation_mode == "discretionary" and session.status not in ("blank_response", "output_limit")
+    if (session.unsolicited and session.status not in ("blank_response", "output_limit")
             and not (confirmed or uncertain or delivery_notice)):
         return ""
     if session.status == "blank_response" and delivery_notice:

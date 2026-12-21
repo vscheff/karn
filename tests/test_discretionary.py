@@ -9,10 +9,10 @@ from unittest.mock import AsyncMock, Mock, call as mock_call, patch
 
 from discord import ChannelType
 
-from src.LLM.context import DISCRETIONARY_MSG, REQUEST_SCOPE_MSG
+from src.LLM.context import DISCRETIONARY_MSG, ENGAGED_MSG, REQUEST_SCOPE_MSG
 from src.LLM.discord_access import DiscordInvocation
 from src.LLM.session import AgentLimits, AgentSession, ScheduledInvocation
-from src.LLM.tools import SILENCE_TOOL, Tool, ToolCall, ToolDispatcher
+from src.LLM.tools import DISENGAGE_TOOL, SILENCE_TOOL, Tool, ToolCall, ToolDispatcher
 from tests.test_ai_cog import PromptTestCase
 from tests.test_llm_agent import call, completion, response, typing
 from tests.test_native_tools import generated, png, search_call
@@ -29,6 +29,8 @@ class ParticipationTests(PromptTestCase):
     def setUp(self):
         super().setUp()
         self.cog.force_discretionary_channel = None
+        # Keep repeat deliveries in these probability tests on the ordinary discretionary path.
+        self.cog.engagement_seconds = 0
         self.ctx.message.content = self.ctx.message.clean_content = "An ordinary conversation"
         self.ctx.typing = Mock(side_effect=typing)
         self.bot.get_context = AsyncMock(return_value=self.ctx)
@@ -208,10 +210,11 @@ class ParticipationTests(PromptTestCase):
         monitor = ScheduledInvocation(2, "Run a monitor.", self.ctx.message.created_at, self.ctx.message.created_at, monitoring={})
         for options in (dict(discord=scope), dict(discord=scope, chat_completion=True), dict(scheduled=scheduled),
                         dict(scheduled=monitor), dict()):
-            session = AgentSession(11, 21, 31, 41, "gpt-6-luna", tools=(SILENCE_TOOL,), **options)
-            self.assertIsNone(SILENCE_TOOL.definition(session))
-            denied = await ToolDispatcher(session).execute(self.ctx, ToolCall("test", "remain_silent", "{}"), can_continue=False)
-            self.assertEqual(denied.error["code"], "TOOL_UNAVAILABLE")
+            session = AgentSession(11, 21, 31, 41, "gpt-6-luna", tools=(SILENCE_TOOL, DISENGAGE_TOOL), engaged=True, **options)
+            for tool in session.tools:
+                self.assertIsNone(tool.definition(session))
+                denied = await ToolDispatcher(session).execute(self.ctx, ToolCall("test", tool.name, "{}"), can_continue=False)
+                self.assertEqual(denied.error["code"], "TOOL_UNAVAILABLE")
         scope.prompted = False
         forged = AgentSession(13, 21, 31, 41, "gpt-6-luna", tools=(SILENCE_TOOL,), discord=scope)
         self.assertIsNone(SILENCE_TOOL.definition(forged))
@@ -434,10 +437,12 @@ class ScheduledParticipationTests(TaskConversation, ScheduledFixture):
             await self.runner.execute(monitor)
         self.assertEqual(self.channel.send.await_count, 2)
         self.assertEqual(self.conversation.reply_chance, {31: 9})
+        self.assertFalse(self.conversation.engagements)
         for mode in ("scheduled", "monitoring"):
             self.assertIn("mode=" + mode, str(logs.output))
         for index, request in enumerate(self.sdk.responses.create.await_args_list):
-            self.assertNotIn("remain_silent", {tool.get("name") for tool in request.kwargs["tools"]})
+            self.assertTrue({"remain_silent", "disengage"}.isdisjoint(tool.get("name") for tool in request.kwargs["tools"]))
             self.assertNotIn(DISCRETIONARY_MSG, request.kwargs["instructions"])
+            self.assertNotIn(ENGAGED_MSG, request.kwargs["instructions"])
             if index % 2:
                 self.assertEqual(loads(request.kwargs["input"][0]["output"])["error"]["code"], "UNKNOWN_TOOL")

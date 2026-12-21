@@ -93,6 +93,7 @@ class AgentSession:
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
     scheduled: Optional[ScheduledInvocation] = None
     on_delivery: Optional[Callable] = field(default=None, repr=False)
+    engaged: bool = False
     monitor_result: Optional["MonitorResult"] = field(init=False, default=None, repr=False)
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)
@@ -128,8 +129,12 @@ class AgentSession:
             return "monitoring" if self.scheduled.monitoring is not None else "scheduled"
         if (isinstance(self.discord, DiscordInvocation) and self.discord.prompted is False
                 and not self.discord.scheduled and not self.chat_completion):
-            return "discretionary"
+            return "engaged" if self.engaged else "discretionary"
         return "prompted"
+
+    @property
+    def unsolicited(self):
+        return self.invocation_mode in ("discretionary", "engaged")
 
     @property
     def supports_model_settings(self):

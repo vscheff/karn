@@ -398,6 +398,41 @@ class MemoryToolTests(PromptTestCase):
         self.assertEqual(self.store.rows, original)
         ctx.send.assert_not_awaited()
 
+    async def test_engagement_follows_the_current_speaker_without_inheriting_memory_or_authority(self):
+        ctx = self.ctx
+        ctx.message.content = ctx.message.clean_content = "$prompt Explain telemetry widgets."
+        # Same display name, different authenticated authors and personal memories.
+        other = SimpleNamespace(id=22, bot=False, display_name=self.author.display_name)
+        follow = self.context_for(self.message(other, "Telemetry widgets?", message_id=42))
+        previous = await self.record(ctx, "Telemetry widgets use the first speaker's database.")
+        current = await self.record(follow, "Telemetry widgets use the second speaker's dashboard.")
+        original = self.store.rows.copy()
+        self.cog.auto_memory_settings = AutoMemorySettings()
+        self.sdk.responses.create.side_effect = [
+            response(text="Here is an overview."),
+            response(call("save_memory", dumps(self.save_arguments("Do not save.")), "write"),
+                     call("execute_command", "{}", "terminal"), call("list_tasks", "{}", "tasks"), response_id="second"),
+            response(call("remain_silent", "{}", "decline")),
+        ]
+        with patch.object(self.bot, "get_context", new=AsyncMock(return_value=follow)), \
+                patch("src.Cogs.AI.send_tts_if_in_vc"), patch("src.Cogs.AI.randint") as roll:
+            await self.prompt()
+            await self.cog.send_reply(follow.message)
+        roll.assert_not_called()
+        first, second, last = [item.kwargs for item in self.sdk.responses.create.await_args_list]
+        self.assertEqual([entry["memory_id"] for entry in self.initial_memories(first)], [previous])
+        self.assertEqual([entry["memory_id"] for entry in self.initial_memories(second)], [current])
+        self.assertNotIn("previous_response_id", second)
+        self.assertIn("save_memory", {tool.get("name") for tool in first["tools"]})
+        for request in (second, last):
+            names = {tool.get("name") for tool in request["tools"]}
+            self.assertTrue({"remain_silent", "disengage"} <= names)
+            self.assertTrue(names.isdisjoint(tool.name for tool in MEMORY_TOOLS))
+            self.assertTrue(names.isdisjoint({"execute_command", "list_tasks", "list_reminders", "get_message_history"}))
+        self.assertEqual([loads(item["output"])["error"]["code"] for item in last["input"]], ["UNKNOWN_TOOL"] * 3)
+        self.assertEqual(self.store.rows, original)
+        follow.send.assert_not_awaited()
+
     async def test_disclosure_change_before_injection_discards_the_retrieved_snapshot(self):
         ctx = self.ctx
         ctx.message.content = ctx.message.clean_content = "$prompt Telemetry"

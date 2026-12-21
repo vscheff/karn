@@ -1,6 +1,6 @@
 # Discretionary participation
 
-Karn sometimes gets a chance to join an ongoing Discord conversation. The ordinary conversational model decides whether to say anything. There is no extra classification request and no filter for specific phrases in the reply.
+Outside [conversational engagement](conversational_engagement.md), Karn sometimes gets a chance to join an ongoing Discord conversation. The ordinary conversational model decides whether to say anything. There is no extra classification request and no filter for specific phrases in the reply.
 
 ## When Karn gets a turn
 
@@ -14,7 +14,7 @@ Each channel or thread ID has an independent chance, initially 1%. The state liv
 2. On a miss, roll an integer from 0 through the current chance inclusive. Only zero raises the chance by one percentage point, capped at 100%.
 3. A confirmed conversational post resets that channel to 1%. This includes prompted answers, discretionary answers, direct tool output and the first successful part of a longer reply. A later failure cannot undo a post. An error notice alone, a reminder coming due, a scheduled report or a monitoring alert leaves the chance unchanged.
 
-One discretionary evaluation can run at a time in a channel. Ordinary messages arriving during it skip the roll and are never queued. Explicit prompts and other channels can proceed. A reply opens no special follow-up window.
+One unsolicited evaluation can run at a time in a channel. While it runs, ordinary discretionary messages skip the roll. Once a conversational reply opens engagement, the latest eligible follow-up can wait for evaluation. Explicit prompts and other channels can proceed.
 
 ## Decisions and diagnostics
 
@@ -35,16 +35,18 @@ Match the two `discord.karn.agent` log entries by invocation ID at INFO level.
 Use a test bot and a quiet test server. Pick a channel or thread where both the bot and testers can read history and post. Copy its ID using Discord Developer Mode. Leave the setting blank in `.env`. From the project root in the configured PowerShell environment, replace the example ID and start Karn.
 
 ```powershell
+$env:AGENT_ENGAGEMENT_SECONDS = '0'
 $env:AGENT_FORCE_DISCRETIONARY_CHANNEL_ID = '123456789012345678'
 python .\bot.py
 ```
 
-Only that exact ID skips the random roll. A parent channel does not force its threads. The setting preserves eligibility, both ignore toggles, the in-flight guard, tool authorization and the model's choice. Each eligible opportunity can incur normal model and embedding costs, even when Karn stays quiet.
+The first setting isolates discretionary behavior for these tests. Only the forced ID skips the random roll. A parent channel does not force its threads. The setting preserves eligibility, both ignore toggles, the in-flight guard, tool authorization and the model's choice. Each eligible opportunity can incur normal model and embedding costs, even when Karn stays quiet.
 
 To restore ordinary rolls, stop the bot with Ctrl+C, clear the variable and restart. If you used `.env` instead, clear the setting there too.
 
 ```powershell
 Remove-Item Env:AGENT_FORCE_DISCRETIONARY_CHANNEL_ID
+Remove-Item Env:AGENT_ENGAGEMENT_SECONDS
 python .\bot.py
 ```
 
