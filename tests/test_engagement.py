@@ -6,8 +6,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call as mock_call, patch
 
 from discord import ChannelType
+from httpx2 import AsyncClient, MockTransport, Response
+from openai import AsyncOpenAI
 
-from src.LLM.context import DISCRETIONARY_MSG, ENGAGED_MSG, REQUEST_SCOPE_MSG
+from src.LLM.client import OpenAIClient
+from src.LLM.context import DISCRETIONARY_MSG, ENGAGED_MSG, GENESIS_MESSAGE, REQUEST_SCOPE_MSG
 from src.LLM.discord_access import DiscordInvocation
 from src.LLM.session import AgentLimits, AgentSession
 from src.LLM.tools import DISENGAGE_TOOL, Tool, ToolDispatcher
@@ -179,6 +182,72 @@ class EngagementTests(PromptTestCase):
         self.assertIs(self.windows[31], window)
         self.assertEqual(self.chances[31], 12)
         self.roll.assert_not_called()
+
+    async def test_serialized_participation_guidance_and_persona_across_modes_and_continuations(self):
+        persona = "Speak like a pirate. Work your treasure map into every reply."
+        self.cog.read_channel_context = Mock(return_value=[persona])
+        self.history_messages.insert(0, self.message(self.bot_user, "TCP provides ordered delivery.", message_id=43))
+        requests = []
+        settings = {"reasoning_effort": None, "verbosity": "high", "reason": "deliverable detail"}
+        calls = iter([("configure_response", settings), ("remain_silent", {}),
+                      ("configure_response", settings), ("disengage", {})])
+
+        def provider(request):
+            requests.append(loads(request.content))
+            action = next(calls, None)
+            if action:
+                name, arguments = action
+                item = {"type": "function_call", "name": name, "arguments": dumps(arguments),
+                        "call_id": f"call_{len(requests)}", "status": "completed"}
+            else:
+                item = {"type": "message", "role": "assistant", "id": "msg_answer", "status": "completed",
+                        "content": [{"type": "output_text", "text": "Aye, here's the map.", "annotations": []}]}
+            return Response(200, json={"id": f"resp_{len(requests)}", "status": "completed", "output": [item]})
+
+        async with AsyncOpenAI(api_key="mock-karn-key", base_url="https://example.test/v1", max_retries=0,
+                               http_client=AsyncClient(transport=MockTransport(provider))) as sdk:
+            self.cog.agent.client = OpenAIClient(sdk)
+            invitation = await self.send("Anyone playing tonight?", author=self.other)
+            self.assertEqual(len(requests), 2)
+            self.cog.contribution_delivered(31)
+            follow = await self.send("Anyone playing tonight?", author=self.other)
+            self.assertEqual(len(requests), 4)
+            self.assertFalse(self.windows)
+            await self.prompt()
+
+        invitation.send.assert_not_awaited()
+        follow.send.assert_not_awaited()
+        self.ctx.send.assert_awaited_once_with("Aye, here's the map.")
+        self.assertEqual(len(requests), 5)
+        ordinary, continued, engaged, follow_up, prompted = requests
+        for first in (ordinary, engaged, prompted):
+            self.assertNotIn("previous_response_id", first)
+            self.assertEqual(first["input"][1], {"role": "developer", "content": persona})
+        self.assertEqual(prompted["input"][0], GENESIS_MESSAGE)
+        self.assertNotIn("Decide whether to speak", prompted["input"][0]["content"])
+        self.assertIn(REQUEST_SCOPE_MSG, prompted["instructions"])
+        self.assertNotIn(DISCRETIONARY_MSG, prompted["instructions"])
+        self.assertNotIn(ENGAGED_MSG, prompted["instructions"])
+        self.assertTrue({"remain_silent", "disengage"}.isdisjoint(tool.get("name") for tool in prompted["tools"]))
+
+        self.assertEqual(continued["previous_response_id"], "resp_1")
+        self.assertEqual(follow_up["previous_response_id"], "resp_3")
+        for first, last, guidance in ((ordinary, continued, DISCRETIONARY_MSG), (engaged, follow_up, ENGAGED_MSG)):
+            prefix = " ".join(first["input"][0]["content"].split())
+            self.assertIn("Decide whether to speak before applying reply and persona instructions", prefix)
+            self.assertNotIn("engage with what they brought up", prefix)
+            for request in (first, last):
+                self.assertIn(guidance, request["instructions"])
+                self.assertNotIn("tool_choice", request)
+                tools = {tool.get("name"): tool for tool in request["tools"]}
+                self.assertIn("engagement window unchanged", tools["remain_silent"]["description"])
+                if guidance == ENGAGED_MSG:
+                    self.assertIn("who's talking to whom", request["instructions"])
+                    self.assertIn("make plans among themselves", request["instructions"])
+                    self.assertIn("return to normal selection", tools["disengage"]["description"])
+                else:
+                    self.assertNotIn(ENGAGED_MSG, request["instructions"])
+                    self.assertNotIn("disengage", tools)
 
     async def test_silent_choices_are_terminal_after_read_only_work(self):
         self.cog.contribution_delivered(31)

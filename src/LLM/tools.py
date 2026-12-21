@@ -473,10 +473,12 @@ async def silent_decision(session, execution, *, can_continue):
         execution.result.fail("TOOL_UNAVAILABLE", "This decision is unavailable in this mode or after deliveries or changes.")
 
 
-SILENCE_TOOL = Tool("remain_silent", "Decline this opportunity to participate. Call alone, without a message or other actions.",
+SILENCE_TOOL = Tool("remain_silent",
+                    "Skip this reply when the exchange may continue. Leave any engagement window unchanged. Call alone.",
                     {}, silent_decision, uses_session=True, available_properties=silence_properties)
 
-DISENGAGE_TOOL = Tool("disengage", "End your active participation here without replying. Call alone, without other actions.",
+DISENGAGE_TOOL = Tool("disengage",
+                      "End engagement quietly when your part is over. Later messages return to normal selection. Call alone.",
                       {}, silent_decision, uses_session=True, available_properties=disengage_properties)
 
 

@@ -26,7 +26,7 @@ import src.help_messages as hlp
 from src.LLM.agent import Agent
 from src.LLM.client import OpenAIClient
 from src.LLM.confirmation import ConfirmationLimits
-from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOKENS, MODEL, \
+from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOKENS, MODEL, UNSOLICITED_GENESIS, \
                             build_context, build_context_from_file, get_token_len, unwrap_discord_reply
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordReadSettings
 from src.LLM.discord_tools import DISCORD_TOOLS
@@ -444,7 +444,8 @@ class AI(Cog):
                 return build_context_from_file(ctx.guild.id, flags['f'])
 
             channel_context.extend(self.read_channel_context(session.channel_id))
-            developer_messages = [GENESIS_MESSAGE.copy()]
+            genesis = UNSOLICITED_GENESIS if session.unsolicited else GENESIS_MESSAGE
+            developer_messages = [genesis.copy()]
             developer_messages.extend({"role": "developer", "content": content} for content in channel_context)
             items, tokens = await build_context(trigger, self.bot.user, developer_messages, session, inp_prompt)
             if memory:
