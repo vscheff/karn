@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, call as mock_call, patch
 
 from discord import ChannelType
 
-from src.LLM.context import DISCRETIONARY_MSG, ENGAGED_MSG, REQUEST_SCOPE_MSG
+from src.LLM.context import DISCRETIONARY_MSG, ENGAGED_MSG, GENESIS_MESSAGE, REQUEST_SCOPE_MSG, SCHEDULED_GENESIS
 from src.LLM.discord_access import DiscordInvocation
 from src.LLM.session import AgentLimits, AgentSession, ScheduledInvocation
 from src.LLM.tools import DISENGAGE_TOOL, SILENCE_TOOL, Tool, ToolCall, ToolDispatcher
@@ -142,6 +142,7 @@ class ParticipationTests(PromptTestCase):
             ctx.send.assert_awaited_once_with("A direct answer.")
             self.assertEqual(self.chances.get(msg.channel.id, 1), 1)
             request = self.sdk.responses.create.await_args.kwargs
+            self.assertEqual(request["input"][0], GENESIS_MESSAGE)
             self.assertIn(REQUEST_SCOPE_MSG, request["instructions"])
             self.assertNotIn(DISCRETIONARY_MSG, request["instructions"])
             self.assertNotIn("remain_silent", {tool.get("name") for tool in request["tools"]})
@@ -446,3 +447,7 @@ class ScheduledParticipationTests(TaskConversation, ScheduledFixture):
             self.assertNotIn(ENGAGED_MSG, request.kwargs["instructions"])
             if index % 2:
                 self.assertEqual(loads(request.kwargs["input"][0]["output"])["error"]["code"], "UNKNOWN_TOOL")
+            else:
+                self.assertEqual(request.kwargs["input"][0], SCHEDULED_GENESIS)
+                self.assertNotIn("Your personality is your own", request.kwargs["input"][0]["content"])
+                self.assertIn("You have no moderation capabilities", request.kwargs["input"][0]["content"])

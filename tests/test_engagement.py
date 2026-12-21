@@ -233,8 +233,11 @@ class EngagementTests(PromptTestCase):
         self.assertEqual(continued["previous_response_id"], "resp_1")
         self.assertEqual(follow_up["previous_response_id"], "resp_3")
         for first, last, guidance in ((ordinary, continued, DISCRETIONARY_MSG), (engaged, follow_up, ENGAGED_MSG)):
-            prefix = " ".join(first["input"][0]["content"].split())
-            self.assertIn("Decide whether to speak before applying reply and persona instructions", prefix)
+            general = first["input"][0]["content"]
+            self.assertTrue(general.endswith(prompted["input"][0]["content"]))
+            prefix = " ".join(general.split())
+            self.assertTrue(prefix.startswith("Decide whether to speak before applying reply and persona instructions"))
+            self.assertIn("A running joke alone isn't a reason to join in", prefix)
             self.assertNotIn("engage with what they brought up", prefix)
             for request in (first, last):
                 self.assertIn(guidance, request["instructions"])

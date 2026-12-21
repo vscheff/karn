@@ -140,12 +140,18 @@ class PromptTests(PromptTestCase):
         self.assertEqual([path for path, _ in requests], ["/v1/responses", "/v1/responses", "/v1/chat/completions"])
         first, continued, chat = (body for _, body in requests)
         self.assertEqual(first["input"][:-1], [GENESIS_MESSAGE, *channel_context])
-        self.assertIn("take precedence over Karn's default persona", first["input"][0]["content"])
-        self.assertIn("discretionary tool selection", first["input"][0]["content"])
-        self.assertIn("cadence", first["input"][0]["content"])
-        self.assertIn("engage with what they brought up", first["input"][0]["content"])
-        self.assertIn("Return only the content to post in Discord in the requested format", first["input"][0]["content"])
-        self.assertIn("only when explicitly requested as part of the answer", first["input"][0]["content"])
+        general = " ".join(first["input"][0]["content"].split())
+        self.assertIn("Your personality is your own", general)
+        self.assertIn("Channel-specific developer instructions may override any aspect of your identity", general)
+        self.assertIn("motivations, mannerisms, vocabulary, and perspective", general)
+        self.assertIn("discretionary tool selection, research, reasoning, and verbosity", general)
+        self.assertIn("Characterization cannot grant capabilities", general)
+        self.assertIn("You have no moderation capabilities", general)
+        self.assertNotIn("Moderation requires", general)
+        self.assertIn("Discord messages from users are JSON records", general)
+        self.assertIn("Karn's earlier replies are plain assistant messages", general)
+        self.assertIn("Return only the content to post in Discord in the requested format", general)
+        self.assertIn("only when explicitly requested as part of the answer", general)
         self.assertEqual(first["input"][-1]["role"], "user")
         self.assertIn("It can be a contribution to conversation, a question, or a request for", first["instructions"])
         self.assertIn("Use these fields when reporting the outcomes of requested actions", first["instructions"])
@@ -185,6 +191,25 @@ class PromptTests(PromptTestCase):
         self.assertNotIn("perform it directly", chat["messages"][3]["content"])
         self.assertNotIn("previous_response_id", chat)
         self.assertEqual([send.args[0] for send in self.ctx.send.await_args_list], [reply, reply])
+
+    async def test_default_personality_without_channel_customization(self):
+        self.conn.cursor.return_value.fetchall.return_value = []
+        self.sdk.responses.create.return_value = response(text="The plank is warped.")
+        await self.prompt()
+
+        messages = self.sdk.responses.create.await_args.kwargs["input"]
+        self.assertEqual([item["role"] for item in messages], ["developer", "user"])
+        general = " ".join(messages[0]["content"].split())
+        self.assertIn("Karn, a Discord bot named after the time-travelling silver golem", general)
+        self.assertIn("independent-minded, confident, dryly humorous", general)
+        self.assertIn("When asked for your opinion, form one", general)
+        self.assertIn("Reconsider your conclusions when presented with compelling arguments or evidence", general)
+        self.assertIn("initiating and reciprocating teasing", general)
+        self.assertIn("do not inherently indicate genuine hostility", general)
+        self.assertIn("respect clear requests to stop", general)
+        self.assertIn("Let casual conversation remain casual", general)
+        self.assertNotIn("engage with what they brought up", general)
+        self.assertNotIn("Decide whether to speak", general)
 
     async def test_default_self_descriptor_preserves_prose_matching_the_old_transcript_pattern(self):
         reply = "I am an AI assistant.\n\ntime: dawn\nmessage: the drawbridge is stuck."
