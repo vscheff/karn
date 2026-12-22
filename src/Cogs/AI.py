@@ -519,7 +519,7 @@ class AI(Cog):
         if not reply.strip():
             return await ctx.send(ERROR_MESSAGE)
 
-        if discord and discord.used:
+        if discord and (discord.used or session.reminder_confirmations):
             await package_message(reply, ctx, multi_send=True, suppress_embeds=True, allowed_mentions=AllowedMentions.none(),
                                   on_delivery=on_delivery)
         else:
@@ -829,16 +829,18 @@ def get_native_delivery_notice(native):
 
 def get_agent_notice(session):
     results = [(tool.name, tool.result) for tool in session.tool_history if tool.executed]
+    receipts = session.reply_source == "reminder_confirmations" and bool(session.reply)
     delivered = sorted({name for name, result in results if result.delivered})
     confirmed = sorted({name for name, result in results if result.side_effect == "completed"
+                        and not (receipts and name == "remind")
                         and (not result.delivered or not result.success)})
     uncertain = sorted({name for name, result in results if result.side_effect == "uncertain" or result.delivery_uncertain})
     native = session.native
     delivery_notice = get_native_delivery_notice(native)
     if (session.unsolicited and session.status not in ("blank_response", "output_limit")
-            and not (confirmed or uncertain or delivery_notice)):
+            and not (receipts or confirmed or uncertain or delivery_notice)):
         return ""
-    if session.status == "blank_response" and delivery_notice:
+    if session.status == "blank_response" and delivery_notice and not (receipts or "remind" in uncertain):
         return delivery_notice
 
     if session.status == "discord_access_unverified":
@@ -848,7 +850,7 @@ def get_agent_notice(session):
         notice = f"I reached the {limit} limit for this request."
     elif session.status == "output_limit":
         notice = "I reached the output limit for this request."
-    elif delivered or confirmed or uncertain or (native and (native.delivered or native.request_pending)):
+    elif receipts or delivered or confirmed or uncertain or (native and (native.delivered or native.request_pending)):
         notice = "I couldn't finish the response."
     elif session.status == "blank_response":
         notice = ERROR_MESSAGE
@@ -859,6 +861,9 @@ def get_agent_notice(session):
         notice += f" I already posted output from {', '.join(f'`{name}`' for name in delivered)}."
     if confirmed:
         notice += f" I confirmed changes made by {', '.join(f'`{name}`' for name in confirmed)}."
+    if receipts and any(name == "remind" and result.error and result.side_effect == "none" and not result.delivered
+                        for name, result in results):
+        notice += " At least one reminder attempt was rejected."
     if uncertain:
         notice += f" I couldn't confirm all actions from {', '.join(f'`{name}`' for name in uncertain)}. Check what happened before retrying."
     if native and native.delivered:

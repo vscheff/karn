@@ -18,7 +18,7 @@ from openai import AsyncOpenAI
 from tests.test_ai_cog import PromptTestCase
 from tests.test_llm_agent import call, completion, response
 from tests.test_memory_embeddings import embedding_response
-from tests.test_native_tools import custom, generated, photo, png, search_call
+from tests.test_native_tools import custom, generated, message, photo, png, search_call, text
 
 from src.Cogs.Memory import Memory, command_arguments
 from src.Cogs.Query import Query
@@ -1625,7 +1625,7 @@ class MemoryToolTests(PromptTestCase):
             self.history_messages = [ctx.message]
             with patch.object(DMChannel, "history", side_effect=self.history):
                 first, continued = await self.serialized_requests(ctx, [
-                    ("scheduled", [custom("remind", dumps(args), "create")]), ("done", []),
+                    ("scheduled", [custom("remind", dumps(args), "create")]), ("done", [message(text("Scheduled #71."))]),
                 ])
             for request in (first, continued):
                 offered = {tool["name"]: tool for tool in request["tools"] if tool.get("name") in names}
@@ -1637,9 +1637,15 @@ class MemoryToolTests(PromptTestCase):
                 self.assertNotIn("tool_choice", request)
                 schemas.append(offered)
             result = loads(continued["input"][0]["output"])
-            self.assertEqual((result["success"], result["delivered"], result["side_effect"]), (True, True, "completed"))
+            self.assertEqual((result["success"], result["delivered"], result["side_effect"]), (True, False, "completed"))
+            data = result["data"]
+            self.assertEqual((data["guild_id"], data["channel_id"]), (str(ctx.guild.id) if ctx.guild else None, str(ctx.channel.id)))
+            self.assertEqual((data["status"], data["message"], data["recurrence"]), ("created", args["message"], None))
+            self.assertEqual(data["scheduled_at_utc"], reminders.insert_reminder.call_args.kwargs["remind_at_utc"].isoformat())
+            self.assertEqual(first["instructions"], continued["instructions"])
+            self.assertIn("Confirm created reminders from verified results", continued["instructions"])
             ctx.send.assert_awaited_once()
-            self.assertIn("Reminder #71 set for", ctx.send.await_args.args[0])
+            self.assertEqual(ctx.send.await_args.args, ("Scheduled #71.",))
         self.assertTrue(all(schema == schemas[0] for schema in schemas))
         self.assertEqual(schemas[0]["remind"]["parameters"]["required"], ["when", "message", "recurrence"])
         recurrence = schemas[0]["remind"]["parameters"]["properties"]["recurrence"]
@@ -1664,7 +1670,7 @@ class MemoryToolTests(PromptTestCase):
                 reminders.insert_reminder.side_effect = [71, 72]
                 schedule = [custom("remind", dumps({"when": when, "message": "Chess tournament"}), f"reminder_{i}")
                             for i, when in enumerate(("in 1 hour", "in 2 hours"))]
-                turns = [("scheduled", schedule), ("done", [])]
+                turns = [("scheduled", schedule), ("done", [message(text("Scheduled #71 and #72."))])]
                 if mode == "search":
                     args = {"query": "spring chess tournament", "scope": "user", "limit": 10, "offset": 0}
                     turns.insert(0, ("searched", [custom("search_memories", dumps(args), "search")]))
@@ -1679,8 +1685,9 @@ class MemoryToolTests(PromptTestCase):
                     self.assertNotIn("tool_choice", request)
                 results = [loads(item["output"]) for item in requests[-1]["input"]]
                 self.assertEqual([r["data"]["reminder_id"] for r in results], [71, 72])
-                self.assertEqual(ctx.send.await_count, 2)
-                self.assertTrue(all(r["success"] and r["delivered"] and r["side_effect"] == "completed" for r in results))
+                ctx.send.assert_awaited_once()
+                self.assertEqual(ctx.send.await_args.args, ("Scheduled #71 and #72.",))
+                self.assertTrue(all(r["success"] and not r["delivered"] and r["side_effect"] == "completed" for r in results))
                 writes = [item.kwargs for item in reminders.insert_reminder.call_args_list]
                 self.assertEqual([(w["author_id"], w["channel_id"], w["message"]) for w in writes],
                                  [(ctx.author.id, ctx.channel.id, "Chess tournament")] * 2)
@@ -1765,6 +1772,9 @@ class MemoryToolTests(PromptTestCase):
         created, failed = [loads(item["output"]) for item in partial["input"]]
         self.assertEqual((created["data"]["reminder_id"], created["side_effect"]), (71, "completed"))
         self.assertEqual((failed["error"]["code"], failed["side_effect"]), ("INVALID_REMINDER_TIME", "none"))
+        self.assertFalse(failed["delivered"])
+        ctx.send.assert_awaited_once()
+        self.assertEqual(ctx.send.await_args.args, ("Only the one-hour reminder was created.",))
         self.assertEqual(loads(last["input"][0]["output"]), {**created, "replayed": True})
         reminders.insert_reminder.assert_called_once()
         row = reminders.insert_reminder.call_args.kwargs

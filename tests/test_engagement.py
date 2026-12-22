@@ -14,7 +14,7 @@ from src.LLM.context import DISCRETIONARY_MSG, ENGAGED_MSG, GENESIS_MESSAGE, REQ
 from src.LLM.discord_access import DiscordInvocation
 from src.LLM.session import AgentLimits, AgentSession
 from src.LLM.tools import DISENGAGE_TOOL, Tool, ToolDispatcher
-from tests.test_ai_cog import AI, PromptTestCase
+from tests.test_ai_cog import AI, PromptTestCase, Reminders
 from tests.test_llm_agent import call, completion, response, typing
 from tests.test_native_tools import generated, png
 
@@ -237,10 +237,13 @@ class EngagementTests(PromptTestCase):
             self.assertTrue(general.endswith(prompted["input"][0]["content"]))
             prefix = " ".join(general.split())
             self.assertTrue(prefix.startswith("Decide whether to speak before applying reply and persona instructions"))
+            self.assertIn("Have enough self-respect to stand up for yourself.", prefix)
+            self.assertIn("respect clear requests to stop", prefix)
             self.assertIn("A running joke alone isn't a reason to join in", prefix)
             self.assertNotIn("engage with what they brought up", prefix)
             for request in (first, last):
                 self.assertIn(guidance, request["instructions"])
+                self.assertIn("Confirm created reminders from verified results", request["instructions"])
                 self.assertNotIn("tool_choice", request)
                 tools = {tool.get("name"): tool for tool in request["tools"]}
                 self.assertIn("engagement window unchanged", tools["remain_silent"]["description"])
@@ -335,21 +338,22 @@ class EngagementTests(PromptTestCase):
             offered = {tool.get("name") for tool in self.responses.await_args.kwargs["tools"]}
             self.assertTrue({"remain_silent", "disengage"}.isdisjoint(offered))
 
-    async def test_direct_delivery_engages_and_a_late_disengagement_cannot_erase_it(self):
+    async def test_direct_delivery_engages_and_invalid_disengagement_preserves_reminder_receipt(self):
         self.responses.return_value = response(generated(png()))
         await self.send("A picture please")
         self.assertEqual(self.windows[31].expires_at, 280)
         self.clock.return_value = 150
         self.chances[31] = 20
-        reminder = SimpleNamespace(id=9, recurrence_json=None)
-        create = Mock(return_value=(reminder, "Scheduled."))
-        self.bot.get_cog.return_value = SimpleNamespace(create_reminder=create)
+        reminders = Reminders.__new__(Reminders)
+        reminders.insert_reminder = Mock(return_value=9)
+        self.bot.get_cog.return_value = reminders
         action = call("remind", '{"when":"tomorrow","message":"Test"}', "create")
         self.responses.side_effect = [response(action), response(decision())]
         with self.assertLogs("discord.karn.agent", level="INFO") as logs:
             follow = await self.send("Remind me tomorrow.", author=self.other)
-        follow.send.assert_awaited_once_with("Scheduled.")
-        self.assertEqual(create.call_args.args[0].user_id, self.other.id)
+        follow.send.assert_awaited_once()
+        self.assertIn("Reminder #9 set for", follow.send.await_args.args[0])
+        self.assertEqual(reminders.insert_reminder.call_args.kwargs["owner_id"], self.other.id)
         self.assertEqual(self.windows[31].expires_at, 330)
         self.assertFalse(self.chances)
         self.assertIn("status=invalid_silence", str(logs.output))

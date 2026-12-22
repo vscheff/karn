@@ -447,7 +447,7 @@ class Reminders(Cog):
         scope = DiscordInvocation.from_context(DiscordReadSettings(), ctx, ctx.message, prompted=True)
         try:
             recurrence = command_recurrence(when_text.lower())
-            _, confirmation = self.create_reminder(scope, None if recurrence else when_text, message, recurrence=recurrence)
+            _, confirmation, _ = self.create_reminder(scope, None if recurrence else when_text, message, recurrence=recurrence)
         except (ReminderOperationError, RecurrenceError) as error:
             return await ctx.send(str(error))
 
@@ -460,6 +460,7 @@ class Reminders(Cog):
         tz_name = self.get_guild_tz(scope.guild)
         rule = None
         if recurrence is None:
+            zone = ZoneInfo(tz_name)
             remind_at_utc = self.one_time_schedule(when_text, tz_name)
         else:
             self.require_recurrence_schema()
@@ -492,12 +493,14 @@ class Reminders(Cog):
             raise
         logger.info("Reminder creation id=%s outcome=created frequency=%s", r_id, rule.frequency if rule else "once")
 
-        local = remind_at_utc.astimezone(ZoneInfo(tz_name))
+        local = remind_at_utc.astimezone(zone)
         row = Reminder(r_id, scope.guild_id or 0, scope.origin.id, scope.user_id, remind_at_utc, message,
                        owner_id=scope.user_id, recurrence_json=recurrence_json)
         if rule is not None:
-            return row, f"Recurring reminder #{r_id} starts **{local:%a, %b %d %Y %I:%M %p} ({tz_name})**."
-        return row, f"Reminder #{r_id} set for **{local:%a, %b %d %Y %I:%M %p} ({tz_name})**"
+            confirmation = f"Recurring reminder #{r_id} starts **{local:%a, %b %d %Y %I:%M %p} ({tz_name})**."
+        else:
+            confirmation = f"Reminder #{r_id} set for **{local:%a, %b %d %Y %I:%M %p} ({tz_name})**"
+        return row, confirmation, zone
 
     def one_time_schedule(self, when_text, tz_name):
         if when_text is None:

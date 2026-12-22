@@ -332,7 +332,7 @@ def reminder_retry_key(arguments):
 
 
 async def remind(session, execution, when, message, *, can_continue, recurrence=None):
-    from src.Cogs.Reminder import ReminderOperationError, ReminderTimeError
+    from src.Cogs.Reminder import ReminderOperationError
     from src.LLM.reminder_tools import reminder_details
 
     scope = session.discord
@@ -340,20 +340,18 @@ async def remind(session, execution, when, message, *, can_continue, recurrence=
         return execution.result.fail("TOOL_UNAVAILABLE", "Reminders are unavailable in this conversation.")
 
     try:
-        row, confirmation = scope.bot.get_cog("Reminders").create_reminder(scope, when, message, recurrence=recurrence)
-    except ReminderTimeError as error:
-        execution.result.fail("INVALID_REMINDER_TIME", str(error))
-        await execution.send(str(error))
-        return
+        row, confirmation, zone = scope.bot.get_cog("Reminders").create_reminder(scope, when, message, recurrence=recurrence)
     except (ReminderOperationError, RecurrenceError) as error:
         execution.result.side_effect = "uncertain" if getattr(error, "uncertain", False) else "none"
         return execution.result.fail(error.code, str(error))
 
     execution.result.side_effect = "completed"
-    execution.result.data = {"reminder_id": row.id}
-    if row.recurrence_json is not None:
-        execution.result.data.update(reminder_details(row))
-    await execution.send(confirmation)
+    session.reminder_confirmations[row.id] = confirmation
+    scope.note_channel(scope.origin)
+    data = reminder_details(row, zone, message_chars=MAX_REMINDER_MESSAGE)
+    if row.recurrence_json is None:
+        data["reminder_id"] = row.id  # Preserve the original one-time result's numeric ID.
+    execution.result.data = {**data, "status": "created"}
 
 
 def optional_object(description, properties):

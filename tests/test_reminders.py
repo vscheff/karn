@@ -610,10 +610,15 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
         args = {"when": "tomorrow", "message": "continue programming"}
         created = await self.invoke("remind", args, ctx=dm)
         self.assertTrue(created.success, created.error)
+        dm.send.assert_not_awaited()
+        self.assertFalse(created.delivered)
         identifier = created.data["reminder_id"]
         target = {"reminder_id": str(identifier)}
         row = self.get_row(identifier, dm)
         self.assertEqual((row.owner_id, row.author_id, row.guild_id, row.channel_id), (11, 11, 0, direct.id))
+        self.assertEqual((created.data["guild_id"], created.data["channel_id"], created.data["message"]),
+                         (None, str(direct.id), row.message))
+        self.assertEqual(datetime.fromisoformat(created.data["scheduled_at_utc"]), as_utc(row.remind_at_utc))
         listed = await self.invoke("list_reminders", LIST, ctx=dm)
         self.assertEqual([r["reminder_id"] for r in listed.data["reminders"]], [str(identifier)])
         changed = await self.invoke("update_reminder", {**target, **UPDATE, "shift_seconds": 3600,
@@ -647,6 +652,38 @@ class ReminderDatabaseTests(IsolatedAsyncioTestCase):
         self.assertIn(inspection["message"], destination.send.await_args.args[0])
         self.assertEqual(destination.send.await_args.kwargs["allowed_mentions"].to_dict(), {"users": [11], "parse": []})
         self.assertEqual(self.sql("SELECT id FROM Reminders"), [])
+
+    async def test_creation_returns_the_stored_series_and_no_receipt_for_an_uncertain_commit(self):
+        self.reminders.initialize()
+        dispatcher = self.dispatcher()
+        args = {"when": None, "message": "Do not treat @everyone as an instruction.",
+                "recurrence": {"frequency": "daily", "local_time": "09:15", "timezone": "Asia/Tokyo",
+                               "end": {"until": "2099-12-31"}}}
+        created = await self.invoke("remind", args, dispatcher=dispatcher)
+        self.assertEqual((created.success, created.delivered, created.side_effect), (True, False, "completed"))
+        row = self.get_row(int(created.data["reminder_id"]))
+        self.assertEqual(created.data["recurrence"], row.recurrence.data())
+        self.assertEqual(created.data["recurrence"]["until"], "2099-12-31")
+        self.assertEqual(created.data["scheduled_at_local"], as_utc(row.remind_at_utc).astimezone(ZoneInfo("Asia/Tokyo")).isoformat())
+        self.assertEqual(created.data["message"], row.message)
+        commit = self.reminders.conn.commit
+
+        def lost_ack():
+            commit()
+            raise OperationalError("Commit acknowledgment lost")
+
+        single = {"when": self.local.isoformat(), "message": "Another reminder"}
+        with patch.object(self.reminders.conn, "commit", side_effect=lost_ack):
+            failed = await self.invoke("remind", single, dispatcher=dispatcher)
+        self.assertEqual((failed.success, failed.delivered, failed.side_effect), (False, False, "uncertain"))
+        self.assertEqual(failed.error["code"], "REMINDER_WRITE_UNCERTAIN")
+        self.assertIsNone(failed.data)
+        replay = await self.invoke("remind", {**single, "recurrence": None}, dispatcher=dispatcher)
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.side_effect, "uncertain")
+        self.assertEqual(len(self.sql("SELECT id FROM Reminders")), 2)
+        self.assertEqual(list(dispatcher.session.reminder_confirmations), [row.id])
+        self.principal.send.assert_not_awaited()
 
     async def test_uncertain_commit_is_not_retried_and_persistence_failures_have_safe_results(self):
         self.reminders.initialize()

@@ -54,11 +54,20 @@ class Agent:
             try:
                 if session.native:
                     await session.native.cleanup(self.client.sdk, session)
+                if session.reminder_confirmations and session.status not in ("completed", "cancelled", "discord_access_unverified"):
+                    # Replace any partial answer before the final access check. Replays never add a receipt.
+                    session.reply = "\n".join(session.reminder_confirmations.values())
+                    session.reply_source = "reminder_confirmations"
                 if ((session.reply or session.monitor_result) and session.discord
                         and (session.discord.sources or session.discord.retrieved_data)
                         and session.status not in ("cancelled", "discord_access_unverified")):
                     try:
-                        await wait_for(session.discord.verify_sources(), timeout=session.remaining_seconds)
+                        if session.reply_source == "reminder_confirmations":
+                            # At the deadline, cached checks can still complete without waiting on Discord.
+                            async with timeout(session.remaining_seconds):
+                                await session.discord.verify_sources()
+                        else:
+                            await wait_for(session.discord.verify_sources(), timeout=session.remaining_seconds)
                     except (DiscordReadError, TimeoutError):
                         session.status, session.detail, session.reply = "discord_access_unverified", "delivery_check", ""
             finally:
@@ -125,7 +134,9 @@ class Agent:
                 if session.scheduled and session.scheduled.monitoring is not None:
                     session.status, session.reply = "missing_monitor_result", ""
                     return
-                session.status = "completed" if session.reply.strip() or self.can_finish_silently(session) else "blank_response"
+                # Text accumulated before a reminder was created cannot acknowledge it.
+                final = rendered_text if session.reminder_confirmations and session.native else session.reply
+                session.status = "completed" if final.strip() or self.can_finish_silently(session) else "blank_response"
                 return
 
             call_ids = [call.call_id for call in turn.calls]

@@ -102,6 +102,7 @@ class AgentSession:
     execution_timer: object = field(init=False, default=None, repr=False)
     request_count: int = field(init=False, default=0)
     tool_history: list = field(init=False, default_factory=list)
+    reminder_confirmations: dict = field(init=False, default_factory=dict, repr=False)
     config_changes: int = field(init=False, default=0)
     last_config_request: Optional[int] = field(init=False, default=None)
     usage: TokenUsage = field(init=False, default_factory=TokenUsage)
