@@ -1,0 +1,28 @@
+{
+  "currency": "USD",
+  "effective": "2026-12-22",
+  "sources": [
+    "https://developers.openai.com/api/docs/pricing",
+    "https://developers.openai.com/api/docs/guides/prompt-caching",
+    "https://developers.openai.com/api/docs/models/gpt-6-luna",
+    "https://developers.openai.com/api/docs/models/gpt-image-2.5-flare",
+    "https://developers.openai.com/api/docs/models/text-embedding-3-small",
+    "https://developers.openai.com/api/docs/models/tts-1"
+  ],
+  "generation_per_million_tokens": {
+    "gpt-6-luna": {
+      "default": {
+        "ordinary": 0.10, "cached": 0.01, "writes_30m": 0.125, "writes_12h": 0.25, "output": 0.50,
+        "long_above": 272000, "long_input_multiplier": 2, "long_output_multiplier": 1.5
+      }
+    }
+  },
+  "embedding_per_million_tokens": {"text-embedding-3-small": 0.02},
+  "tts_per_million_characters": {"tts-1": 15},
+  "web_per_thousand_searches": 10,
+  "image_per_million_tokens": {
+    "gpt-image-2.5-flare": {
+      "default": {"text": 5, "text_cached": 1.25, "pixels": 8, "pixels_cached": 2, "output": 30}
+    }
+  }
+}

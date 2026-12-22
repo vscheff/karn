@@ -10,6 +10,10 @@ from openai import OpenAIError
 
 def main(argv=None):
     load_dotenv(".env")
+    if __name__ == "__main__":
+        from src.logging_setup import configure_logging
+        configure_logging(maintenance=True)
+
     from src.memory import MemoryOperationError, memory_id
     from src.memory_maintenance import MemoryMaintenanceSettings
     from src.memory_maintenance_execute import recovery_days_from_env

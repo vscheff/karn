@@ -37,6 +37,7 @@ from src.LLM.reminder_tools import REMINDER_LIFECYCLE_TOOLS
 from src.LLM.scheduled_task_tools import TASK_TOOLS
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
+from src.LLM.usage import attempt, speech_origin
 from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation
 from src.LLM.tools import DISENGAGE_TOOL, SILENCE_TOOL, SILENT_DECISIONS, TOOLS
 from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SOCKET_PORT, SOCKET_TIMEOUT, SUPPORTED_SPEEDS, \
@@ -183,8 +184,9 @@ class AI(Cog):
                         listener.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
                     listener.bind(("127.0.0.1", SOCKET_PORT))
                     listener.listen(1)
-                    response = await run_blocking(post, LEONARDO_URL, headers=headers, json=json_data,
-                                                  timeout=SOCKET_TIMEOUT, allow_redirects=False)
+                    with attempt("leonardo", "image", DEFAULT_LEONARDO_MODEL, images_requested=num_images) as call:
+                        response = call.response = await run_blocking(post, LEONARDO_URL, headers=headers, json=json_data,
+                                                                      timeout=SOCKET_TIMEOUT, allow_redirects=False)
                     job = response.json()
                     if "error" in job and response.status_code < 500:
                         return None, None, "Unable to generate that image. Try modifying your prompt."
@@ -527,7 +529,11 @@ class AI(Cog):
                                   on_delivery=on_delivery)
 
         if not discord or not (discord.retrieved_data or discord.restricted_history):
-            await send_tts_if_in_vc(self.bot, ctx.message.author, reply)
+            token = speech_origin.set((session.invocation_id, session.invocation_mode))
+            try:
+                await send_tts_if_in_vc(self.bot, ctx.message.author, reply)
+            finally:
+                speech_origin.reset(token)
 
     # $set_context command used to set the genesis message of a channel
     @hybrid_command(help=hlp.SET_CONTEXT_FULL,

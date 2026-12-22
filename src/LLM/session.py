@@ -1,4 +1,5 @@
 from asyncio import get_running_loop
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -106,6 +107,7 @@ class AgentSession:
     config_changes: int = field(init=False, default=0)
     last_config_request: Optional[int] = field(init=False, default=None)
     usage: TokenUsage = field(init=False, default_factory=TokenUsage)
+    usage_coverage: Counter = field(init=False, default_factory=Counter)
     reply: str = field(init=False, default="")
     reply_source: Optional[str] = field(init=False, default=None)
     status: str = field(init=False, default="pending")

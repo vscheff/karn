@@ -22,6 +22,7 @@ from src.activities import activities
 from src.Cogs.Terminal import send_line
 from src.global_vars import FILE_ROOT_DIR, SEND_LINE_CHAR
 from src.help_command import CustomHelpCommand
+from src.logging_setup import configure_logging
 from src.pipeline import run_pipeline
 from src.response_strings import NO_DM_SUPPORT
 from src.sql import connect_to_sql_database
@@ -148,4 +149,5 @@ async def on_command_error(ctx, error):
 # Begin the bot's event loop
 if __name__ == "__main__":
     getLogger("discord.gateway").setLevel(WARNING)
-    bot.run(TOKEN)
+    configure_logging()
+    bot.run(TOKEN, log_handler=None)

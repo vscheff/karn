@@ -87,6 +87,8 @@ Upgrade all reminder dispatchers before creating recurring series. Existing rows
 - `MEMORY_AUTO_RETRIEVAL_TIMEOUT` - Seconds allowed for automatic retrieval before the first model request (default 2, maximum 5).
 - `MEMORY_AUTO_RETRIEVAL_DIAGNOSTICS` - Add selected memory IDs, revisions, and selection sources to agent logs for controlled tests (default false).
 
+See [Logging and usage accounting](docs/usage.md) for log rotation, inference reports and baseline collection.
+
 ## Usage
 ### Standard Commands
 Much of Karn's functionality is accessed through his standard commands. All standard commands are hybrid commands. They can invoked with the function prefix '$' (i.e. `$generate`) or they can be invoked as a slash command (i.e. `/generate`). A list of accessible commands can be found by executing `$help`. Additionally, you can pass a command name into the `$help` command to recieve additional help on that command specifically. Many commands accept arguments and/or command flags, usage of which is explained through the use of the `$help` command. Some commands can be invoked by additional aliases such as `$gen` for `$generate`. The full command list is explained further down.

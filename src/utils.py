@@ -11,6 +11,7 @@ from shlex import split
 from string import ascii_letters, digits
 
 from src.global_vars import FILE_ROOT_DIR, TEMP_DIR
+from src.LLM.usage import attempt, speech_origin
 from src.util_objects import TerminalResult as TR
 
 OPENAI_CLIENT = OpenAI(api_key=os.getenv("CHATGPT_TOKEN"), organization=os.getenv("CHATGPT_ORG"))
@@ -245,7 +246,9 @@ def smart_typing(ctx):
     return ctx.interaction.channel.typing() if is_slash_command(ctx) else ctx.typing()
 
 async def text_to_speech(text, client, voice=DEFAULT_TTS_VOICE, speed=DEFAULT_TTS_SPEED):
-    response = OPENAI_CLIENT.audio.speech.create(model="tts-1", input=text, voice=voice, speed=speed)
+    parent, mode = speech_origin.get()
+    with attempt("tts", "speech", "tts-1", characters=len(text), parent=parent, mode=mode) as call:
+        response = call.response = OPENAI_CLIENT.audio.speech.create(model="tts-1", input=text, voice=voice, speed=speed)
 
     filename = f"output_{''.join(choices(ascii_letters + digits, k=TTS_RAND_STR_LEN))}.mp3"
     TTS_TEMP_FILE = f"{TEMP_DIR}/{filename}"

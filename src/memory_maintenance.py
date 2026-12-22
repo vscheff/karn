@@ -115,6 +115,7 @@ class MaintenanceRun:
     outcomes: Counter = field(default_factory=Counter)
     operations: Counter = field(default_factory=Counter)
     usage: TokenUsage = field(default_factory=TokenUsage)
+    usage_coverage: Counter = field(default_factory=Counter)
     seconds: float = 0
     analyses: list = field(default_factory=list, repr=False)
     previews: dict = field(default_factory=dict, repr=False)
@@ -130,7 +131,7 @@ class MaintenanceRun:
                 "counts": dict(self.counts), "outcomes": dict(self.outcomes), "operations": dict(self.operations),
                 "execution_outcomes": dict(self.execution_outcomes), "applied_operations": dict(self.applied_operations),
                 "applied_proposals": list(self.applied_proposals), "embedding_sync": dict(self.embedding_sync),
-                "usage": asdict(self.usage)}
+                "usage": asdict(self.usage), "usage_coverage": dict(self.usage_coverage)}
 
 
 @dataclass(frozen=True)
@@ -447,7 +448,7 @@ class MemoryMaintenance:
                 response = await self.client.request_memory_maintenance(
                     model=self.settings.model, reasoning_effort=self.settings.reasoning_effort,
                     instructions=MAINTENANCE_INSTRUCTIONS, content=group.body, schema=group.schema,
-                    max_output_tokens=MAX_OUTPUT_TOKENS, seconds=seconds, usage=report.usage,
+                    max_output_tokens=MAX_OUTPUT_TOKENS, seconds=seconds, usage=report.usage, report=report,
                 )
             proposal = parse_proposal(model_text(response))
             parsed = True

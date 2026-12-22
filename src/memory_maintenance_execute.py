@@ -386,7 +386,7 @@ class MemoryMaintenanceExecutor:
     async def finish(self, action, report, targets, started, *, deadline=None):
         transaction_seconds = monotonic() - started
         if targets and report["status"] in ("applied", "rolled_back"):
-            usage = EmbeddingUsage()
+            usage = EmbeddingUsage(parent=report.get("run_id"), mode="maintenance")
             if self.embeddings and self.embeddings.enabled:
                 embedding_end = monotonic() + EMBEDDING_SECONDS
                 if deadline is not None:

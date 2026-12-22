@@ -11,6 +11,7 @@ from time import monotonic
 from openai import APIError
 
 from src.LLM.native_tools import env_enabled
+from src.LLM.usage import attempt
 from src.memory import MemoryOperationError
 
 
@@ -66,6 +67,8 @@ class EmbeddingUsage:
     skipped_writes: int = 0
     cache_hits: int = 0
     queries: dict = field(default_factory=dict, repr=False)
+    parent: str | None = None
+    mode: str = "direct"
 
     def summary(self):
         return {"requests": self.requests, "inputs": self.inputs, "input_tokens": self.input_tokens,
@@ -179,7 +182,8 @@ async def context_search(store, embeddings, access, queries, terms, *, usage, de
                     vectors = await to_thread(decode_candidates, rows, settings.dimensions)
                     if vectors and settings == embeddings.settings:
                         attempted = True
-                        query_vectors = await embeddings.query_vectors(queries, usage, end, cache_failures=False)
+                        query_vectors = await embeddings.query_vectors(queries, usage, end, cache_failures=False,
+                                                                       purpose="retrieval")
             except (MemoryOperationError, TimeoutError):
                 usage.index_failures += 1
                 metrics["fallback"] = "semantic_unavailable"
@@ -215,7 +219,7 @@ class MemoryEmbeddings:
     def enabled(self):
         return self.settings.enabled and self.store.has_embeddings
 
-    async def generate(self, texts, usage, *, seconds=REQUEST_SECONDS):
+    async def generate(self, texts, usage, *, seconds=REQUEST_SECONDS, purpose="embedding"):
         if not self.settings.enabled or not texts or seconds <= 0:
             return {}
         started = monotonic()
@@ -225,11 +229,12 @@ class MemoryEmbeddings:
                 async with self.requests:
                     usage.requests += 1
                     usage.inputs += len(texts)
-                    response = await self.sdk.embeddings.create(model=self.settings.model, dimensions=self.settings.dimensions,
-                                                                input=list(texts), encoding_format="float", timeout=seconds)
-            tokens = getattr(getattr(response, "usage", None), "prompt_tokens", None)
-            if type(tokens) is int and tokens > 0:
-                usage.input_tokens += tokens
+                    with attempt("embeddings", purpose, self.settings.model, parent=usage.parent, mode=usage.mode,
+                                 index=usage.requests, inputs=len(texts)) as call:
+                        response = call.response = await self.sdk.embeddings.create(
+                            model=self.settings.model, dimensions=self.settings.dimensions,
+                            input=list(texts), encoding_format="float", timeout=seconds)
+            usage.input_tokens += call.tokens or 0
             vectors = response_vectors(response, self.settings.model, self.settings.dimensions, len(texts))
         except (APIError, OSError, RuntimeError, ValueError, TypeError, AttributeError):
             vectors = {}
@@ -257,20 +262,20 @@ class MemoryEmbeddings:
             async with timeout(end - monotonic()):
                 target = await self.store.embedding_target(row_id, content, self.settings.model, self.settings.dimensions)
                 if target is not None and unpack_vector(target["embedding"], self.settings.dimensions) is None:
-                    vectors = await self.generate([content], metrics, seconds=end - monotonic())
+                    vectors = await self.generate([content], metrics, seconds=end - monotonic(), purpose="sync")
                     await self.store_vectors([target], vectors, metrics)
         except (MemoryOperationError, TimeoutError):
             metrics.index_failures += 1
         if usage is None and (metrics.requests or metrics.index_failures or metrics.failures):
             logger.info("Memory embedding sync %s", metrics.summary())
 
-    async def query_vectors(self, queries, usage, end, *, cache_failures=True):
+    async def query_vectors(self, queries, usage, end, *, cache_failures=True, purpose="search"):
         settings = self.settings
         keys = [(settings.model, settings.dimensions, query) for query in queries]
         missing = dict.fromkeys(key for key in keys if key not in usage.queries)
         usage.cache_hits += sum(key in usage.queries for key in keys)
         if missing and usage.requests < MAX_INVOCATION_REQUESTS and end > monotonic():
-            vectors = await self.generate([key[2] for key in missing], usage, seconds=end - monotonic())
+            vectors = await self.generate([key[2] for key in missing], usage, seconds=end - monotonic(), purpose=purpose)
             if settings == self.settings:
                 for index, key in enumerate(missing):
                     vector = unpack_vector(vectors.get(index), settings.dimensions)
@@ -341,7 +346,7 @@ class MemoryEmbeddings:
                 targets = await self.backfill_targets(limit)
                 for start in range(0, len(targets), batch_size):
                     batch = targets[start:start + batch_size]
-                    vectors = await self.generate([row["content"] for row in batch], usage)
+                    vectors = await self.generate([row["content"] for row in batch], usage, purpose="backfill")
                     if not vectors:
                         # Reduce batches on subsequent passes so a rejected row can be isolated.
                         self.batch_size = min(self.batch_size, max(1, len(batch) // 2))

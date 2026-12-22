@@ -78,6 +78,9 @@ class Agent:
         try:
             if session.native:
                 await session.native.upload_inputs(self.client.sdk, session)
+            if session.memory:
+                session.memory.embedding_usage.parent = session.invocation_id
+                session.memory.embedding_usage.mode = session.invocation_mode
             input_items, input_tokens = await build_context()
         except FileNotFoundError:
             session.status = "context_missing"
@@ -244,7 +247,7 @@ class Agent:
         logger.log(level, "Agent %s origin=%s task=%s user=%s guild=%s channel=%s message=%s model=%s api=%s status=%s detail=%s "
                           "seconds=%.3f requests=%d tool_calls=%d tool_executions=%d input_tokens=%d output_tokens=%d "
                           "cached_tokens=%d reasoning_tokens=%d config_changes=%d reasoning_effort=%s verbosity=%s tools=%s native=%s "
-                          "discord=%s terminal=%s memory=%s active_seconds=%.3f confirmation_wait=%.3f mode=%s",
+                          "discord=%s terminal=%s memory=%s active_seconds=%.3f confirmation_wait=%.3f mode=%s usage_coverage=%s",
                    session.invocation_id, "scheduled" if session.scheduled else "conversation",
                    session.scheduled.task_id if session.scheduled else None,
                    session.user_id, session.guild_id, session.channel_id, session.message_id,
@@ -256,4 +259,4 @@ class Agent:
                    session.discord.summary() if session.discord else None,
                    session.terminal.summary() if session.terminal else None,
                    session.memory.summary() if session.memory else None, session.active_seconds, session.confirmation_wait,
-                   session.invocation_mode)
+                   session.invocation_mode, dict(session.usage_coverage))
