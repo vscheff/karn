@@ -13,6 +13,7 @@ from src.LLM.discord_access import DiscordInvocation
 from src.LLM.native_tools import NativeInvocation
 
 if TYPE_CHECKING:
+    from src.LLM.channel_context_tools import ChannelContextInvocation
     from src.scheduled_task_store import MonitorResult
     from src.LLM.memory_tools import MemoryInvocation
     from src.LLM.self_tools import SelfDiscovery
@@ -91,6 +92,7 @@ class AgentSession:
     self_discovery: Optional["SelfDiscovery"] = None
     terminal: Optional["TerminalInvocation"] = None
     memory: Optional["MemoryInvocation"] = None
+    channel_context: Optional["ChannelContextInvocation"] = None
     invocation_id: str = field(default_factory=lambda: uuid4().hex)
     scheduled: Optional[ScheduledInvocation] = None
     on_delivery: Optional[Callable] = field(default=None, repr=False)
@@ -171,11 +173,13 @@ class AgentSession:
 
     @property
     def confirmation_limits(self):
-        return self.terminal.confirmations if self.terminal else None
+        state = self.terminal or self.channel_context
+        return state.confirmations if state else None
 
     def confirmation_seconds(self):
         limits = self.confirmation_limits
-        if limits is None or self.terminal.confirmation_requests >= limits.max_requests:
+        requests = sum(state.confirmation_requests for state in (self.terminal, self.channel_context) if state)
+        if limits is None or requests >= limits.max_requests:
             return 0
         return min(limits.timeout, self.remaining_confirmation_wait, self.remaining_lifetime)
 

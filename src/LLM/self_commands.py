@@ -212,6 +212,8 @@ def describe_command(scope, prefix, app, pipeline_name=None, *, terminal_executi
         context_menu = isinstance(app, app_commands.ContextMenu)
         kind = "context_menu" if context_menu else "slash"
         invocations[kind] = {"availability": app_status, "names": [app.name if context_menu else '/' + app.qualified_name]}
+        if isinstance(app, app_commands.Group):
+            invocations[kind]["requires_subcommand"] = True
         if context_menu:
             invocations[kind]["target"] = app.type.name
     if pipeline_name:

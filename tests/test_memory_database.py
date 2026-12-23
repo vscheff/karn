@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
+from mysql.connector import connection, Error
 from mysql.connector.aio import connect
 
 from src.LLM.memory_tools import MemoryInvocation, mutate_memory
@@ -27,6 +28,7 @@ from tests.test_memory_maintenance import create, model_reply, proposal, retire,
 
 with patch.dict("os.environ", {"CHATGPT_TOKEN": "mock-karn-key"}):
     from src.Cogs.Memory import Memory
+    from src.channel_instructions import ChannelInstructions, Change, InstructionError
 
 
 @unittest.skipUnless(os.getenv("KARN_TEST_MYSQL_PORT"), "disposable MariaDB integration port not configured")
@@ -1547,6 +1549,38 @@ class MemoryDatabaseTests(unittest.IsolatedAsyncioTestCase):
             saved, created = await self.save(self.dm, "Store via the configured database connection.")
             self.assertTrue(created)
             self.assertEqual((await self.service.get(self.dm, saved["memory_id"])).owner_id, self.dm.user_id)
+
+    async def test_channel_instruction_transactions_and_concurrent_changes(self):
+        schema = Path("setup/discord.sql").read_text(encoding="utf-8")
+        await self.sql("CREATE TABLE `Genesis`" + schema.split("CREATE TABLE `Genesis`")[1].split(";")[0])
+        options = self.options | {"database": self.database, "autocommit": False}
+        with connection.MySQLConnection(**options) as conn, connection.MySQLConnection(**options) as other:
+            store, concurrent = ChannelInstructions(conn), ChannelInstructions(other)
+            await self.sql("INSERT INTO Genesis (channel_id, content) VALUES (31, 'legacy'), (32, 'unrelated')")
+            store.save(31, Change("add", "  keep\n indentation  "))
+            original = store.read(31)
+            self.assertEqual(original, ("legacy", "  keep\n indentation  "))
+            concurrent.save(31, Change("add", "new"))
+            with self.assertRaises(InstructionError):
+                store.save(31, Change("clear"), expected=original)
+            self.assertEqual(store.read(31), (*original, "new"))
+            await self.sql("CREATE TRIGGER reject_change BEFORE INSERT ON Genesis FOR EACH ROW "
+                           "BEGIN IF NEW.content = 'fail' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rejected'; END IF; END")
+            with self.assertRaises(Error):
+                store.save(31, Change("set", "fail"))
+            self.assertFalse(conn.in_transaction)
+            self.assertEqual(concurrent.read(31), (*original, "new"))
+            ids = await self.sql("SELECT context_id FROM Genesis WHERE channel_id = 31 ORDER BY context_id")
+            store.save(31, Change("edit", "edited", 2))
+            self.assertEqual(concurrent.read(31), ("legacy", "edited", "new"))
+            self.assertEqual(await self.sql("SELECT context_id FROM Genesis WHERE channel_id = 31 ORDER BY context_id"), ids)
+            store.save(31, Change("remove", number=2))
+            self.assertEqual(concurrent.read(31), ("legacy", "new"))
+            store.save(31, Change("set", "replacement"))
+            self.assertEqual(concurrent.read(31), ("replacement",))
+            store.save(31, Change("clear"))
+            self.assertEqual(concurrent.read(31), ())
+            self.assertEqual(concurrent.read(32), ("unrelated",))
 
     async def test_genesis_order_upgrade_preserves_existing_rows_and_orders_new_additions(self):
         await self.sql("CREATE TABLE Genesis (channel_id bigint NOT NULL, content varchar(4096) NOT NULL) "

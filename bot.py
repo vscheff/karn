@@ -92,6 +92,9 @@ async def on_message(msg):
 
     if msg.content[0] == bot.command_prefix:
         command, *arguments = msg.content.split(None, 1)
+        if command.casefold() == f"{bot.command_prefix}context":
+            # Pipes and --help can be literal parts of an instruction.
+            return await bot.process_commands(msg)
         if command.casefold() in (f"{bot.command_prefix}memory", f"{bot.command_prefix}schedule"):
             if arguments == ["--help"]:
                 msg.content = f"$help {command[1:].casefold()}"

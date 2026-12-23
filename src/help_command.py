@@ -72,6 +72,9 @@ class CustomHelpCommand(HelpCommand):
             return
         await package_message(format_command_help(cmd), self.get_destination(), multi_send=True)
 
+    async def send_group_help(self, group):
+        await self.send_command_help(group)
+
     async def command_not_found(self, name):
         for cmd in self.context.bot.tree.get_commands():
             if cmd.name.casefold() != name.casefold() or cmd.extras.get("hidden"):

@@ -2,31 +2,32 @@ from asyncio import CancelledError, Lock, TimeoutError, sleep
 from collections import OrderedDict
 from dataclasses import dataclass
 from discord import AllowedMentions, ChannelType, ClientException, Embed, File, HTTPException, Interaction, Message
-from discord.app_commands import ContextMenu
+from discord.app_commands import ContextMenu, describe
 from discord.ext.tasks import loop
-from discord.ext.commands import Bot, Cog, Context, errors, hybrid_command
+from discord.ext.commands import Bot, Cog, Context, errors, hybrid_command, hybrid_group
 from discord.utils import DEFAULT_FILE_SIZE_LIMIT_BYTES
 from functools import partial
 from io import BytesIO
 from logging import getLogger
 from math import isfinite
-from mysql.connector.errorcode import ER_DATA_TOO_LONG
-from mysql.connector.errors import DataError
+from mysql.connector.errors import Error as DatabaseError
 from openai import APIError, BadRequestError
 from os import getenv
 from random import choice, randint
-from re import IGNORECASE, match, search, sub
+from re import IGNORECASE, search, sub
 from time import monotonic
 
 
 # Local dependencies
+from src.channel_instructions import Change, ChannelInstructions, InstructionError
 from src.global_vars import FILE_ROOT_DIR
 import src.help_messages as hlp
 from src.LLM.agent import Agent
+from src.LLM.channel_context_tools import CHANNEL_CONTEXT_TOOLS, ChannelContextInvocation
 from src.LLM.client import OpenAIClient
 from src.LLM.confirmation import ConfirmationLimits
-from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MAX_INPUT_TOKENS, MODEL, UNSOLICITED_GENESIS, \
-                            build_context, build_context_from_file, get_token_len, unwrap_discord_reply
+from src.LLM.context import FILE_COMPLETION_TEMP, GENESIS_MESSAGE, MODEL, UNSOLICITED_GENESIS, \
+                            build_context, build_context_from_file, unwrap_discord_reply
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordReadSettings
 from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.memory_context import AutoMemorySettings, add_initial_memories
@@ -58,8 +59,6 @@ DEFAULT_NICE_RESPONSE = "Thanks, I aim to please!"      # Response to "nice" mes
 DEFAULT_DESCRIPTOR = "your humble assistant"            # Self-descriptor to use if file not found
 REPLY_UPPER_LIMIT = 100                                 # Upper limit for unprompted reply chance
 ERROR_MESSAGE = "An error occured while trying to generate your message. Please try again later."
-MAX_CHANNEL_CONTEXT_CHARS = 4096                        # Genesis.content in setup/discord.sql
-CONTEXT_TOO_LONG = "Input genesis message is too long. Context was not set."
 
 @dataclass(frozen=True)
 class Engagement:
@@ -71,9 +70,10 @@ class AI(Cog):
     # param          bot - our client
     # param         conn - connection to the SQL database
     #  attr reply_chance - discretionary opportunity chance per channel, default 1%
-    def __init__(self, bot: Bot, conn, memory_service=None):
+    def __init__(self, bot: Bot, conn, memory_service=None, *, context_conn=None):
         self.bot = bot
         self.conn = conn
+        self.instructions = ChannelInstructions(context_conn if context_conn is not None else conn)
         self.memory_service = memory_service
         self.reply_chance = {}
         self.discretionary_in_flight = set()
@@ -396,6 +396,11 @@ class AI(Cog):
                                             + (SELF_TOOLS if discovery else ()))
         if not chat_completion and discord.can_manage_tasks and "ScheduledTasks" in getattr(self.bot, "cogs", {}):
             tools += TASK_TOOLS
+        channel_state = None
+        if not chat_completion and prompted and not discord.author_is_bot:
+            request = trigger.clean_content if inp_prompt is None else inp_prompt
+            channel_state = ChannelContextInvocation(self.instructions, request, self.confirmation_limits)
+            tools += CHANNEL_CONTEXT_TOOLS
         if terminal:
             tools += (TERMINAL_TOOL,)
         if not prompted and not chat_completion:
@@ -413,7 +418,7 @@ class AI(Cog):
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
                                limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery, terminal=terminal,
-                               memory=memory, on_delivery=on_delivery, engaged=engagement is not None)
+                               memory=memory, channel_context=channel_state, on_delivery=on_delivery, engaged=engagement is not None)
 
         channel_context = []
 
@@ -513,86 +518,66 @@ class AI(Cog):
             finally:
                 speech_origin.reset(token)
 
-    # $set_context command used to set the genesis message of a channel
-    @hybrid_command(help=hlp.SET_CONTEXT_FULL,
-                    brief="Set a new genesis message",
-                    aliases=["context"])
-    async def set_context(self, ctx, *, message: str=None):
-        content = message
-        # Consume leading command options and preserve the rest as written. -o is a legacy alias.
-        while content and (option := match(r"\s*-([co]+)(?:\s|\Z)", content)):
-            if 'c' in option[1]:
-                content = None
-                break
-            content = content[option.end():]
-        token_len = self.save_channel_context(ctx.channel.id, content, replace=True)
-
-        if token_len is None:
-            return await ctx.send(CONTEXT_TOO_LONG)
-        if content is None:
-            return await ctx.send("System context message has been reset to default settings")
-
-        await ctx.send(f"New genesis message of length {token_len} has been set!")
-
-    @hybrid_command(help=hlp.ADD_CONTEXT_FULL,
-                    brief="Add additional system context")
-    async def add_context(self, ctx, *, message: str):
-        token_len = self.save_channel_context(ctx.channel.id, message)
-        if token_len is None:
-            return await ctx.send(CONTEXT_TOO_LONG)
-
-        await ctx.send(f"New system context message of length {token_len} has been added!")
-
-    def save_channel_context(self, channel_id, content, *, replace=False):
-        token_len = 0
-        if content is not None:
-            if len(content) > MAX_CHANNEL_CONTEXT_CHARS:
-                return None
-            token_len = get_token_len({"role": "developer", "content": content})
-            if token_len > MAX_INPUT_TOKENS:
-                return None
-
-        cursor = get_cursor(self.conn)
-        try:
-            if replace:
-                cursor.execute("DELETE FROM Genesis WHERE channel_id = %s", [channel_id])
-            if content is not None:
-                cursor.execute("INSERT INTO Genesis (channel_id, content) VALUES (%s, %s)", [channel_id, content])
-            self.conn.commit()
-        except Exception as error:
-            self.conn.rollback()
-            if isinstance(error, DataError) and error.errno == ER_DATA_TOO_LONG:
-                return None
-            raise
-        finally:
-            cursor.close()
-
-        return token_len
-
     def read_channel_context(self, channel_id):
-        cursor = get_cursor(self.conn)
-        try:
-            cursor.execute("SELECT content FROM Genesis WHERE channel_id = %s ORDER BY context_id", [channel_id])
-            return [row[0] for row in cursor.fetchall()]
-        finally:
-            cursor.close()
-    
-    @add_context.error
-    async def add_context_error(self, ctx, error):
-        if isinstance(error, errors.MissingRequiredArgument):
-            await ctx.send("You must include a system context message with this command.\n"
-                           "Example: `$add_context Respond using only Lovecraftian speech`\n\n"
-                           "Please use `$help add_context` for more information.")
-            error.handled = True
+        return self.instructions.read(channel_id)
 
-    @hybrid_command(help=hlp.VIEW_CONTEXT_FULL,
-                    brief="View system context messages")
-    async def view_context(self, ctx):
-        if not (context := self.read_channel_context(ctx.channel.id)):
-            await ctx.send("No system context messages set for this channel. Try using `$add_context` first!")
-        else:
-            response = "\n* ".join(context)
-            await ctx.send(f"System context messages for this channel:\n* {response}")
+    @hybrid_group(help=hlp.CONTEXT_FULL, brief="View or change channel instructions", case_insensitive=True)
+    async def context(self, ctx):
+        if ctx.subcommand_passed:
+            return await ctx.send("Unknown operation.\n" + hlp.CONTEXT_FULL)
+        await self.show_instructions(ctx)
+
+    @context.command(name="view", help="Show all saved channel instructions in order.")
+    async def context_view(self, ctx):
+        await self.show_instructions(ctx)
+
+    async def show_instructions(self, ctx):
+        if not is_slash_command(ctx) and ctx.view.read_rest().strip():
+            return await ctx.send(hlp.CONTEXT_FULL)
+        try:
+            items = self.read_channel_context(ctx.channel.id)
+        except DatabaseError:
+            return await ctx.send("I couldn't read the channel instructions. Please try again.")
+        if not items:
+            return await ctx.send("I'm using my default personality. Try `$context set Keep replies short.`")
+        text = "\n\n".join(f"Channel instruction {i}\n{item}" for i, item in enumerate(items, 1))
+        options = {"allowed_mentions": AllowedMentions.none(), "suppress_embeds": True}
+        if "```" in text or len(text.encode("utf-16-le")) // 2 + 8 > 2000:
+            return await ctx.send(file=File(BytesIO(text.encode()), filename="channel-instructions.txt"), **options)
+        await ctx.send(f"```\n{text}\n```", **options)
+
+    @context.command(name="set", rest_is_raw=True, help="Replace all channel instructions with the supplied text.")
+    @describe(instructions="New channel instructions, replacing all current instructions")
+    async def context_set(self, ctx, *, instructions: str):
+        await self.change_instructions(ctx, "set", instructions)
+
+    @context.command(name="add", rest_is_raw=True, help="Append one instruction after the existing channel instructions.")
+    @describe(instructions="Additional channel instruction to save")
+    async def context_add(self, ctx, *, instructions: str):
+        await self.change_instructions(ctx, "add", instructions)
+
+    @context.command(name="clear", help="Remove all channel instructions and restore my default personality.")
+    async def context_clear(self, ctx):
+        if not is_slash_command(ctx) and ctx.view.read_rest().strip():
+            return await ctx.send(hlp.CONTEXT_FULL)
+        await self.change_instructions(ctx, "clear")
+
+    @context.command(name="help", help="Show how to view and change channel instructions.")
+    async def context_help(self, ctx):
+        await ctx.send(hlp.CONTEXT_FULL)
+
+    async def change_instructions(self, ctx, operation, instructions=None):
+        if instructions and not is_slash_command(ctx) and instructions[0].isspace():
+            # rest_is_raw retains the separator. Keep all subsequent indentation and line breaks.
+            instructions = instructions[2:] if instructions.startswith("\r\n") else instructions[1:]
+        try:
+            self.instructions.save(ctx.channel.id, Change(operation, instructions))
+        except InstructionError as error:
+            return await ctx.send(str(error))
+        except DatabaseError:
+            return await ctx.send("I couldn't confirm the change. Check `$context` before trying again.")
+        await ctx.send({"set": "Channel instructions replaced.", "add": "Channel instruction added.",
+                        "clear": "Channel instructions cleared. I'm back to my default personality."}[operation])
 
     @hybrid_command(help=hlp.IGNORE_FULL,
                     brief="Toggle unprompted responses")
@@ -660,13 +645,14 @@ class AI(Cog):
         return bool(not rows or rows[0][0])
 
     def read_channel_settings(self, channel_id):
-        cursor = get_cursor(self.conn)
+        cursor = get_cursor(self.instructions.conn)
         try:
             unprompted = self.channel_unprompted_replies_enabled(cursor, channel_id)
             cursor.execute("SELECT EXISTS(SELECT 1 FROM Genesis WHERE channel_id = %s)", [channel_id])
             return {"unprompted_replies_enabled": unprompted, "custom_context_configured": bool(cursor.fetchone()[0])}
         finally:
             cursor.close()
+            self.instructions.conn.rollback()
 
     def unsolicited_enabled(self, msg):
         cursor = get_cursor(self.conn)

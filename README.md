@@ -35,7 +35,7 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 
 On startup, Karn checks for the `Memories` table and applies the additive `setup/migrations/001_memories.sql` migration if needed. To apply it with a separate schema account, run `mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/001_memories.sql"`. Use this migration for existing installs. The fresh-install dump contains table drops. Standard backups of the `discord` database include the memory table.
 
-For an existing `Genesis` table without `context_id`, apply `mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/002_genesis_order.sql"` before starting this version. The migration preserves channel context text and gives each row an order. New additions follow that order.
+For an existing `Genesis` table without `context_id`, apply `mariadb -u YOUR_SCHEMA_USER -p discord -e "source setup/migrations/002_genesis_order.sql"` before starting this version. The migration preserves channel instructions and gives each row an order. New additions follow that order.
 
 Karn applies `setup/migrations/003_memory_embeddings.sql` on startup when the memory table needs embedding columns. The migration adds nullable columns and keeps memory IDs, content, revisions, and access metadata. If your runtime account lacks ALTER permission, apply the migration once with your schema account and restart Karn. Karn uses keyword search until the columns are available. Existing and restored memories can be searched as soon as Karn starts.
 
@@ -102,7 +102,7 @@ When another Discord bot explicitly prompts Karn, Karn can read authorized remin
 
 On the Responses path, Karn can increase reasoning effort or adjust verbosity when it would materially improve the request. Changes apply to later turns of that invocation and count against the usual execution budgets.
 
-Karn can use the internal `stylize` tool when a complete reply would benefit from focused work on its voice or format. Channel developer messages guide that choice. The rewriter receives the prepared reply and style directions in one independent, tool-free model request. That request counts against the invocation's existing request and time budgets.
+Karn can use the internal `stylize` tool when a complete reply would benefit from focused work on its voice or format. Channel instructions guide that choice. The rewriter receives the prepared reply and style directions in one independent, tool-free model request. That request counts against the invocation's existing request and time budgets.
 
 Karn accepts `stylize` as the sole custom call in a turn once the substantive work is complete. A mixed turn returns a rejection for `stylize` while the other calls follow the usual execution and confirmation rules. An accepted call ends the agent run with the rewrite or the prepared reply if rewriting fails. The reply goes through ordinary Discord delivery. Karn checks protected content such as code, numbers, mentions, and links. It preserves numbered citation lines and checks that explicit source links stay grouped with their original paragraph's figures and dates. The agent log records the outcome and rewrite usage.
 
@@ -114,11 +114,27 @@ Code Interpreter can use up to three supported documents or data files of up to 
 
 OpenAI enforces a shared hosted call limit on each Responses request. Karn carries the remaining allowance forward and stops offering image generation after an image call reaches the invocation's image allowance. A single response may still run multiple image calls within its shared limit. The separate Discord delivery limits cap posts and downloads. Search, image generation, and Python containers can incur charges in addition to ordinary model tokens. The invocation timeout stops local processing, and OpenAI may still finish a request that was already submitted. See [OpenAI tool pricing](https://developers.openai.com/api/docs/pricing#built-in-tools).
 
-Karn loads the channel's configured developer messages for each conversation request. They take precedence over Karn's default persona, style, level of detail, and formatting. Application permissions and tool rules still apply. Use `$view_context` to see the saved messages in order, `$set_context` to replace them, and `$add_context` to append another message. File-style prompts (`$prompt -f`) use their own instructions and file examples.
-
 Karn also has the ability to detect "rude" and "nice" messages that he will send custom responses to without making a request to the LLM. You can configure what messages he considers "rude" and "nice" by using the `$tee` command to add lines to `rude` or `nice`. For example, the command `$tee nice I like you` will add the phrase "I like you" to the phrases Karn considers "nice". Any message that triggers a reponse from Karn and contains the phrase "I like you" will recieve a response from the "nice" responses. To configure Karn's responses to "rude" and "nice" messages, use the `$tee` command to add lines to `respond_rude` or `respond_nice` respectively. Karn will select a random line from the appropriate file to respond with. This functionality is not triggered when explicitly using the `$prompt` command, which will always make a request to the LLM.
 
 Karn will modify the response from the LLM to replace descriptors of himself with customizable descriptors. You can add additional descriptors by using the `$tee` command to add lines to `descriptor`. For example, using the command `$tee descriptor a funny guy` will allow Karn to describe himself as "a funny guy". So, if the LLM generates a response like "As an AI, I aim to assist you.", Karn will modify the message to instead be "As a funny guy, I aim to assist you." Descriptors will be chosen at random from the `descriptor.txt` file.
+
+### Channel Instructions
+
+Each channel, thread, and DM has its own ordered list of instructions. They can override Karn's default personality, tone, detail, and formatting. Application permissions and tool rules still apply.
+
+| Command | What it does |
+| --- | --- |
+| `$context` or `$context view` | Show every saved instruction in order. Long lists arrive as a text file. |
+| `$context set Speak like a medieval peasant.` | Replace all instructions with the supplied text. |
+| `$context add Use metric units.` | Append one instruction, keeping the others. |
+| `$context clear` | Remove all instructions and restore Karn's default personality. |
+| `$context help` | Show usage and examples. |
+
+Choose **view**, **set**, **add**, **clear**, or **help** under `/context` for the same operations. Commands save directly and preserve line breaks and indentation. Each instruction can contain up to 4,096 characters. The combined limit is 12,288 characters, with a separate limit on how much of a conversation the instructions can occupy. You can still view, shorten, or clear an older list that exceeds a limit.
+
+You can also ask Karn what his channel instructions say or how they affect his replies. “Answer this like a pirate” applies once. “From now on, speak like a pirate here” asks for a lasting change. To keep other preferences, try “Remove the instruction about baseball.”
+
+In a directly prompted agent conversation, Karn uses `get_channel_context` to review the saved instructions and `update_channel_context` to propose a change. Only the requester can approve it here. Cancelling, letting the buttons expire, or changing the instructions while approval is pending prevents the proposal from being saved. Changes apply to new conversations, including the next request in this channel. File-style prompts (`$prompt -f`) and scheduled tasks use separate instructions.
 
 ### Self-Discovery
 
@@ -126,7 +142,7 @@ In an explicit Responses prompt, Karn can look up command names, aliases, catego
 
 Terminal entries also show whether a command is available through `execute_command` in the current invocation and how its file effects are authorized. The same policy governs discovery and execution.
 
-Karn can also report its current agent tools and model. Application commands are listed separately from tools the agent can use. `get_server_settings` exposes static prefixes and two values from the authorized originating guild channel, whether unprompted replies are enabled and whether custom context exists. The channel lookup reads only the existence of custom context.
+Karn can also report its current agent tools and model. Application commands are listed separately from tools the agent can use. `get_server_settings` exposes static prefixes and two values from the authorized originating guild channel, whether unprompted replies are enabled and whether channel instructions are saved. This settings lookup returns only their presence.
 
 Build information is available when a deployment supplies `KARN_VERSION`, `KARN_BUILD_COMMIT` (full Git hash), `KARN_BUILD_TIMESTAMP` (ISO 8601 with a timezone), or `KARN_RELEASE`. Those values describe the deployed build. Without a deployment stamp, Karn reports build information as unavailable and can still report the running model and dependency versions.
 
@@ -288,15 +304,13 @@ Many commands feature Pipeline support, allowing you to "pipe" the output from o
 Contained here is an exhaustive explanation of Karn's standard commands (excluding hidden commands) sorted by category.
 
 ### AI
-- `add_context` - Adds additional system context messages for a channel. This can be used to fine-tune Karn's behaviour within a given channel. For example, if you wanted Karn to always discuss baseball within his responses in a channel you could use the command: `$add_context You always talk about baseball, even if it doesn't fit the conversation`. Note, this command simply adds additional system context messages. It does not overwrite or remove any previously set or added system context messages. So, if you previously added a system context message such as "You never talk about baseball", the responses generated may continue to not include baseball related text.
+- `context` - [View, replace, append, or clear channel instructions](#channel-instructions). Use `$context help` for examples.
 - `generate` - Sends your prompt directly to the OpenAI Images API and posts the result as a Discord attachment. For example, `$generate a presidential election in Minecraft` creates one image. Use `-c` for 1 to 8 images and `-v` to show the submitted prompt in spoiler tags, as in `$gen -c 3 -v two cat scientists discovering a new element`. You can also use `/generate` or select **Generate image** from a message's context menu. The command uses `CHATGPT_TOKEN` and requires permission to attach files. `AGENT_IMAGE_GENERATION` and `AGENT_MAX_GENERATED_IMAGES` apply only to natural-language requests.
 - `ignore` - This command toggles whether Karn should respond to your messages without being prompted. By default Karn has the ability to respond to all users in all channels without being prompted. To prevent Karn from sending unprompted responses to any user in a given channel, use the `-c` command flag. 
 - `join` - Instructs Karn to join your current voice channel. Note, this command is not required to use to the `$say` command, as Karn will temporarily join your voice channel to execute the `$say` command if he is not already present. Using the `join` command prevents Karn from continually joining/leaving if members of your voice channel are using mutliple `$say` commands. Additionally, when Karn is a member of your current voice channel, any responses you trigger from Karn's Chat Completion or Line Response functionality will be read aloud in your voice channel.
 - `leave` - Instructs Karn to leave your current voice channel. Note, Karn will automatically leave a voice channel when he detects he is the only member of the voice channel.
 - `prompt` - Generates a response from the LLM. The command uses Responses by default. Use `-f` to generate a response in the style of a file, as in `$prompt -f dracula`. Use `-c` to request a Chat Completions response, as in `$prompt -c What is the answer to Life, the Universe, and Everything?`. The command has the aliases `$chat` and `$promt`.
 - `say` - Generates text-to-speech for a given message and plays the message aloud in your voice channel. If Karn is not present in your voice channel, he will temporarily join the channel to play the message. You can specify playback speed by using the `-s` command flag and specifying a speed as a float: `$say -s 1.33 Say this faster`. By default, Karn will use OpenAI's "Onyx" voice. You can specify a different supported voice by using the `-v` command flag: `$say -v shimmer I sound... different somehow`. Use `$help say` to view a list of supported voices.
-- `set_context` - Replaces the channel's saved developer messages with the supplied text, preserving its line breaks and indentation. Invoke it without arguments or with `-c` to clear the channel's settings. The legacy leading `-o` option is also accepted for replacement.
-- `view_context` - View all system context messages for a channel.
 
 ### DailyLoop
 - `daily` - Allows you to configure the daily messages that are sent to a channel. By default, Karn will not send a daily message to any channel. By using this command you can specify what category of daily messages you want to be sent to a channel. For example, if you want a channel to receive a random fact each day, use the command `$daily fact`. If you later decide you would also like to receive a "word of the day" within the same channel, use the command `$daily word`. Use `$help daily` to view a list of all available categores. Each day Karn will chose a random category from the enabled categories in a channel, and send a message from that category. To add all available categories to a channel, use the `-a` command flag. If you wish to configure the daily message settings for a channel other than the channel you're sending the command within, use the `-c` command flag. For example, if you want Karn to send a daily fact to #general, use the command: `$daily -c #general fact`. To stop sending messages from a given category, use the `-d` command flag: `$daily -d fact`. To view all categories currently enabled for a channel, use the `-l` command flag. To configure multiple categories within one command, use the `-m` flag with a comma-seperated list of categories: `$daily -m fact, word`. You can trigger the immediate retreival of a daily message by using the `-t` command flag. The time at which Karn will send the daily message is determined between 0:00 and 00:59. During this time, Karn will select a weighted-random hour from 1-23 for each channel. Hour 12 is most likely to be chosen, with each hour away from 12 being less likely. The minute/second the message is sent is determined by when the `daily_loop` function is started, which is shortly after the program is started.
@@ -388,7 +402,7 @@ Ask “Every Monday morning, research Linux news and summarize it here” or use
 Every day at 03:00 Eastern Time all files in each server's directory are backed up. In addition, the entire SQL database is backed up. Any of the following items can be restored if you have erroneously deleted/altered them:
 - Files in your server's directory
 - Hats
-- System Context Messages
+- Channel Instructions
 - Daily Message settings
 
 Should you require any data recovery assistance, please contact me, @vertical\_bar, on Discord.
@@ -408,7 +422,7 @@ Karn steals his name from a [time-travelling silver golem](https://mtg.wiki/page
 - [x] Code Wordle game to remove it as a dependency
 - [ ] Configurable SQL database name
 - [ ] Allow for remote SQL Server
-- [ ] Configurable Genesis System Context Message
+- [x] Configurable Channel Instructions
 - [ ] Configurable Line Response prefix
 - [ ] Configurable command prefix
 - [ ] Configurable bot name

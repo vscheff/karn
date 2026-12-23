@@ -35,7 +35,8 @@ async def add_cogs(bot, conn):
     store = MemoryStore()
     await store.initialize()
     memory = MemoryService(store)
-    ai = AI(bot, conn, memory_service=memory)
+    context_conn = connect_to_sql_database(connection_timeout=4, read_timeout=4, write_timeout=4)
+    ai = AI(bot, conn, memory_service=memory, context_conn=context_conn)
     embedding = EmbeddingSettings.from_env()
     memory.embeddings = MemoryEmbeddings(store, ai.agent.client.sdk, embedding)
     maintenance = None

@@ -8,9 +8,16 @@ This command has the following flags:
 * **-m**: Indicates your subcommand argument is a comma-separated list of elements.
 \tExample: `$add -m Monster a Go-Go, Birdemic, Batman & Robin`'''
 
-ADD_CONTEXT_FULL = \
-'''Add additional system context messages for this channel. This can help get the bot to behave in a more specific manner.
-Example: `$add_context You always talk about baseball, even if it doesn't fit the conversation.`'''
+CONTEXT_FULL = '''Manage channel instructions here. Changes apply to future conversations.
+`$context` or `$context view` shows the saved instructions in order.
+`$context set <instructions>` replaces them all.
+`$context add <instructions>` adds one at the end.
+`$context clear` restores my default personality.
+`$context help` shows this guide.
+
+Try `$context set Speak like a medieval peasant.` or `$context add Use metric units.`
+You can also choose a subcommand under `/context`. Commands save immediately.
+If you ask me in conversation to change channel instructions, I'll show the change for approval first.'''
 
 BOT_FULL = \
 '''Returns the least voted items.
@@ -434,13 +441,6 @@ This command has the following flags:
 * **-c**: Specify a number of results to return [default={count}].
 \tExample: `search -c 10 Sam Hyde`'''
 
-SET_CONTEXT_FULL = \
-'''Replace the saved developer messages for this channel. Use this to set Karn's personality, tone, and reply format.
-Example: `$set_context you must answer all prompts in J. R. R. Tolkien's writing style`
-
-Use `$set_context -c` or invoke the command without arguments to restore the default behavior.
-The legacy leading `-o` flag also replaces the saved channel messages.'''
-
 SET_DEFAULT_FULL = \
 '''Set the default hat for this channel.
 Example: `$set_default movies`'''
@@ -534,7 +534,6 @@ VIEW_FULL = \
 To view a hat other than the channel's default hat, include it as an argument.
 Example: `$view movies`'''
 
-VIEW_CONTEXT_FULL = "View the system context message(s) for this channel."
 
 WC_FULL = \
 '''Returns the line count, word count, and character count for a given file.
