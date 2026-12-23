@@ -1,4 +1,4 @@
-from asyncio import CancelledError, Lock, TimeoutError, sleep, wait_for
+from asyncio import CancelledError, Lock, TimeoutError, sleep
 from collections import OrderedDict
 from dataclasses import dataclass
 from discord import AllowedMentions, ChannelType, ClientException, Embed, File, HTTPException, Interaction, Message
@@ -12,11 +12,10 @@ from logging import getLogger
 from math import isfinite
 from mysql.connector.errorcode import ER_DATA_TOO_LONG
 from mysql.connector.errors import DataError
-from os import getenv, name as os_name
+from openai import APIError, BadRequestError
+from os import getenv
 from random import choice, randint
 from re import IGNORECASE, match, search, sub
-from requests import post
-from socket import SO_REUSEADDR, SOL_SOCKET, socket
 from time import monotonic
 
 
@@ -32,7 +31,7 @@ from src.LLM.discord_access import DiscordInvocation, DiscordReadError, DiscordR
 from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.memory_context import AutoMemorySettings, add_initial_memories
 from src.LLM.memory_tools import MEMORY_TOOLS, MemoryInvocation
-from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage
+from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage, decode_generated_image
 from src.LLM.reminder_tools import REMINDER_LIFECYCLE_TOOLS
 from src.LLM.scheduled_task_tools import TASK_TOOLS
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
@@ -40,16 +39,10 @@ from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAUL
 from src.LLM.usage import attempt, speech_origin
 from src.LLM.terminal_tools import TERMINAL_TOOL, TerminalInvocation
 from src.LLM.tools import DISENGAGE_TOOL, SILENCE_TOOL, SILENT_DECISIONS, TOOLS
-from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SOCKET_PORT, SOCKET_TIMEOUT, SUPPORTED_SPEEDS, \
-                      SUPPORTED_VOICES, get_cursor, get_flags, get_id_from_mention, get_json_from_socket, \
-                      is_slash_command, package_message, run_blocking, send_tts_if_in_vc, smart_typing, text_to_speech
+from src.utils import DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE, SUPPORTED_SPEEDS, SUPPORTED_VOICES, get_cursor, get_flags, \
+                      get_id_from_mention, is_slash_command, package_message, run_blocking, send_tts_if_in_vc, \
+                      smart_typing, text_to_speech
 from src.util_objects import BoTracker
-
-LEONARDO_API_KEY = getenv("LEONARDO_TOKEN")
-LEONARDO_WEBHOOK_AUTH = getenv("LEONARDO_WEBHOOK")
-
-DEFAULT_LEONARDO_MODEL = "b2614463-296c-462a-9586-aafdb8f00e36"
-LEONARDO_URL = "https://cloud.leonardo.ai/api/rest/v1/generations"
 
 # Project specific constants
 MIN_MESSAGE_LEN = 4                                     # Minimum message length bot will respond to
@@ -138,81 +131,67 @@ class AI(Cog):
                     brief="Generate an image",
                     aliases=["gen"])
     async def generate(self, ctx, *, query: str):
-        flags, prompt = get_flags(query, join=True, make_dic=True, no_args=['p', 'v'])
+        # Strip command options without splitting and rejoining the user's prompt.
+        flags = {}
+
+        def take_option(option):
+            key, *value = option[0].split()
+            flags[key] = value[0] if value else None
+            return ""
+
+        prompt = sub(r"(?<!\S)(?:-c(?:\s+\S+)?|-[a-zA-Z])(?!\S)\s*", take_option, query).strip()
+        if flags.keys() - {"-c", "-v"}:
+            return await ctx.send("Unknown image option. Use `$help generate` for more information.")
 
         if not prompt:
             return await ctx.send("You must include a prompt used to generate the image. Please use `$help generate` for more information.")
 
         try:
-            num_images = int(flags.get('c', 1))
+            num_images = int(flags.get('-c', 1))
             if not 1 <= num_images <= 8:
                 raise ValueError
-        except ValueError:
+        except (TypeError, ValueError):
             return await ctx.send("Invalid argument given for number of images. "
                                   "Please use a valid integer. Use `$help generate` for more information.")
 
-        _, generation, error = await self.request_images(ctx, prompt, num_images, enhance_prompt='p' not in flags)
-        if error:
-            return await ctx.send(error)
+        if not ctx.bot_permissions.attach_files:
+            return await ctx.send("I need permission to attach files in this channel to generate images.")
 
-        await self.send_generated_images(ctx.send, generation)
-
-        if 'v' in flags:
-            await ctx.send(f"||{generation['prompt']}||")
-
-    async def request_images(self, ctx, prompt, num_images=1, enhance_prompt=True):
         msg = await ctx.send(f"Generating your image{'' if num_images == 1 else 's'}...")
-        headers = {
-            'accept': 'application/json',
-            'authorization': f'Bearer {LEONARDO_API_KEY}',
-            'content-type': 'application/json',
-        }
-        json_data = {
-            "enhancePrompt": enhance_prompt,
-            'modelId': DEFAULT_LEONARDO_MODEL,
-            'num_images': num_images,
-            "presetStyle": "DYNAMIC",
-            'prompt': prompt,
-        }
-
-        generation_id = generation = None
+        settings = self.native_settings
+        user = ctx.interaction.user if is_slash_command(ctx) else ctx.author
+        delivered = 0
         try:
             async with smart_typing(ctx), self.image_generation_lock:
-                with socket() as listener:
-                    listener.setblocking(False)
-                    if os_name != 'nt':
-                        listener.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
-                    listener.bind(("127.0.0.1", SOCKET_PORT))
-                    listener.listen(1)
-                    with attempt("leonardo", "image", DEFAULT_LEONARDO_MODEL, images_requested=num_images) as call:
-                        response = call.response = await run_blocking(post, LEONARDO_URL, headers=headers, json=json_data,
-                                                                      timeout=SOCKET_TIMEOUT, allow_redirects=False)
-                    job = response.json()
-                    if "error" in job and response.status_code < 500:
-                        return None, None, "Unable to generate that image. Try modifying your prompt."
+                with attempt("images", "image", settings.image_model, images_requested=num_images) as call:
+                    response = call.response = await self.agent.client.sdk.images.generate(
+                        prompt=prompt, n=num_images, model=settings.image_model, quality=settings.image_quality,
+                        output_format="png", safety_identifier=NativeInvocation.safety_identifier(user.id))
 
-                    response.raise_for_status()
-                    generation_id = job["sdGenerationJob"]["generationId"]
-                    if not isinstance(generation_id, str) or not generation_id:
-                        raise ValueError("Leonardo did not return a generation ID")
-                    generation = await wait_for(get_json_from_socket(listener, LEONARDO_WEBHOOK_AUTH, generation_id),
-                                                timeout=SOCKET_TIMEOUT)
-
-            if not generation["images"]:
-                return generation_id, None, "Unable to retrieve image. Please try again later."
-            return generation_id, generation, None
-        except TimeoutError:
-            return generation_id, None, "Unable to retrieve image. Please try again later."
-        except PermissionError:
-            return generation_id, None, "An error occured, please try again."
+            images = getattr(response, "data", None)
+            if not isinstance(images, list):
+                images = []
+            for item in images[:num_images]:
+                image, error = await run_blocking(decode_generated_image, getattr(item, "b64_json", None),
+                                                  attachment_limit(ctx), delivered + 1)
+                if error:
+                    continue
+                await send_native_result(ctx, image)
+                delivered += 1
+        except BadRequestError:
+            return await ctx.send("Unable to generate that image. Try modifying your prompt.")
+        except (APIError, TimeoutError, HTTPException):
+            # Report partial delivery below if a later upload failed.
+            pass
         finally:
-            if not generation or not generation.get("images") or not is_slash_command(ctx):
+            if not delivered or not is_slash_command(ctx):
                 await msg.delete(delay=0)
 
-    @staticmethod
-    async def send_generated_images(send, generation):
-        for image in generation["images"]:
-            await send(image["url"])
+        if delivered < num_images:
+            await ctx.send("I couldn't confirm delivery of all images." if delivered else
+                           "Unable to retrieve image. Please try again later.")
+        if delivered and '-v' in flags:
+            await package_message(f"||{prompt}||", ctx, allowed_mentions=AllowedMentions.none())
 
     @generate.error
     async def generate_error(self, ctx, error):
@@ -402,10 +381,9 @@ class AI(Cog):
         native = None
         if not chat_completion:
             attachments = tuple(trigger.attachments) if prompted and not trigger.author.bot and trigger.author.id == ctx.author.id else ()
-            guild_limit = getattr(ctx.guild, "filesize_limit", DEFAULT_FILE_SIZE_LIMIT_BYTES)
             post = partial(send_native_result, ctx, discord=discord, on_delivery=on_delivery)
             native = NativeInvocation(self.native_settings, post,
-                                      attachment_limit=getattr(ctx, "filesize_limit", guild_limit), inputs=attachments)
+                                      attachment_limit=attachment_limit(ctx), inputs=attachments)
         discovery = None if chat_completion or not prompted else SelfDiscovery(self.build_metadata, self.read_channel_settings)
         terminal = None
         if not chat_completion and prompted and discord.guild_id is not None:
@@ -789,6 +767,10 @@ class AI(Cog):
         finally:
             self.pending_engaged.pop(channel_id, None)
             self.discretionary_in_flight.discard(channel_id)
+
+def attachment_limit(ctx):
+    return getattr(ctx, "filesize_limit", getattr(ctx.guild, "filesize_limit", DEFAULT_FILE_SIZE_LIMIT_BYTES))
+
 
 async def send_native_result(ctx, result, *, discord=None, on_delivery=None):
     if discord:

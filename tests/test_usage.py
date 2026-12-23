@@ -314,19 +314,32 @@ class SpecializedTests(PromptTestCase):
         self.assertEqual(usage_report.analyze(lines(logs), {})["parent_outcomes"], {"delivered": 1, "remain_silent": 2})
         self.ctx.send.assert_awaited_once()
 
-    async def test_leonardo_and_tts_without_media_or_network(self):
-        rejected = Mock(status_code=400)
-        rejected.json.return_value = {"error": SECRET}
-        with self.assertLogs("discord.karn.usage", "INFO") as logs, patch("src.Cogs.AI.socket"), \
-                patch("src.Cogs.AI.run_blocking", return_value=rejected) as post, \
+    async def test_direct_images_record_only_image_usage(self):
+        usage = {"input_tokens": 8, "output_tokens": 30, "input_tokens_details": {"text_tokens": 8, "image_tokens": 0}}
+        self.sdk.images = SimpleNamespace(generate=AsyncMock(return_value=SimpleNamespace(usage=usage, data=[])))
+        with self.assertLogs("discord.karn.usage", "INFO") as logs:
+            await self.cog.generate.callback(self.cog, self.ctx, query=SECRET)
+        image, = events(logs)
+        self.assertEqual((image["api"], image["mode"], image["purpose"]), ("images", "direct", "image"))
+        self.assertEqual((image["coverage"], image["status"], image["image_text_in"]), ("reported", "completed", 8))
+        self.assertNotIn(SECRET, dumps(image))
+        report = usage_report.analyze(lines(logs), PRICES)
+        self.assertEqual(report["generation"]["attempts"], 0)
+        self.assertEqual(report["by"]["api"]["images"]["known_totals"]["image_output"], 30)
+        self.assertEqual(report["all"]["estimated_by_component"], {"image_output": 30 * 30 / 1e6})
+        self.assertEqual(report["all"]["unpriced_components"], {"image_input": 1})
+
+    async def test_images_and_tts_without_media_or_network(self):
+        self.sdk.images = SimpleNamespace(generate=AsyncMock(side_effect=TimeoutError(SECRET)))
+        with self.assertLogs("discord.karn.usage", "INFO") as logs, \
                 patch.object(utils.OPENAI_CLIENT.audio.speech, "create", side_effect=TimeoutError(SECRET)) as speak:
-            await self.cog.request_images(self.ctx, SECRET, 3)
+            await self.cog.generate.callback(self.cog, self.ctx, query=f"-c 3 {SECRET}")
             with self.assertRaises(TimeoutError):
                 await utils.text_to_speech(SECRET, None)
-        post.assert_awaited_once()
+        self.sdk.images.generate.assert_awaited_once()
         speak.assert_called_once()
         image, speech = events(logs)
-        self.assertEqual((image["images_requested"], image["status"], speech["characters"]), (3, "failed", len(SECRET)))
+        self.assertEqual((image["images_requested"], image["status"], speech["characters"]), (3, "timeout", len(SECRET)))
         self.assertTrue(image["model"])
         self.assertNotIn(SECRET, dumps(events(logs)))
         self.assertEqual(usage_report.analyze(lines(logs), PRICES)["all"]["unpriced_attempts"], 2)

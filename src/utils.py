@@ -1,6 +1,5 @@
 from asyncio import get_running_loop, sleep
 import discord
-from json import loads
 from mysql.connector.errors import OperationalError
 from openai import OpenAI
 import os
@@ -25,11 +24,6 @@ SUPPORTED_VOICES = ("alloy", "ash", "coral", "echo", "fable", "onyx", "nova", "s
 SUPPORTED_SPEEDS = (0.25, 4.0)
 DEFAULT_TTS_VOICE = "onyx"
 DEFAULT_TTS_SPEED = 1.05
-
-SOCKET_PORT = 8008
-SOCKET_TIMEOUT = 8
-SOCKET_BUFF_SIZE = 1024
-MAX_WEBHOOK_BYTES = 1_000_000
 
 
 # Ensures the SQL database is still connected, and returns a cursor from that connection
@@ -88,26 +82,6 @@ def get_id_from_mention(mention):
         return None
 
     return match.group(1)
-
-async def get_json_from_socket(listener, auth, generation_id):
-    event_loop = get_running_loop()
-    while True:
-        conn, _ = await event_loop.sock_accept(listener)
-        with conn:
-            conn.setblocking(False)
-            data = bytearray()
-            while message := await event_loop.sock_recv(conn, SOCKET_BUFF_SIZE):
-                data.extend(message)
-                if len(data) > MAX_WEBHOOK_BYTES:
-                    raise ValueError("Image webhook payload is too large")
-
-        json_data = loads(data)
-        if not auth or json_data.get("authorization") != f"Bearer {auth}":
-            raise PermissionError
-
-        generation = json_data["content"]["data"]["object"]
-        if generation.get("id") == generation_id:
-            return generation
 
 def get_lines_from_file(guild_id, filename, join=False, stdin=None):
     if not stdin:

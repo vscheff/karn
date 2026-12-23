@@ -6,7 +6,7 @@ from io import BytesIO
 from json import dumps, loads
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, MagicMock, Mock, mock_open, patch
+from unittest.mock import AsyncMock, Mock, mock_open, patch
 
 from discord import ChannelType, Intents, Permissions
 from httpx2 import AsyncClient, MockTransport, Request, Response
@@ -24,7 +24,6 @@ with patch.dict("os.environ", {"CHATGPT_TOKEN": "mock-karn-key"}):
     from src.Cogs.AI import AI, MAX_CHANNEL_CONTEXT_CHARS
     from src.Cogs.Query import Query
     from src.Cogs.Reminder import Reminder, ReminderOperationError, Reminders
-    from src.utils import get_json_from_socket
 
 
 class PromptTestCase(unittest.IsolatedAsyncioTestCase):
@@ -68,7 +67,8 @@ class PromptTestCase(unittest.IsolatedAsyncioTestCase):
         if message.guild is self.guild:
             self.members[message.author.id] = SimpleNamespace(id=message.author.id, bot=message.author.bot, guild=self.guild)
         return SimpleNamespace(bot=self.bot, author=message.author, guild=message.guild, channel=message.channel,
-                               typing=typing, send=AsyncMock(), interaction=None, message=message)
+                               bot_permissions=Permissions(attach_files=True), typing=typing, send=AsyncMock(),
+                               interaction=None, message=message)
 
     async def history(self, *, before, after, oldest_first):
         # Return the entire snapshot to exercise the builder's defensive ID check as well as the API boundary.
@@ -1144,29 +1144,120 @@ class PromptTests(PromptTestCase):
         await self.prompt()
         self.ctx.send.assert_awaited_once_with("Sorry I am unable to assist currently. Please try again later.")
 
-    async def test_generate_command_still_uses_leonardo(self):
-        generation = {"images": [{"url": "https://example.test/generated.png"}]}
-        with patch.object(self.cog, "request_images", new=AsyncMock(return_value=("job-1", generation, None))) as request:
-            await AI.generate.callback(self.cog, self.ctx, query="-p silver golem")
 
-        request.assert_awaited_once_with(self.ctx, "silver golem", 1, enhance_prompt=False)
-        self.ctx.send.assert_awaited_once_with("https://example.test/generated.png")
+class GenerateTests(PromptTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sdk.images = SimpleNamespace(generate=AsyncMock())
+        self.progress = self.ctx.send.return_value
+
+    async def generate(self, query):
+        await AI.generate.callback(self.cog, self.ctx, query=query)
+
+    async def test_direct_images_request_and_attachments(self):
+        from tests.test_native_tools import generated, png
+
+        self.cog.native_settings = replace(self.cog.native_settings, image_model="gpt-image-2", image_quality="high")
+        prompt = "Two  silver golems\nunder @everyone's banner"
+        images = [png("red"), png("blue")]
+        requests, uploads = [], []
+
+        def provider(request):
+            requests.append((request.url.path, loads(request.content)))
+            return Response(200, json={"created": 1, "data": [{"b64_json": generated(data).result} for data in images]})
+
+        async def send(*args, file=None, **kwargs):
+            if file:
+                uploads.append((file.filename, file.fp.read()))
+            return self.progress
+
+        self.ctx.send.side_effect = send
+        async with AsyncOpenAI(api_key="mock-karn-key", base_url="https://example.test/v1", max_retries=0,
+                               http_client=AsyncClient(transport=MockTransport(provider))) as sdk:
+            self.cog.agent.client = OpenAIClient(sdk)
+            await self.generate(f"-v -c 2 {prompt}")
+
+        self.assertEqual(len(requests), 1)
+        path, body = requests[0]
+        self.assertEqual(path, "/v1/images/generations")
+        self.assertEqual((body["prompt"], body["model"], body["quality"], body["n"], body["output_format"]),
+                         (prompt, "gpt-image-2", "high", 2, "png"))
+        self.assertEqual(uploads, [("karn-image-1.png", images[0]), ("karn-image-2.png", images[1])])
+        self.assertEqual(self.ctx.send.await_args_list[0].args, ("Generating your images...",))
+        self.progress.delete.assert_awaited_once_with(delay=0)
+        self.assertEqual(self.ctx.send.await_args.args, (f"||{prompt}||",))
+        self.assertFalse(self.ctx.send.await_args.kwargs["allowed_mentions"].everyone)
+
+    async def test_message_menu_uses_invoker_and_defaults(self):
+        from src.LLM.native_tools import NativeInvocation
+        from tests.test_native_tools import generated, png
+
+        message = self.message(self.bot_user, "a glass owl")
+        self.ctx.interaction = SimpleNamespace(channel=SimpleNamespace(typing=typing), user=self.author)
+        self.sdk.images.generate.return_value = SimpleNamespace(data=[SimpleNamespace(b64_json=generated(png()).result)])
+        self.ctx.author = message.author
+        self.cog.generate.cog = self.cog
+        with patch("src.Cogs.AI.Context.from_interaction", return_value=self.ctx):
+            await self.cog.generate_from_message(self.ctx.interaction, message)
+
+        request = self.sdk.images.generate.await_args.kwargs
+        self.assertEqual((request["prompt"], request["n"]), (message.content, 1))
+        self.assertEqual(request["safety_identifier"], NativeInvocation.safety_identifier(self.author.id))
+        self.assertIn("file", self.ctx.send.await_args.kwargs)
         self.sdk.responses.create.assert_not_awaited()
+        self.sdk.chat.completions.create.assert_not_awaited()
 
+    async def test_invalid_options_or_empty_prompt_make_no_request(self):
+        for query in ("", "-v", "-c 2", "-c 0 sky", "-c 9 sky", "-c many sky", "sky -c", "-p silver golem"):
+            with self.subTest(query=query):
+                self.ctx.send.reset_mock()
+                await self.generate(query)
+                self.ctx.send.assert_awaited_once()
+                self.assertIn("$help generate", self.ctx.send.await_args.args[0])
+                self.sdk.images.generate.assert_not_awaited()
 
-class WebhookTests(unittest.IsolatedAsyncioTestCase):
-    async def test_late_webhook_for_another_generation_is_ignored(self):
-        def webhook(generation_id):
-            return dumps({"authorization": "Bearer test-auth", "content": {"data": {"object": {"id": generation_id}}}}).encode()
+    async def test_missing_attachment_permission_prevents_paid_request(self):
+        self.ctx.bot_permissions.attach_files = False
+        await self.generate("silver golem")
+        self.sdk.images.generate.assert_not_awaited()
+        self.ctx.send.assert_awaited_once()
+        self.assertIn("permission to attach files", self.ctx.send.await_args.args[0])
 
-        listener = Mock()
-        loop = SimpleNamespace(sock_accept=AsyncMock(side_effect=[(MagicMock(), None), (MagicMock(), None)]),
-                               sock_recv=AsyncMock(side_effect=[webhook("old-job"), b"", webhook("current-job"), b""]))
-        with patch("src.utils.get_running_loop", return_value=loop):
-            result = await get_json_from_socket(listener, "test-auth", "current-job")
+    async def test_partial_result_posts_valid_image_and_reports_shortfall(self):
+        from tests.test_native_tools import generated, png
 
-        self.assertEqual(result, {"id": "current-job"})
-        self.assertEqual(loop.sock_accept.await_count, 2)
+        self.sdk.images.generate.return_value = SimpleNamespace(data=[
+            SimpleNamespace(b64_json=None), SimpleNamespace(b64_json=generated(png()).result)])
+        await self.generate("silver golem -c 2")
+        self.assertEqual(self.sdk.images.generate.await_args.kwargs["prompt"], "silver golem")
+        self.assertIn("file", self.ctx.send.await_args_list[1].kwargs)
+        self.ctx.send.assert_awaited_with("I couldn't confirm delivery of all images.")
+
+    async def test_cancelled_generation_cleans_up_progress_and_propagates(self):
+        self.sdk.images.generate.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await self.generate("silver golem")
+        self.progress.delete.assert_awaited_once_with(delay=0)
+        self.ctx.send.assert_awaited_once()
+
+    async def test_bad_request_timeout_and_missing_or_invalid_images(self):
+        from tests.test_native_tools import generated, png
+
+        self.ctx.filesize_limit = 32
+        request = Request("POST", "https://example.test/v1/images/generations")
+        rejected = BadRequestError("private", response=Response(400, request=request), body=None)
+        for result in (rejected, TimeoutError(), None, SimpleNamespace(data=None), SimpleNamespace(data=[]),
+                       SimpleNamespace(data=[SimpleNamespace(b64_json="invalid!")]),
+                       SimpleNamespace(data=[SimpleNamespace(b64_json=generated(png()).result)])):
+            with self.subTest(result=result):
+                self.ctx.send.reset_mock()
+                self.sdk.images.generate.side_effect = [result]
+                await self.generate("-v -c 8 private")
+                self.assertEqual(self.sdk.images.generate.await_args.kwargs["n"], 8)
+                self.progress.delete.assert_awaited_once_with(delay=0)
+                self.assertEqual(self.ctx.send.await_count, 2)
+                self.assertEqual(self.ctx.send.await_args.args[0], "Unable to generate that image. Try modifying your prompt."
+                                 if result is rejected else "Unable to retrieve image. Please try again later.")
 
 
 class CardImageTests(unittest.IsolatedAsyncioTestCase):

@@ -14,11 +14,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 GENERATION = ("responses", "chat_completions")
-APIS = (*GENERATION, "embeddings", "tts", "leonardo")
+APIS = (*GENERATION, "embeddings", "tts", "images")
 MODES = ("prompted", "engaged", "discretionary", "scheduled", "monitoring", "maintenance", "direct")
 PURPOSES = ("initial", "continuation", "stylization", "maintenance", "retrieval", "search", "sync", "backfill",
             "embedding", "speech", "image")
-STATUS = ("completed", "incomplete", "failed", "refused", "timeout", "cancelled", "accepted")
+STATUS = ("completed", "incomplete", "failed", "refused", "timeout", "cancelled")
 COVERAGE = ("reported", "partial", "invalid", "missing", "unmetered")
 COUNTERS = ("input", "cached", "writes", "ordinary", "writes_30m", "writes_12h", "output", "reasoning",
             "inputs", "characters", "images_requested", "searches", "image_input", "image_output", "image_cached",
@@ -91,9 +91,7 @@ def price(event, prices):
     elif api == "tts":
         charge("speech", event.get("characters") if event["status"] == "completed" else None,
                prices.get("tts_per_million_characters", {}).get(event.get("model")))
-    elif api == "leonardo":
-        unknown.add("leonardo")
-    else:
+    elif api in GENERATION:
         rates = prices.get("generation_per_million_tokens", {}).get(model, {}).get(tier, {})
         if event.get("invalid_total"):
             rates = {}
@@ -127,28 +125,31 @@ def price(event, prices):
         if event.get("container_action") or event.get("container_observed") or (
                 event.get("container_request") and event["status"] != "completed"):
             unknown.add("container")
-        if event.get("image_action") or event.get("image_input") or event.get("image_output"):
-            image = prices.get("image_per_million_tokens", {}).get(event.get("image_model"), {}).get(tier, {})
-            pixels = event.get("image_pixels_out")
-            if pixels is None and event.get("image_text_out") is None:
-                pixels = event.get("image_output")
-            if event.get("image_text_out") or (pixels is not None and pixels != event.get("image_output")):
-                unknown.add("image_output")
-            else:
-                charge("image_output", pixels, image.get("output"))
-            if event.get("image_action") and not event.get("image_output"):
-                unknown.add("image_usage")
-            inputs = [event.get("image_" + kind + "_in") for kind in ("text", "pixels")]
-            cached = [event.get("image_" + kind + "_cached") for kind in ("text", "pixels")]
-            if (None in inputs + cached or sum(inputs) != event.get("image_input")
-                    or sum(cached) != event.get("image_cached") or any(a < b for a, b in zip(inputs, cached))):
-                unknown.add("image_input")
-            else:
-                for kind, value, hit in zip(("text", "pixels"), inputs, cached):
-                    charge("image_" + kind, value - hit, image.get(kind))
-                    charge("image_" + kind + "_cached", hit, image.get(kind + "_cached"))
-        elif "image_generation" in offered and (event.get("image_input") is None or event.get("image_output") is None):
+
+    if api == "images" or event.get("image_action") or event.get("image_input") or event.get("image_output"):
+        if api == "images":
+            tier = "default"
+        image = prices.get("image_per_million_tokens", {}).get(event.get("image_model"), {}).get(tier, {})
+        pixels = event.get("image_pixels_out")
+        if pixels is None and event.get("image_text_out") is None:
+            pixels = event.get("image_output")
+        if event.get("image_text_out") or (pixels is not None and pixels != event.get("image_output")):
+            unknown.add("image_output")
+        else:
+            charge("image_output", pixels, image.get("output"))
+        if (api == "images" or event.get("image_action")) and not event.get("image_output"):
             unknown.add("image_usage")
+        inputs = [event.get("image_" + kind + "_in") for kind in ("text", "pixels")]
+        cached = [event.get("image_" + kind + "_cached") for kind in ("text", "pixels")]
+        if (None in inputs + cached or sum(inputs) != event.get("image_input")
+                or sum(cached) != event.get("image_cached") or any(a < b for a, b in zip(inputs, cached))):
+            unknown.add("image_input")
+        else:
+            for kind, value, hit in zip(("text", "pixels"), inputs, cached):
+                charge("image_" + kind, value - hit, image.get(kind))
+                charge("image_" + kind + "_cached", hit, image.get(kind + "_cached"))
+    elif "image_generation" in event.get("hosted", []) and (event.get("image_input") is None or event.get("image_output") is None):
+        unknown.add("image_usage")
     return amounts, unknown
 
 
@@ -274,7 +275,8 @@ def analyze(lines, prices, start=None, end=None):
     groups = defaultdict(lambda: defaultdict(list))
     actual, results = Counter(), {}
     models = {"gpt-6-luna", "tts-1", "text-embedding-3-small", "text-embedding-3-large"}
-    for key in ("generation_per_million_tokens", "tts_per_million_characters", "embedding_per_million_tokens"):
+    for key in ("generation_per_million_tokens", "tts_per_million_characters", "embedding_per_million_tokens",
+                "image_per_million_tokens"):
         models.update(prices.get(key, {}))
     all_rows = []
     for event in events.values():

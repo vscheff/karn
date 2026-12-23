@@ -228,16 +228,13 @@ To flip multiple coins simultaneously, include an integer argument.
 Example: `$flip 3`'''
 
 GENERATE_FULL = \
-'''Generate an image from a given prompt
+'''Send your prompt directly to the OpenAI Images API and receive an image attachment.
 Example: `$generate a presidential election in minecraft`
-**Note:** By default this command will use AI to "enhance" your prompt by adding more detail and context.
 
 This command has the following flags:
-* **-c**: Specify the number of images to generate. Must be in range [1, 8].
+* **-c**: Specify the number of images to generate, from 1 to 8. Defaults to 1.
 \tExample: `$generate -c 3 two cat scientists discovering a new element`
-* **-p**: Use the raw prompt text for generation without any prompt enhancement.
-\tExample: `$generate -p a hand with seven fingers`
-* **-v**: Response will include the prompt used for generation. If used with the `-p` command flag, this will simply be the query itself.
+* **-v**: Show the submitted prompt in spoiler tags.
 \tExample: `$generate -v a white horse`'''
 
 GREP_FULL = \

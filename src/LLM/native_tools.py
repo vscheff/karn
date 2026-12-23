@@ -93,6 +93,23 @@ class NativeFile:
     data: bytes = field(repr=False)
 
 
+def decode_generated_image(encoded, attachment_limit, number):
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((attachment_limit + 2) // 3):
+        return None, "invalid_image" if not encoded else "attachment_limit"
+
+    try:
+        data = b64decode(encoded, validate=True)
+        if len(data) > attachment_limit:
+            return None, "attachment_limit"
+        with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP"]) as image:
+            extension = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}[image.format]
+            image.verify()
+    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError):
+        return None, "invalid_image"
+
+    return NativeFile(f"karn-image-{number}.{extension}", data), None
+
+
 class ArtifactValidationError(ValueError):
     """An invalid container file response with a fixed log reason."""
 
@@ -379,23 +396,12 @@ class NativeInvocation:
         if attempted >= self.settings.max_images or not session.remaining_seconds:
             self.deliveries[key] = "delivery_limit"
             return
-        if not isinstance(encoded, str) or len(encoded) > 4 * ((self.attachment_limit + 2) // 3):
-            self.deliveries[key] = "invalid_image" if not encoded else "attachment_limit"
+        image, error = decode_generated_image(encoded, self.attachment_limit, attempted + 1)
+        if error:
+            self.deliveries[key] = error
             return
 
-        try:
-            data = b64decode(encoded, validate=True)
-            if len(data) > self.attachment_limit:
-                self.deliveries[key] = "attachment_limit"
-                return
-            with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP"]) as image:
-                extension = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}[image.format]
-                image.verify()
-        except (ValueError, OSError, Image.DecompressionBombError):
-            self.deliveries[key] = "invalid_image"
-            return
-
-        await self.deliver(key, NativeFile(f"karn-image-{attempted + 1}.{extension}", data))
+        await self.deliver(key, image)
 
     async def deliver_container_files(self, sdk, session, output):
         for entry in output:

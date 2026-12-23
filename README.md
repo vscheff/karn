@@ -23,15 +23,13 @@ Click [here](https://discord.com/oauth2/authorize?client_id=847511176476753942) 
 - PIP
 - mySQL/MariaDB
 - ffmpeg
-- Webserver running on the same machine
 
 ### Installation
 1. Fill `setup/BLANK.env` file with all relevant environment variables (these are explained in the next section)
 2. Rename `BLANK.env` to `.env` and move to the main directory (same directory as `bot.py`)
 3. Install required Python libaries: `pip install -r requirements.txt`
 4. For a fresh install, create the `discord` database and import `setup/discord.sql` with the MariaDB or MySQL client. For example, run `mariadb -u YOUR_USER -p discord -e "source setup/discord.sql"` from the repository.
-5. Move `setup/leonardo_hook.php` into your webserver's directory
-6. Start the bot with `python3 bot.py`
+5. Start the bot with `python3 bot.py`
 
 ### Upgrading an Existing Database
 
@@ -57,8 +55,6 @@ Upgrade all reminder dispatchers before creating recurring series. Existing rows
 - `CHATGPT_TOKEN` - API Token from openai.com
 - `SQL_USER` - Username for MariaDB account
 - `SQL_PASSWORD` - Password for MariaDB account
-- `LEONARDO_TOKEN` - API Token from leonardo.ai
-- `LEONARDO_WEBHOOK` - Authorization Token that Leonardo will use for the webhook
 - `AGENT_MAX_REQUESTS` - Maximum OpenAI requests per prompt (default 16)
 - `AGENT_MAX_TOOL_CALLS` - Maximum custom tool calls per prompt, including rejected calls (default 32)
 - `AGENT_MAX_SECONDS` - Active time limit for context construction, model requests, and tool execution (default 240 seconds)
@@ -71,10 +67,10 @@ Upgrade all reminder dispatchers before creating recurring series. Existing rows
 - `AGENT_MAX_CONFIG_CHANGES` - Maximum successful adaptive configuration changes per prompt (default 2, set to 0 to disable)
 - `AGENT_WEB_SEARCH`, `AGENT_IMAGE_SEARCH`, `AGENT_IMAGE_GENERATION`, `AGENT_CODE_INTERPRETER` - Enable individual hosted tools (`true` by default). Image search requires web search.
 - `AGENT_MAX_NATIVE_TOOL_CALLS` - Shared OpenAI hosted tool allowance per invocation (default 16, set to 0 to disable hosted tools)
-- `AGENT_MAX_GENERATED_IMAGES` - Generated image delivery limit and threshold for removing image generation from later requests (default 1)
+- `AGENT_MAX_GENERATED_IMAGES` - Hosted image delivery limit and threshold for removing image generation from later requests (default 1)
 - `AGENT_MAX_SEARCH_IMAGES` - Maximum search image deliveries per invocation (default 3)
 - `AGENT_MAX_ARTIFACTS`, `AGENT_MAX_ARTIFACT_MIB` - Code Interpreter artifact retrieval limits (default 5 files and 25 MiB total, subject to Discord's per-file limit)
-- `AGENT_IMAGE_MODEL`, `AGENT_IMAGE_QUALITY` - Image generation settings (default `gpt-image-2.5-flare`, `medium`). Models include `gpt-image-2` and `gpt-image-2.5-sunburst`. Quality accepts `auto`, `low`, `medium`, or `high`.
+- `AGENT_IMAGE_MODEL`, `AGENT_IMAGE_QUALITY` - Image generation settings for both `$generate` and natural-language requests (default `gpt-image-2.5-flare`, `medium`). Models include `gpt-image-2` and `gpt-image-2.5-sunburst`. Quality accepts `auto`, `low`, `medium`, or `high`.
 - `AGENT_CODE_INTERPRETER_MEMORY` - Container memory tier (default `1g`, also accepts `4g`, `16g`, or `64g`)
 - `AGENT_DISCORD_AWARENESS`, `AGENT_DISCORD_SEARCH` - Enable Discord retrieval tools and their guild search capability (both default `true`).
 - `AGENT_MAX_DISCORD_REQUESTS`, `AGENT_MAX_DISCORD_MESSAGES` - Up to 40 logical Discord requests and 250 historical messages in tool results per invocation by default. Discord HTTP retries can occur within a request.
@@ -112,7 +108,7 @@ Karn accepts `stylize` as the sole custom call in a turn once the substantive wo
 
 In liue of building context from channel messages, you can instead use a file from your server's directory to build context by using the `-f` flag and specifying a file. Doing so will prompt Karn to reply with a line similar to the lines present in the file. For example, to send a response in the style of lines from file named "dracula": `$prompt -f dracula`. Note, this tends to work better with files that have many lines compared to files with a small number of lines. Further, if the lines contained in the file are excessively derogatory or offensive in nature, the LLM will often refuse to generate a response in the style of that file.
 
-On the Responses path, Karn can search the web for current information, show existing images with source links, generate or edit an image, and use OpenAI's sandboxed Python for analysis and downloadable files. Scryfall card lookups and reminders continue to use Karn's custom tools. You can still run `$generate` (Leonardo), `$image` (DuckDuckGo), and `$weather` (OpenWeather) directly.
+On the Responses path, Karn can search the web for current information, show existing images with source links, generate or edit an image, and use OpenAI's sandboxed Python for analysis and downloadable files. Scryfall card lookups and reminders continue to use Karn's custom tools. You can still run `$generate` (OpenAI Images API), `$image` (DuckDuckGo), and `$weather` (OpenWeather) directly.
 
 Code Interpreter can use up to three supported documents or data files of up to 8 MiB each from the triggering request. Image attachments in that request remain available as image input. Karn keeps containers scoped to the invocation and posts generated artifacts as Discord attachments. It deletes known temporary resources after use when safe. OpenAI expires inactive containers after 20 minutes and the uploaded input files after one hour if cleanup cannot run.
 
@@ -293,7 +289,7 @@ Contained here is an exhaustive explanation of Karn's standard commands (excludi
 
 ### AI
 - `add_context` - Adds additional system context messages for a channel. This can be used to fine-tune Karn's behaviour within a given channel. For example, if you wanted Karn to always discuss baseball within his responses in a channel you could use the command: `$add_context You always talk about baseball, even if it doesn't fit the conversation`. Note, this command simply adds additional system context messages. It does not overwrite or remove any previously set or added system context messages. So, if you previously added a system context message such as "You never talk about baseball", the responses generated may continue to not include baseball related text.
-- `generate` - Generates an image from a given prompt using Leonardo. For example, if you want an image of a Minecraft presidential election you could use the command: `$generate a presidential election in Minecraft`. By default, this command will only generate one image. If you want more than one image, use the `-c` command flag and specify the number of images: `$generate -c 3 two cat scientists discovering a new element`. Note, Leonardo will use AI to "enhance" your given prompt by default. This generally results in better generated images. However, if you want to avoid this, use the `-p` command flag. This command can be invoked with the alias `$gen`. By using the `-v` command flag the bot will include the enhanced prompt in the response. Note: when combining the `-p` and the `-v` command flag, the prompt will simply be the user's input query. Additionally, this command can be invoked as a message command.
+- `generate` - Sends your prompt directly to the OpenAI Images API and posts the result as a Discord attachment. For example, `$generate a presidential election in Minecraft` creates one image. Use `-c` for 1 to 8 images and `-v` to show the submitted prompt in spoiler tags, as in `$gen -c 3 -v two cat scientists discovering a new element`. You can also use `/generate` or select **Generate image** from a message's context menu. The command uses `CHATGPT_TOKEN` and requires permission to attach files. `AGENT_IMAGE_GENERATION` and `AGENT_MAX_GENERATED_IMAGES` apply only to natural-language requests.
 - `ignore` - This command toggles whether Karn should respond to your messages without being prompted. By default Karn has the ability to respond to all users in all channels without being prompted. To prevent Karn from sending unprompted responses to any user in a given channel, use the `-c` command flag. 
 - `join` - Instructs Karn to join your current voice channel. Note, this command is not required to use to the `$say` command, as Karn will temporarily join your voice channel to execute the `$say` command if he is not already present. Using the `join` command prevents Karn from continually joining/leaving if members of your voice channel are using mutliple `$say` commands. Additionally, when Karn is a member of your current voice channel, any responses you trigger from Karn's Chat Completion or Line Response functionality will be read aloud in your voice channel.
 - `leave` - Instructs Karn to leave your current voice channel. Note, Karn will automatically leave a voice channel when he detects he is the only member of the voice channel.
@@ -410,7 +406,6 @@ Karn steals his name from a [time-travelling silver golem](https://mtg.wiki/page
 - [ ] Move file directories into SQL tables
 - [ ] Make blank `$prompt` command work better
 - [x] Code Wordle game to remove it as a dependency
-- [ ] Configurable webserver settings
 - [ ] Configurable SQL database name
 - [ ] Allow for remote SQL Server
 - [ ] Configurable Genesis System Context Message

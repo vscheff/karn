@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError
-from requests.exceptions import Timeout
 
 
 logger = getLogger("discord.karn.usage")
@@ -87,22 +86,27 @@ def normalize(usage, api, model):
     return fields, "missing" if usage is None else status
 
 
-def hosted_usage(response, tools):
-    usage = field(response, "tool_usage")
-    image = field(usage, "image_gen")
+def image_usage(image):
     inputs, cached = field(image, "input_tokens_details"), field(image, "cached_tokens_details")
     outputs = field(image, "output_tokens_details")
-    output = field(response, "output")
-    if not isinstance(output, (tuple, list)):
-        output = ()
-    actions = [field(item, "type") for item in output]
-    hosted = {"searches": field(field(usage, "web_search"), "num_requests"),
-              "image_input": field(image, "input_tokens"), "image_cached": field(image, "cached_tokens"),
+    values = {"image_input": field(image, "input_tokens"), "image_cached": field(image, "cached_tokens"),
               "image_output": field(image, "output_tokens"), "image_text_in": field(inputs, "text_tokens"),
               "image_pixels_in": field(inputs, "image_tokens"), "image_text_cached": field(cached, "cached_text_tokens"),
               "image_pixels_cached": field(cached, "cached_image_tokens"),
               "image_text_out": field(outputs, "text_tokens"), "image_pixels_out": field(outputs, "image_tokens")}
-    result = {k: v if count(v) else None for k, v in hosted.items()}
+    return {k: v if count(v) else None for k, v in values.items()}
+
+
+def hosted_usage(response, tools):
+    usage = field(response, "tool_usage")
+    image = field(usage, "image_gen")
+    output = field(response, "output")
+    if not isinstance(output, (tuple, list)):
+        output = ()
+    actions = [field(item, "type") for item in output]
+    result = image_usage(image)
+    searches = field(field(usage, "web_search"), "num_requests")
+    result["searches"] = searches if count(searches) else None
     container = next((t["container"] for t in tools if t["type"] == "code_interpreter"), None)
     generation = next((t for t in tools if t["type"] == "image_generation"), {})
     result.update(hosted_present=usage is not None, search_action="web_search_call" in actions,
@@ -117,12 +121,10 @@ def hosted_usage(response, tools):
 def outcome(response, api, error):
     if isinstance(error, CancelledError):
         return "cancelled"
-    if isinstance(error, (TimeoutError, APITimeoutError, Timeout)):
+    if isinstance(error, (TimeoutError, APITimeoutError)):
         return "timeout"
     if error is not None or response is None:
         return "failed"
-    if api == "leonardo":
-        return "accepted" if 200 <= response.status_code < 300 else "failed"
     if api == "chat_completions":
         choices = field(response, "choices")
         if not isinstance(choices, (tuple, list)) or not choices:
@@ -159,8 +161,8 @@ def attempt(api, purpose, model, *, parent=None, mode="direct", index=1, totals=
         try:
             elapsed = monotonic() - started
             reply = call.response
-            usage = field(reply, "usage") if api not in ("tts", "leonardo") else None
-            resolved = model_name(field(reply, "model")) if reply is not None and api not in ("tts", "leonardo") else None
+            usage = field(reply, "usage") if api != "tts" else None
+            resolved = model_name(field(reply, "model")) if reply is not None and api != "tts" else None
             tier = field(reply, "service_tier") if api in ("responses", "chat_completions") else None
             if tier not in ("default", "priority", "flex", "scale", "auto", "fast", "ultrafast"):
                 tier = None
@@ -180,6 +182,11 @@ def attempt(api, purpose, model, *, parent=None, mode="direct", index=1, totals=
                             coverage[key + "_reported"] += 1
                 if api == "responses":
                     metrics.update(hosted_usage(reply, tools))
+            elif api == "images":
+                values = image_usage(usage)
+                metrics.update(values, image_model=model_name(model))
+                state = "missing" if usage is None else "partial" if None in (
+                    values["image_input"], values["image_output"]) else "reported"
             elif api == "embeddings":
                 tokens = field(usage, "prompt_tokens")
                 call.tokens = tokens if count(tokens) else None
@@ -187,14 +194,11 @@ def attempt(api, purpose, model, *, parent=None, mode="direct", index=1, totals=
                 state = "missing" if usage is None else "reported" if call.tokens is not None else "invalid"
             code = error.status_code if isinstance(error, APIStatusError) else None
             name = model_name(model)
-            if api == "leonardo":
-                code = field(reply, "status_code")
-                name = model if fullmatch(r"[0-9a-f-]{36}", model) else None
             status = outcome(reply, api, error)
             category = None
             if status == "failed":
                 category = "http" if code else "connection" if isinstance(error, APIConnectionError) else "provider"
-            elif status not in ("completed", "accepted"):
+            elif status != "completed":
                 category = status
             event = dict(v=1, time=datetime.now(timezone.utc).isoformat(), event=uuid4().hex, parent=parent,
                          mode=mode, api=api, purpose=purpose, index=max(1, index), model=name, resolved=resolved,
