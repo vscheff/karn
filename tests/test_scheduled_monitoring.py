@@ -12,11 +12,13 @@ from src.LLM.scheduled_task_tools import MONITOR_RESULT
 from src.LLM.session import AgentLimits
 from src.LLM.tools import ToolDispatcher
 from src.memory_store import MemoryStore
+from src.scheduled_task_recurrence import parse_task_schedule
 from src.scheduled_task_store import MAX_CRITERIA, MAX_NOTIFICATION, MAX_OBSERVATION, MonitorResult, ScheduledTaskStore, as_utc
 from tests.test_llm_agent import call, response
 from tests.test_native_tools import search_call
 from tests.test_scheduled_task_tools import NAMES, ONCE, TaskConversation, target
-from tests.test_scheduled_tasks import HISTORY, STARTED, ScheduledDatabaseFixture, ScheduledTaskRunner, ScheduledTasks
+from tests.test_scheduled_tasks import HISTORY, STARTED, ScheduledDatabaseFixture, ScheduledFixture, \
+                                       ScheduledTaskRunner, ScheduledTasks
 
 
 MONITOR = {"objective": "Check the authoritative project release page.", "when": None,
@@ -34,6 +36,40 @@ def report(outcome, observation=None, notification=None):
 
 def request_data(request):
     return loads(request["input"][1]["content"])["monitoring"]
+
+
+class MonitoringDeliveryTests(ScheduledFixture):
+    def setUp(self):
+        super().setUp()
+        scheduled, anchor, rule = parse_task_schedule("every 5m", STARTED - timedelta(minutes=5),
+                                                      self.settings.min_interval_seconds)
+        self.task = replace(self.task, scheduled_at=scheduled, anchor_at=anchor, recurrence_json=rule.serialize(),
+                            notification_criteria=MONITOR["notification_criteria"])
+
+    async def test_notification_strips_raw_web_citations_and_preserves_markdown_links(self):
+        link = "[Release notes](https://example.test/release)"
+        marker = "\ue200cite\ue202turn323345news12\ue202turn323345news13\ue201"
+        self.sdk.responses.create.return_value = response(search_call(), report("notify", CHANGED, f"{ALERT} {link}\n{marker}"))
+
+        await self.runner.execute(self.task)
+
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(self.channel.send.await_args.args, (f"**Scheduled task #1**\n{ALERT} {link}",))
+        self.assertEqual(self.store.finish.await_args.args[1:3], ("delivered", "notified"))
+
+        tools = self.sdk.responses.create.await_args.kwargs["tools"]
+        tool = next(tool for tool in tools if tool.get("name") == "monitor_result")
+        self.assertIn("Markdown links", tool["parameters"]["properties"]["notification"]["description"])
+
+    async def test_citation_only_notification_does_not_count_as_delivery(self):
+        marker = "\ue200cite\ue202turn323345news12\ue201"
+        self.sdk.responses.create.return_value = response(search_call(), report("notify", CHANGED, marker))
+
+        await self.runner.execute(self.task)
+
+        self.channel.send.assert_not_awaited()
+        self.store.begin_delivery.assert_not_awaited()
+        self.assertEqual(self.store.finish.await_args.args[1:3], ("failed", "blank_response"))
 
 
 class MonitoringTests(TaskConversation, ScheduledDatabaseFixture):

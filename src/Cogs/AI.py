@@ -34,6 +34,7 @@ from src.LLM.memory_context import AutoMemorySettings, add_initial_memories
 from src.LLM.memory_tools import MEMORY_TOOLS, MemoryInvocation
 from src.LLM.native_tools import NativeInvocation, NativeSettings, SearchImage, decode_generated_image
 from src.LLM.reminder_tools import REMINDER_LIFECYCLE_TOOLS
+from src.LLM.response_text import strip_raw_citations
 from src.LLM.scheduled_task_tools import TASK_TOOLS
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery, build_metadata
 from src.LLM.session import AgentLimits, AgentSession, DEFAULT_REASONING, DEFAULT_VERBOSITY
@@ -475,6 +476,7 @@ class AI(Cog):
         if session.status == "context_missing":
             return await ctx.send("Input file not found. Use `$ls` to view available input files.")
         reply = session.reply if file_context else unwrap_discord_reply(session.reply, trigger, session.user_id)
+        reply = strip_raw_citations(reply)
         on_delivery = session.on_delivery if reply.strip() else None
         delivery_notice = get_native_delivery_notice(session.native)
         if session.status != "completed":

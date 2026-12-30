@@ -14,6 +14,7 @@ from src.LLM.context import MODEL, build_scheduled_context
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError
 from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.native_tools import NativeInvocation, env_enabled
+from src.LLM.response_text import strip_raw_citations
 from src.LLM.scheduled_task_tools import MONITOR_RESULT
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery
 from src.LLM.session import AgentLimits, AgentSession, ScheduledInvocation
@@ -82,7 +83,10 @@ class ScheduledDestination:
 
 
 def result_text(task, reply):
-    result = f"**Scheduled task #{task.id}**\n{reply.strip()}"
+    reply = strip_raw_citations(reply).strip()
+    if not reply:
+        raise ScheduledTaskError("blank_response", "The scheduled response contains no text to post.")
+    result = f"**Scheduled task #{task.id}**\n{reply}"
     if len(result) <= MAX_MSG_LEN:
         return result
     suffix = "\n\n[Output truncated]"
@@ -171,13 +175,13 @@ class ScheduledTaskRunner:
                 outcome = "observation_updated" if result.outcome == "silent" else "unverified"
                 await self.finish(task, result.outcome, outcome, expected=expected, agent_status=session.status, **monitoring)
                 return
+            content = result_text(task, reply)
             if not await self.store.begin_delivery(task):
                 logger.info("Scheduled task id=%s invocation=%s outcome=claim_changed_before_delivery", task.id, invocation_id)
                 return
             expected = "delivering"
             async with timeout(SEND_SECONDS):
-                message = await scope.origin.send(result_text(task, reply), allowed_mentions=AllowedMentions.none(),
-                                                  suppress_embeds=True)
+                message = await scope.origin.send(content, allowed_mentions=AllowedMentions.none(), suppress_embeds=True)
                 message_id = message.id
             outcome = "notified" if task.monitoring else "posted"
             pause = False

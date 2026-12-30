@@ -17,6 +17,7 @@ from PIL import Image
 
 from src.LLM.client import OpenAIClient
 from src.LLM.native_tools import MAX_INPUT_FILE_BYTES, NativeInvocation, NativeSettings
+from src.LLM.response_text import render_response_text
 from src.LLM.session import AgentLimits, AgentSession
 from src.LLM.tools import TOOLS
 from tests.test_ai_cog import PromptTestCase
@@ -101,6 +102,15 @@ def mock_files(sdk, payloads, *, metadata=None, headers_by_file=None):
                                                            content=SimpleNamespace(with_streaming_response=stream_response)),
                                      delete=AsyncMock())
     return stream_response.retrieve
+
+
+class ResponseTextTests(unittest.TestCase):
+    def test_refusal_and_fallback_strip_truncated_raw_markers(self):
+        refusal = "I couldn't verify the claim."
+        raw_text = refusal + "\ue200cite\ue202turn323345news12"
+        self.assertEqual(render_response_text((), {}, {}, {}, fallback=raw_text), (refusal, False))
+        output = (message({"type": "refusal", "refusal": raw_text}),)
+        self.assertEqual(render_response_text(output, {}, {}, {}), (refusal, False))
 
 
 class NativePromptTests(PromptTestCase):

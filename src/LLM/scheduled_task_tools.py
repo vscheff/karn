@@ -42,7 +42,8 @@ MONITOR_RESULT = Tool(
     {"outcome": text("Notify when criteria are met, silent for a reliable check without an alert, inconclusive if uncertain.",
                      required=True, choices=("notify", "silent", "inconclusive")),
      "observation": text("Concise replacement state for the next check. Required unless inconclusive, then null.", MAX_OBSERVATION),
-     "notification": text("User-facing Discord message with useful sources for notify. Otherwise null.", MAX_NOTIFICATION)},
+     "notification": text("User-facing Discord message for notify, otherwise null. "
+                          "Cite sources as explicit Markdown links using their URLs.", MAX_NOTIFICATION)},
     monitor_result, uses_session=True, available_properties=monitor_properties)
 
 

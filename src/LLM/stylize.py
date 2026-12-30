@@ -6,7 +6,7 @@ from time import monotonic
 
 from openai import APIError, APITimeoutError
 
-from src.LLM.response_text import PRIVATE_FILE_URL, RAW_MARKER, WEB_LINK, public_url, render_response_text
+from src.LLM.response_text import PRIVATE_FILE_URL, RAW_MARKER, WEB_LINK, public_url, render_response_text, strip_raw_citations
 from src.LLM.session import LUNA_REASONING_LEVELS
 
 
@@ -108,7 +108,7 @@ async def finish_stylization(client, session, execution, original_text, rendered
     source = draft.response
     native = session.native
     researched = bool(native and any(kind == "web_search" for kind, _ in native.calls))
-    if rendered_text and RAW_MARKER.sub('', original_text).strip() == RAW_MARKER.sub('', source).strip():
+    if rendered_text and strip_raw_citations(original_text).strip() == strip_raw_citations(source).strip():
         source = rendered_text
     source_urls = {public_url(link["url"]) for link in WEB_LINK.finditer(source)}
     if RAW_MARKER.search(source) or (native and native.citation_numbers.keys() - source_urls):

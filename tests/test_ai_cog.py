@@ -465,6 +465,18 @@ class PromptTests(PromptTestCase):
         self.assertTrue({"include", "max_tool_calls", "safety_identifier"}.isdisjoint(request))
         self.sdk.responses.create.assert_not_awaited()
 
+    async def test_chat_completion_strips_raw_citations_after_unwrapping_reply(self):
+        self.ctx.message.content = self.ctx.message.clean_content = "$prompt -c What's new?"
+        reply = "Version 2.0 is out. [Release notes](https://example.test/release)"
+        marker = "\ue200cite\ue202turn323345news12\ue201"
+        self.sdk.chat.completions.create.return_value = completion(dumps({"message_id": str(self.ctx.message.id),
+                                                                          "author_id": str(self.author.id),
+                                                                          "message": reply + marker}))
+
+        await self.prompt()
+
+        self.ctx.send.assert_awaited_once_with(reply)
+
     async def test_file_prompt_preserves_chat_completion_settings(self):
         self.ctx.message.content = "$prompt -f dracula"
         self.sdk.chat.completions.create.return_value = completion("A new line")

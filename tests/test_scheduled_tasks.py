@@ -22,7 +22,7 @@ from src.memory_store import MemoryStore
 from src.scheduled_task_recurrence import parse_task_schedule
 from src.scheduled_task_store import ScheduledTask, ScheduledTaskError, ScheduledTaskStore
 from tests.test_llm_agent import call, response, sdk_mock
-from tests.test_native_tools import search_call
+from tests.test_native_tools import citation, message, search_call, text as output_text
 
 with patch.dict(environ, {"CHATGPT_TOKEN": "mock-karn-key"}):
     from src.Cogs.ScheduledTasks import ScheduledTasks
@@ -112,6 +112,18 @@ class ScheduledFixture(IsolatedAsyncioTestCase):
 
 
 class ScheduledInvocationTests(ScheduledFixture):
+    async def test_scheduled_report_preserves_structured_citations_and_strips_raw_markers(self):
+        claim = "The repository shipped a new release."
+        marker = "穀cite孚turn323345news12孚turn323345news13傢"
+        url = "https://example.test/release"
+        self.sdk.responses.create.return_value = response(
+            search_call(), message(output_text(claim + marker, citation(url, len(claim)))), text=claim + marker)
+
+        await self.runner.execute(self.task)
+
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(self.channel.send.await_args.args, (f"**Scheduled task #1**\n{claim} [1](<{url}>)",))
+
     async def test_message_independent_context_and_web_after_discord_retrieval(self):
         self.prepare_history()
         self.sdk.responses.create.side_effect = [

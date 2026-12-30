@@ -6,11 +6,21 @@ from urllib.parse import quote, unquote, urlsplit
 
 MAX_PUBLIC_URL = 1800  # Leave room for a Markdown label in a Discord message.
 WEB_LINK = compile(r"\[(?P<label>[^\]\r\n]+)\]\(<?(?P<url>https?://[^<>\s)]+)>?\)", IGNORECASE)
-RAW_MARKER = compile(r"\ue200cite\ue202[^\ue201]*\ue201|【[^】\r\n]*†[^】\r\n]*】")
+# Web markers can have private-use or CJK delimiters. A token-limited reply can end mid-marker.
+RAW_MARKER = compile(
+    r"\ue200cite\ue202[^\ue200\ue201]*\ue201|\ue200cite(?:\ue202[A-Za-z0-9]*)*"
+    r"|[\u3400-\u9fff]cite(?P<separator>[\u3400-\u9fff])turn[0-9]+[a-z]+[0-9]+"
+    r"(?:(?P=separator)turn[0-9]+[a-z]+[0-9]+)*[\u3400-\u9fff]"
+    r"|【[^】\r\n]*†[^】\r\n]*】"
+)
 PRIVATE_FILE_PATH = r"(?:(?:sandbox:)?/mnt/data/|sandbox:/|https?://api\.openai\.com/v1/containers/)[^<>\r\n]+?"
 PRIVATE_FILE_LINK = compile(r"!?\[[^\]\r\n]*\]\(<?(?P<path>" + PRIVATE_FILE_PATH + r")>?\)", IGNORECASE)
 PRIVATE_FILE_URL = compile(r"`?<?(?P<path>" + PRIVATE_FILE_PATH + r")(?=[>\s`)'\"\]]|$)>?`?", IGNORECASE)
 CONTAINER_PATH = compile(r"^https?://api\.openai\.com/v1/containers/([^/]+)/files/([^/?#]+)", IGNORECASE)
+
+
+def strip_raw_citations(text):
+    return RAW_MARKER.sub('', text)
 
 
 def public_url(value):
@@ -94,7 +104,7 @@ def add_web_citations(text, annotations, citation_numbers):
             content = content.rstrip() + gap + ' '.join(new_links)
         lines[index] = content + suffix
 
-    return RAW_MARKER.sub('', ''.join(lines)), bool(citations)
+    return strip_raw_citations(''.join(lines)), bool(citations)
 
 
 def replace_file_paths(text, annotations, artifact_names, deliveries):
@@ -127,7 +137,7 @@ def render_response_text(output, artifact_names, deliveries, citation_numbers, *
             continue
         for content in item.content:
             if content.type == "refusal":
-                parts.append(content.refusal)
+                parts.append(strip_raw_citations(content.refusal))
             elif content.type == "output_text":
                 annotations = content.annotations or []
                 text, cited = add_web_citations(content.text, annotations, citation_numbers)
@@ -136,4 +146,4 @@ def render_response_text(output, artifact_names, deliveries, citation_numbers, *
 
     if parts:
         return '\n\n'.join(part for part in parts if part.strip()), has_citations
-    return replace_file_paths(RAW_MARKER.sub('', fallback), [], artifact_names, deliveries), False
+    return replace_file_paths(strip_raw_citations(fallback), [], artifact_names, deliveries), False
