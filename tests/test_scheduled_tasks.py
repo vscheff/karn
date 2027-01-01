@@ -112,6 +112,21 @@ class ScheduledFixture(IsolatedAsyncioTestCase):
 
 
 class ScheduledInvocationTests(ScheduledFixture):
+    async def test_ap_report_links_only_the_full_article_when_search_cites_both(self):
+        article = "9954894e75342f3194d89728a9243287"
+        short = f"https://apnews.com/article/{article}"
+        full = f"https://apnews.com/article/communist-control-act-trump-cuba-eisenhower-justice-department-{article}"
+        claim = "The latest AP report."
+        self.sdk.responses.create.return_value = response(
+            search_call(), message(output_text(claim, citation(short, len(claim)), citation(full, len(claim)))), text=claim)
+
+        await self.runner.execute(self.task)
+
+        self.sdk.responses.create.assert_awaited_once()
+        self.assertIn("apnews.com/article/<32 hex digits>", self.sdk.responses.create.await_args.kwargs["instructions"])
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(self.channel.send.await_args.args, (f"**Scheduled task #1**\n{claim} [1](<{full}>)",))
+
     async def test_scheduled_report_preserves_structured_citations_and_strips_raw_markers(self):
         claim = "The repository shipped a new release."
         marker = "穀cite孚turn323345news12孚turn323345news13傢"

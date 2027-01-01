@@ -61,6 +61,18 @@ class MonitoringDeliveryTests(ScheduledFixture):
         tool = next(tool for tool in tools if tool.get("name") == "monitor_result")
         self.assertIn("Markdown links", tool["parameters"]["properties"]["notification"]["description"])
 
+    async def test_ap_notification_keeps_the_link_to_the_syndicated_copy(self):
+        short = "https://apnews.com/article/9954894e75342f3194d89728a9243287"
+        copy = "[Local paper](https://example.test/wire)"
+        notification = f"{ALERT} [AP]({short}) via {copy}"
+        self.sdk.responses.create.return_value = response(search_call(), report("notify", CHANGED, notification))
+
+        await self.runner.execute(self.task)
+
+        self.assertIn("apnews.com/article/<32 hex digits>", self.sdk.responses.create.await_args.kwargs["instructions"])
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(self.channel.send.await_args.args, (f"**Scheduled task #1**\n{ALERT} AP via {copy}",))
+
     async def test_citation_only_notification_does_not_count_as_delivery(self):
         marker = "\ue200cite\ue202turn323345news12\ue201"
         self.sdk.responses.create.return_value = response(search_call(), report("notify", CHANGED, marker))

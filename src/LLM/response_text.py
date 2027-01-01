@@ -6,6 +6,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 MAX_PUBLIC_URL = 1800  # Leave room for a Markdown label in a Discord message.
 WEB_LINK = compile(r"\[(?P<label>[^\]\r\n]+)\]\(<?(?P<url>https?://[^<>\s)]+)>?\)", IGNORECASE)
+AP_ID_ONLY = compile(r"https?://(?:www\.)?apnews\.com/article/[0-9a-f]{32}/?(?:[?#].*)?", IGNORECASE)
 # Web markers can have private-use or CJK delimiters. A token-limited reply can end mid-marker.
 RAW_MARKER = compile(
     r"\ue200cite\ue202[^\ue200\ue201]*\ue201|\ue200cite(?:\ue202[A-Za-z0-9]*)*"
@@ -21,6 +22,21 @@ CONTAINER_PATH = compile(r"^https?://api\.openai\.com/v1/containers/([^/]+)/file
 
 def strip_raw_citations(text):
     return RAW_MARKER.sub('', text)
+
+
+def clean_reply_citations(text, *, searched):
+    text = strip_raw_citations(text)
+    if not searched or "apnews.com/article/" not in text.lower():
+        return text
+
+    # Monitor notifications and stylize drafts can cite sources as Markdown without any annotations.
+    def unlink_ap(match):
+        if not AP_ID_ONLY.fullmatch(match["url"]):
+            return match[0]
+        label = match["label"]
+        return "AP News" if label.isdigit() or AP_ID_ONLY.fullmatch(label) else label
+
+    return WEB_LINK.sub(unlink_ap, text)
 
 
 def public_url(value):
@@ -80,7 +96,10 @@ def add_web_citations(text, annotations, citation_numbers):
             continue
         offset = annotation.end_index
         line = bisect_left(ends, offset) if type(offset) is int and 0 <= offset <= end else len(lines) - 1
-        citations.setdefault(targets.get(line, line), {})[url] = citation_numbers.setdefault(url, len(citation_numbers) + 1)
+        urls = citations.setdefault(targets.get(line, line), {})
+        # Search can annotate a claim with AP's broken ID-only URL even when the text links the full story.
+        if not AP_ID_ONLY.fullmatch(url):
+            urls[url] = citation_numbers.setdefault(url, len(citation_numbers) + 1)
 
     for index, urls in citations.items():
         line = lines[index]
@@ -99,6 +118,9 @@ def add_web_citations(text, annotations, citation_numbers):
 
         content = WEB_LINK.sub(normalize_link, content)
         new_links = [f"[{number}](<{url}>)" for url, number in urls.items() if url not in existing]
+        # Keep a plain credit when the only source was an ID-only AP annotation.
+        if not urls and not WEB_LINK.search(line):
+            new_links.append("(AP News)")
         if new_links:
             gap = '\n' if content.lstrip().startswith('```') else ' '
             content = content.rstrip() + gap + ' '.join(new_links)

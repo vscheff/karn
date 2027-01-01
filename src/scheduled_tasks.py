@@ -14,7 +14,7 @@ from src.LLM.context import MODEL, build_scheduled_context
 from src.LLM.discord_access import DiscordInvocation, DiscordReadError
 from src.LLM.discord_tools import DISCORD_TOOLS
 from src.LLM.native_tools import NativeInvocation, env_enabled
-from src.LLM.response_text import strip_raw_citations
+from src.LLM.response_text import clean_reply_citations
 from src.LLM.scheduled_task_tools import MONITOR_RESULT
 from src.LLM.self_tools import SELF_TOOLS, SelfDiscovery
 from src.LLM.session import AgentLimits, AgentSession, ScheduledInvocation
@@ -82,8 +82,8 @@ class ScheduledDestination:
         raise DiscordReadError("TASK_INLINE_DELIVERY_UNAVAILABLE", "Scheduled tools return results to the agent.")
 
 
-def result_text(task, reply):
-    reply = strip_raw_citations(reply).strip()
+def result_text(task, reply, *, searched=False):
+    reply = clean_reply_citations(reply, searched=searched).strip()
     if not reply:
         raise ScheduledTaskError("blank_response", "The scheduled response contains no text to post.")
     result = f"**Scheduled task #{task.id}**\n{reply}"
@@ -175,7 +175,7 @@ class ScheduledTaskRunner:
                 outcome = "observation_updated" if result.outcome == "silent" else "unverified"
                 await self.finish(task, result.outcome, outcome, expected=expected, agent_status=session.status, **monitoring)
                 return
-            content = result_text(task, reply)
+            content = result_text(task, reply, searched=session.native.used_web_search)
             if not await self.store.begin_delivery(task):
                 logger.info("Scheduled task id=%s invocation=%s outcome=claim_changed_before_delivery", task.id, invocation_id)
                 return

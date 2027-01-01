@@ -107,7 +107,7 @@ async def finish_stylization(client, session, execution, original_text, rendered
     draft = result.prepared_reply
     source = draft.response
     native = session.native
-    researched = bool(native and any(kind == "web_search" for kind, _ in native.calls))
+    researched = bool(native and native.used_web_search)
     if rendered_text and strip_raw_citations(original_text).strip() == strip_raw_citations(source).strip():
         source = rendered_text
     source_urls = {public_url(link["url"]) for link in WEB_LINK.finditer(source)}

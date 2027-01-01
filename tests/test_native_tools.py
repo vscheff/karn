@@ -105,6 +105,28 @@ def mock_files(sdk, payloads, *, metadata=None, headers_by_file=None):
 
 
 class ResponseTextTests(unittest.TestCase):
+    def test_id_only_ap_citations_leave_credit_without_consuming_a_number(self):
+        article = "16aac6eb07ca531a96da00db1421c91e"
+        short = f"https://apnews.com/article/{article}"
+        other = f"https://example.test/article/{article}"
+        output = (message(text("First.", citation(short, 6), citation(short, 6)),
+                          text("Second.", citation(other, 7))),)
+        numbers = {}
+        reply, cited = render_response_text(output, {}, {}, numbers)
+        self.assertTrue(cited)
+        self.assertEqual(reply, f"First. (AP News)\n\nSecond. [1](<{other}>)")
+        self.assertEqual(numbers, {other: 1})
+
+    def test_short_ap_annotation_does_not_duplicate_an_explicit_source(self):
+        article = "16aac6eb07ca531a96da00db1421c91e"
+        short = f"https://www.apnews.com/article/{article}/?utm_source=chatgpt.com"
+        for source in (f"https://apnews.com/article/cuba-us-attack-strikes-military-{article}",
+                       "https://example.test/syndicated-story"):
+            with self.subTest(source=source):
+                reply = f"Update. [AP]({source})"
+                output = (message(text(reply, citation(short, 7))),)
+                self.assertEqual(render_response_text(output, {}, {}, {}), (reply, True))
+
     def test_refusal_and_fallback_strip_truncated_raw_markers(self):
         refusal = "I couldn't verify the claim."
         raw_text = refusal + "\ue200cite\ue202turn323345news12"
@@ -148,6 +170,7 @@ class NativePromptTests(PromptTestCase):
         self.assertEqual({tool["type"] for tool in request["tools"]}, {"function", "image_generation"})
         self.assertNotIn("include", request)
         self.assertNotIn("Use web search", request["instructions"])
+        self.assertNotIn("apnews.com", request["instructions"])
         self.assertNotIn("show_search_images", {tool.get("name") for tool in request["tools"]})
 
     async def test_disabled_or_unsupported_native_tools_are_not_advertised(self):
@@ -184,6 +207,10 @@ class NativePromptTests(PromptTestCase):
         self.assertEqual({tool["type"] for tool in continued["tools"]}, {"function"})
         self.assertNotIn("Use web search", continued["instructions"])
         self.assertIn("structured citations", continued["instructions"])
+        for request in (initial, continued):
+            self.assertIn("apnews.com/article/<32 hex digits>", request["instructions"])
+            self.assertIn("reputable syndicated copy", request["instructions"])
+            self.assertIn("Never guess or reconstruct a slug", request["instructions"])
         self.assertIn("The hosted tool allowance is exhausted", continued["instructions"])
         self.assertIn("web_search:completed", logs.output[0])
         self.assertIn("https://example.test/source", self.ctx.send.await_args.args[0])
@@ -210,6 +237,17 @@ class NativePromptTests(PromptTestCase):
         self.assertNotIn("\ue200", combined)
         for expected in (f"[1](<{url}>)", "[2](<https://example.test/b>)"):
             self.assertTrue(any(expected in chunk for chunk in chunks))
+
+    async def test_explicit_ap_links_are_unlinked_only_after_search(self):
+        short = "https://apnews.com/article/16aac6eb07ca531a96da00db1421c91e"
+        reply = f"[AP News](<{short}>) reported this."
+        self.sdk.responses.create.side_effect = [
+            response(message(text(reply))),
+            response(search_call(), message(text(reply))),
+        ]
+        await self.prompt()
+        await self.prompt()
+        self.assertEqual([sent.args[0] for sent in self.ctx.send.await_args_list], [reply, "AP News reported this."])
 
     async def test_research_images_are_not_posted_without_delivery_request(self):
         self.sdk.responses.create.return_value = response(search_call(photo("https://example.test/photo.png")),
