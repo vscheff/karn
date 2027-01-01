@@ -97,6 +97,7 @@ class AgentSession:
     scheduled: Optional[ScheduledInvocation] = None
     on_delivery: Optional[Callable] = field(default=None, repr=False)
     engaged: bool = False
+    file_context: bool = False
     monitor_result: Optional["MonitorResult"] = field(init=False, default=None, repr=False)
     started_at: float = field(default_factory=monotonic)
     duration: float = field(init=False, default=0)

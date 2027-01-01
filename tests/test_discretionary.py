@@ -445,9 +445,20 @@ class ScheduledParticipationTests(TaskConversation, ScheduledFixture):
             self.assertTrue({"remain_silent", "disengage"}.isdisjoint(tool.get("name") for tool in request.kwargs["tools"]))
             self.assertNotIn(DISCRETIONARY_MSG, request.kwargs["instructions"])
             self.assertNotIn(ENGAGED_MSG, request.kwargs["instructions"])
+            instructions = request.kwargs["instructions"]
+            for name in ("get_server_settings", "execute_command", "Use card", "Karn posts generated images and files"):
+                self.assertNotIn(name, instructions)
+            self.assertIn("get_capabilities", instructions)
+            self.assertIn("get_version", instructions)
+            self.assertIn("respect authorization failures", instructions)
             if index % 2:
                 self.assertEqual(loads(request.kwargs["input"][0]["output"])["error"]["code"], "UNKNOWN_TOOL")
             else:
                 self.assertEqual(request.kwargs["input"][0], SCHEDULED_GENESIS)
                 self.assertNotIn("Your personality is your own", request.kwargs["input"][0]["content"])
                 self.assertIn("You have no moderation capabilities", request.kwargs["input"][0]["content"])
+                genesis = request.kwargs["input"][0]["content"]
+                self.assertNotIn("Discord messages from users are JSON records", genesis)
+                self.assertNotIn("Follow channel-specific developer messages", genesis)
+                self.assertIn("only when explicitly requested as part of the answer", genesis)
+                self.assertIn("authorization, privacy, and tool execution still apply", genesis)

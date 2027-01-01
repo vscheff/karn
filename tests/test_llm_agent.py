@@ -349,10 +349,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((session.status, session.reply), ("completed", "Chat answer"))
         first, second = [request.kwargs for request in self.sdk.chat.completions.create.call_args_list]
         self.assertEqual(second["messages"][:len(first["messages"])], first["messages"])
+        self.assertNotIn("file-style prompt", first["messages"][1]["content"])
         assistant, result = second["messages"][-2:]
         self.assertEqual(assistant, {"role": "assistant", "tool_calls": tool_calls})
         self.assertEqual((result["role"], result["tool_call_id"]), ("tool", "chat-call-1"))
         self.assertTrue(loads(result["content"])["success"])
+        self.assertEqual(result["content"], session.tool_history[0].result.to_json())
         self.assertEqual(first["tools"][0]["function"]["name"], "example")
         self.assertEqual(session.usage.input, 30)
         self.sdk.responses.create.assert_not_awaited()
@@ -387,3 +389,30 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         result = ToolResult(success=True, data="🌧" * MAX_TOOL_RESULT_CHARS).to_json()
         self.assertLessEqual(len(result), MAX_TOOL_RESULT_CHARS)
         self.assertTrue(loads(result)["truncated"])
+
+    def test_compact_result_preserves_receipts_and_verbatim_data_with_image(self):
+        data = {"stdout": '雪 🐍\n    print("x, y:  z")\n{"a": 1, "b": 2}', "effects": [{"file": "notes", "bytes": 17}]}
+        error = {"code": "SEND_FAILED", "message": "Could not confirm delivery."}
+        image = {"type": "input_image", "image_url": "https://example.test/image.png"}
+        result = ToolResult(data=data, side_effect="completed", delivery_uncertain=True, error=error, replayed=True,
+                            content=(image,))
+        expected = {"success": False, "data": data, "delivered": False, "side_effect": "completed",
+                    "delivery_uncertain": True, "error": error, "replayed": True}
+        encoded = dumps(expected, separators=(",", ":"))
+        self.assertEqual(result.to_json(), encoded)
+        self.assertEqual(result.to_response_output(), [{"type": "input_text", "text": encoded}, image])
+
+    def test_tool_result_limit_applies_to_compact_envelope_before_preview(self):
+        result = ToolResult(success=True, data="")
+        result.data = "x" * (MAX_TOOL_RESULT_CHARS - len(result.to_json()))
+        encoded = result.to_json()
+        self.assertEqual(len(encoded), MAX_TOOL_RESULT_CHARS)
+        self.assertGreater(len(dumps(loads(encoded))), MAX_TOOL_RESULT_CHARS)
+        self.assertEqual(loads(encoded)["data"], result.data)
+        self.assertNotIn("truncated", loads(encoded))
+
+        for data in (result.data + "x", '  {"a": 1, "b": 2}\n🌧' * 4000, {"a": [1, 2], "b": result.data}):
+            result.data = data
+            preview = data if isinstance(data, str) else dumps(data)
+            expected = {**loads(encoded), "data": preview[:MAX_TOOL_RESULT_CHARS // 16], "truncated": True}
+            self.assertEqual(result.to_json(), dumps(expected, separators=(",", ":")))

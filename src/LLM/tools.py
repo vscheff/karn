@@ -49,12 +49,12 @@ class ToolResult:
     def to_json(self):
         payload = vars(self).copy()
         del payload["content"], payload["prepared_reply"]
-        output = dumps(payload)
+        output = dumps(payload, separators=(",", ":"))
         if len(output) > MAX_TOOL_RESULT_CHARS:
             data = self.data if isinstance(self.data, str) else dumps(self.data)
             payload["data"] = data[:MAX_TOOL_RESULT_CHARS // 16]
             payload["truncated"] = True
-            output = dumps(payload)
+            output = dumps(payload, separators=(",", ":"))
 
         return output
 

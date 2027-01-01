@@ -415,7 +415,7 @@ class AI(Cog):
                 tools += MEMORY_TOOLS
         session = AgentSession(user_id=ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None,
                                channel_id=ctx.channel.id, message_id=trigger.id, model=MODEL,
-                               chat_completion=chat_completion, tools=tools,
+                               chat_completion=chat_completion, file_context=file_context, tools=tools,
                                reasoning_effort="none" if file_context else self.reasoning_effort,
                                verbosity=self.verbosity, temperature=FILE_COMPLETION_TEMP if file_context else None,
                                limits=self.agent_limits, native=native, discord=discord, self_discovery=discovery, terminal=terminal,
